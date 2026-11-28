@@ -73,7 +73,7 @@ target_compile_options(picoet-target PRIVATE -O2 -fPIE -Wall -Wextra)
 target_link_libraries(picoet-target PRIVATE dl)
 
 add_executable(picoet-config src/picoet-config.cpp src/expression/postprocessing.cpp
-    src/expression/postprocessing_file.cpp)
+    src/expression/postprocessing_file.cpp src/runtime_settings_file.cpp)
 target_compile_options(picoet-config PRIVATE -std=c++17 -O2 -fPIE -Wall -Wextra)
 target_link_options(picoet-config PRIVATE -static-libstdc++)
 

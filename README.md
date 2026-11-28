@@ -80,7 +80,23 @@ Look for `phase=ready applied_mode=dual applied_gate=on effective_eye_hz=90 effe
 
 ## Using the Companion App
 
-Open **PicoET-Enhance** from the headset's app library. The title bar gives you two peer tabs — **LAN broadcast** and **Post-processing** — plus a one-tap English / Chinese switch. Neither the companion app nor PicoFacialBridge requests root or network permissions; the app sends fixed requests from its Android sandbox to the module's background worker.
+Open **PicoET-Enhance** from the headset's app library. The title bar gives you three peer tabs — **Module**, **Post-processing**, and **LAN broadcast** — plus a one-tap English / Chinese switch. Neither the companion app nor PicoFacialBridge requests root or network permissions; the app sends fixed requests from its Android sandbox to the module's background worker.
+
+### Module Tab
+
+The **Module** tab shows live service readiness and active client count, and lets you tune core tracking rates and power settings directly on the headset:
+
+- **Enhancement switch**: Turn off to restart `pxreyetrackingservice` without injection (stock behavior and battery usage). Re-enabling preserves your saved feature toggles, target rates, and NPU profile.
+- **Enhancement features**:
+  - **Real pupil diameter**: Independently enables or disables the service-local business-dev gate (`isBusinessDev -> 1`) that exposes real pupil diameter and per-eye gaze data.
+  - **Independent left & right eye expressions**: Independently enables or disables cross-eye decoupling on blink, gaze direction, eye wide, and brows. Turning it off restores stock cross-eye blending while keeping custom tracking rates, NPU profile, and post-processing active.
+- **Quick power & rate presets**:
+  - **Full rate (default)**: `90 / 90 Hz` · `Balanced` NPU — maximum tracking responsiveness with higher inference load.
+  - **Balanced battery**: `60 / 45 Hz` · `Low balanced` NPU — lowers target inference cadence and NPU profile to balance responsiveness and power draw.
+  - **Stock battery**: `24 / 24 Hz` · `Low power (stock)` NPU — keeps real pupil diameter, independent eyes, and post-processing while targeting stock cadence and NPU profile.
+- **Eye & mouth target rates (1–90 Hz)**: Quick buttons for `24`, `45`, `60`, `72`, and `90 Hz`, plus sliders, `◀`/`▶` fine steps, and tap-to-type exact input. Because every mouth update also evaluates eyes, the mouth target rate is automatically capped at the eye target rate.
+- **NPU performance profile**: Exposes all 9 SNPE 1.61.0.3616 `PerformanceProfile_t` levels supported on PICO OS 5.13.7 — ordered from lower-power to higher-performance targets (`Low power (stock, 6)`, `Power saver (2)`, `High power saver (7)`, `Low balanced (8)`, `Balanced (default, 0)`, `High performance (1)`, `Sustained high (4)`, `Burst (5)`), plus `System settings (3)` to leave scaling to system defaults.
+- **Applying changes**: Edits stay in a local draft until you stop **PicoFacialBridge** (and any other tracking clients) and tap **Apply**, which validates and writes the settings and restarts `pxreyetrackingservice` (no headset reboot required).
 
 ### Post-processing Tab
 
@@ -197,25 +213,27 @@ sh /data/adb/modules/picoet-enhance/picoet.sh reload-processing
 Switching (`dual` / `off` / `toggle`) refuses while clients are connected unless `--force` is passed. The Magisk **Action** button runs `picoet.sh toggle --force`.
 
 <details>
-<summary><strong>Custom Eye & Mouth Rates (optional)</strong></summary>
+<summary><strong>Custom Eye / Mouth Rates &amp; NPU Performance Profile (optional)</strong></summary>
 
-Both eyes and mouth default to **90 Hz**. To cap either target rate, write a positive integer (1–90) to its file and restart the service with `picoet.sh dual` after stopping clients:
+You can adjust these directly in the companion app's **Module** tab, or write the files below as root and run `picoet.sh dual` after stopping tracking clients:
 
 | File | Default | Behavior |
 | --- | ---: | --- |
-| `/data/local/tmp/picoet-eye-hz` | `90` | Target eye expression rate; `90` processes every eligible fresh frame |
-| `/data/local/tmp/picoet-mouth-hz` | `90` | Target mouth expression rate; clamped to the eye rate (every mouth frame also computes eyes) |
+| `/data/local/tmp/picoet-eye-hz` | `90` | Target eye expression rate (`1–90`); `90` processes every eligible fresh frame |
+| `/data/local/tmp/picoet-mouth-hz` | `90` | Target mouth expression rate (`1–90`); clamped to the eye rate (every mouth frame also computes eyes) |
+| `/data/local/tmp/picoet-npu-profile` | `balanced` (`0`) | SNPE performance profile name or enum code: `low_power_saver` (`6`, stock), `power_saver` (`2`), `high_power_saver` (`7`), `low_balanced` (`8`), `balanced` (`0`, default), `high_performance` (`1`), `sustained_high_performance` (`4`), `burst` (`5`), `system_settings` (`3`) |
 
-Example — keep eyes at 90 Hz and lower mouth to stock 24 Hz:
+Example — set eyes to 60 Hz, mouth to 45 Hz, and NPU to `low_balanced`:
 
 ```sh
-echo 90 > /data/local/tmp/picoet-eye-hz
-echo 24 > /data/local/tmp/picoet-mouth-hz
+echo 60 > /data/local/tmp/picoet-eye-hz
+echo 45 > /data/local/tmp/picoet-mouth-hz
+echo low_balanced > /data/local/tmp/picoet-npu-profile
 sh /data/adb/modules/picoet-enhance/picoet.sh dual
 sh /data/adb/modules/picoet-enhance/picoet.sh status
 ```
 
-Delete both files and run `picoet.sh dual` to return to 90/90 Hz. Rate files survive upgrades and do not affect normal mode (`off`).
+Delete these files and run `picoet.sh dual` to return to `90/90 Hz` and `balanced`. Custom files survive upgrades and do not affect normal mode (`off`).
 
 </details>
 

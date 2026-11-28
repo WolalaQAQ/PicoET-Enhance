@@ -1,4 +1,5 @@
 <resources>
+    <string name="module_tab">Module</string>
     <string name="broadcast_tab">LAN broadcast</string>
     <string name="tuning_tab">Post-processing</string>
     <string name="camera_title">Enable broadcast</string>

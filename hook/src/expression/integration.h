@@ -14,6 +14,8 @@ struct FrameTiming {
 };
 // Hook ownership and installation stay in picoet_hook.c.
 void configure(uintptr_t base, Merge merge);
+void configure_independent_eyes(bool enabled);
+bool independent_eyes_enabled();
 void reset_owner(void* owner);
 void forget_owner(void* owner);
 void begin_frame(void* owner, const FrameTiming& timing);

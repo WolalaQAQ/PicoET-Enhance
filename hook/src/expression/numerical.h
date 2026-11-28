@@ -32,6 +32,12 @@ enum EyeChannel : unsigned {
 // Exact input == output aliasing is supported by all array functions below.
 void postprocess_eye20(const float input[kEyeChannels], float output[kEyeChannels],
                        const PostProcessingConfig& config = {});
+// Stock 0x62330 cross-eye coupled variant (when independent per-eye expressions
+// are disabled): merges brows, averages mirrored EyeLook and EyeWide when
+// |BlinkL - BlinkR| < 0.7, uses max(BlinkL, BlinkR) for brow linkage, and
+// blends left/right Blink with exp((-3 or -9) * |BlinkL - BlinkR|).
+void postprocess_eye20_coupled(const float input[kEyeChannels], float output[kEyeChannels],
+                               const PostProcessingConfig& config = {});
 
 struct EyeHistory {
     uint32_t successful_frames; // Saturates at two: stock needs two prior outputs.

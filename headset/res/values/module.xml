@@ -1,0 +1,97 @@
+<resources>
+    <string name="cancel">Cancel</string>
+    <string name="module_status_heading">Enhancement mode</string>
+    <string name="module_enhanced_title">Enable PicoET-Enhance</string>
+    <string name="module_enhanced_hint">Turn off to restart the tracking service without injection and restore stock behavior.</string>
+    <string name="module_features_heading">Enhancement features</string>
+    <string name="module_features_hint">Choose which enhancement behaviors stay active while PicoET-Enhance is enabled.</string>
+    <string name="module_pupil_gate_title">Real pupil diameter</string>
+    <string name="module_pupil_gate_hint">Opens the service gate so real pupil diameter and per-eye gaze data are exposed.</string>
+    <string name="module_independent_eyes_title">Independent left &amp; right eye expressions</string>
+    <string name="module_independent_eyes_hint">Removes cross-eye coupling on blink, gaze direction, eye wide, and brows. Turn off to restore stock cross-eye blending while keeping custom rates, NPU profile, and post-processing.</string>
+    <string name="module_feature_on">On</string>
+    <string name="module_feature_off">Off</string>
+    <string name="module_runtime_loading">Reading module status…</string>
+    <string name="module_runtime_service_unavailable">Waiting for tracking service to become ready…</string>
+    <string name="module_runtime_ready">Active · Eyes {0} Hz · Mouth {1} Hz · NPU target {2}</string>
+    <string name="module_runtime_ready_other">Service active (enhancement partial)</string>
+    <string name="module_runtime_stock">Stock mode (enhancement off)</string>
+    <string name="module_runtime_pending">Waiting for tracking engine…</string>
+    <string name="module_runtime_initializing">Initializing module…</string>
+    <string name="module_runtime_failed">Injection failed · check module status</string>
+    <string name="module_runtime_unsafe">Service recovery pending</string>
+    <string name="module_runtime_unmapped">Enhancement not injected</string>
+    <string name="module_runtime_unreported">Status unreported</string>
+    <string name="module_clients_busy">{0} tracking client(s) connected. Stop Bridge and other clients before applying.</string>
+    <string name="module_clients_busy_generic">Tracking client(s) active. Stop Bridge and other clients before applying.</string>
+    <string name="module_clients_unknown">Tracking client state not yet verified. Apply will verify idle state before restarting.</string>
+    <string name="module_clients_idle">No tracking clients connected</string>
+    <string name="module_blocked_notice">Automatic injection is paused after repeated failures. Applying settings resets recovery and retries.</string>
+    <string name="module_presets_heading">Power and rate presets</string>
+    <string name="module_presets_hint">Pick a balance between tracking responsiveness and battery life, or fine-tune rates and NPU profile below.</string>
+    <string name="module_preset_default_perf">Full rate (default)</string>
+    <string name="module_preset_default_perf_hint">90 / 90 Hz · Balanced NPU. Maximum responsiveness with higher power draw.</string>
+    <string name="module_preset_balanced_save">Balanced battery</string>
+    <string name="module_preset_balanced_save_hint">60 / 45 Hz · Low balanced NPU. Smooth tracking targeting lower power draw.</string>
+    <string name="module_preset_stock_save">Stock battery</string>
+    <string name="module_preset_stock_save_hint">Stock cadence · Low power saver NPU. Keeps true pupil, independent eyes, and post-processing with stock cadence and NPU target.</string>
+    <string name="module_rates_heading">Tracking target rates</string>
+    <string name="module_rates_hint">Lower rates run fewer neural inferences and reduce battery draw. Mouth rate cannot exceed eye rate.</string>
+    <string name="module_eye_hz_title">Eye tracking target rate</string>
+    <string name="module_eye_hz_less">Lower power draw</string>
+    <string name="module_eye_hz_more">Smoother eye motion</string>
+    <string name="module_mouth_hz_title">Mouth tracking target rate</string>
+    <string name="module_mouth_hz_less">Lower power draw</string>
+    <string name="module_mouth_hz_more">Smoother mouth motion</string>
+    <string name="module_mouth_clamp_note">Each mouth update also evaluates eyes, so mouth rate is capped at the current eye rate ({0} Hz).</string>
+    <string name="module_hz_value">{0} Hz</string>
+    <string name="module_hz_range">Allowed range: {0} – {1} Hz (default {2} Hz).</string>
+    <string name="module_npu_heading">NPU performance profile</string>
+    <string name="module_npu_hint">Selects the SNPE performance profile requested when eye and mouth engines initialize. Lower profiles save battery, while high tracking rates need enough throughput to avoid slowdown.</string>
+    <string name="module_npu_low_power_saver">Low power (stock)</string>
+    <string name="module_npu_low_power_saver_hint">PICO stock setting. Lowest power target; best paired with stock or lower tracking rates.</string>
+    <string name="module_npu_low_power_saver_tech">SNPE PerformanceProfile_t = LOW_POWER_SAVER (6)</string>
+    <string name="module_npu_power_saver">Power saver</string>
+    <string name="module_npu_power_saver_hint">Battery-focused NPU profile, slightly faster than stock low power.</string>
+    <string name="module_npu_power_saver_tech">SNPE PerformanceProfile_t = POWER_SAVER (2)</string>
+    <string name="module_npu_high_power_saver">High power saver</string>
+    <string name="module_npu_high_power_saver_hint">Moderate power saver between power saver and low balanced.</string>
+    <string name="module_npu_high_power_saver_tech">SNPE PerformanceProfile_t = HIGH_POWER_SAVER (7)</string>
+    <string name="module_npu_low_balanced">Low balanced</string>
+    <string name="module_npu_low_balanced_hint">Lighter balanced profile for reduced heat and battery usage at mid-to-high rates.</string>
+    <string name="module_npu_low_balanced_tech">SNPE PerformanceProfile_t = LOW_BALANCED (8)</string>
+    <string name="module_npu_balanced">Balanced (default)</string>
+    <string name="module_npu_balanced_hint">PicoET-Enhance default. Provides steady throughput for full 90 / 90 Hz tracking.</string>
+    <string name="module_npu_balanced_tech">SNPE PerformanceProfile_t = BALANCED (0)</string>
+    <string name="module_npu_high_performance">High performance</string>
+    <string name="module_npu_high_performance_hint">Higher NPU clocks with increased power consumption and heat.</string>
+    <string name="module_npu_high_performance_tech">SNPE PerformanceProfile_t = HIGH_PERFORMANCE (1)</string>
+    <string name="module_npu_sustained_high_performance">Sustained high</string>
+    <string name="module_npu_sustained_high_performance_hint">Sustained high-clock voting with noticeably higher power draw and heat.</string>
+    <string name="module_npu_sustained_high_performance_tech">SNPE PerformanceProfile_t = SUSTAINED_HIGH_PERFORMANCE (4)</string>
+    <string name="module_npu_burst">Burst</string>
+    <string name="module_npu_burst_hint">Peak burst voting with the highest power draw; usually unnecessary.</string>
+    <string name="module_npu_burst_tech">SNPE PerformanceProfile_t = BURST (5)</string>
+    <string name="module_npu_system_settings">System settings</string>
+    <string name="module_npu_system_settings_hint">Does not request a dedicated NPU power vote; leaves scaling to system defaults.</string>
+    <string name="module_npu_system_settings_tech">SNPE PerformanceProfile_t = SYSTEM_SETTINGS (3)</string>
+    <string name="module_state_synced">Active settings match</string>
+    <string name="module_state_modified">Unapplied changes</string>
+    <string name="module_state_pending_apply">Saved · pending apply</string>
+    <string name="module_state_verifying">Verifying service…</string>
+    <string name="module_hint_synced">Current settings match the running tracking service.</string>
+    <string name="module_hint_modified">Stop tracking clients, then tap Apply to save and restart the tracking service.</string>
+    <string name="module_hint_waiting">Waiting for the module backend. Closing the app will not interrupt the restart.</string>
+    <string name="module_hint_waiting_slow">Still restarting the tracking service. Please wait for confirmation…</string>
+    <string name="module_refresh">Refresh</string>
+    <string name="module_reset_defaults">Defaults</string>
+    <string name="module_apply_summary_on">Mode: Enhanced\nReal pupil: {0}\nIndependent eyes: {1}\nEye rate: {2} Hz\nMouth rate: {3} Hz\nNPU profile: {4}</string>
+    <string name="module_apply_summary_off">Mode: Stock (enhancement off)</string>
+    <string name="module_apply_verifying">Settings submitted. Verifying tracking service readiness…</string>
+    <string name="module_apply_done">Settings confirmed active. You can reconnect tracking clients now.</string>
+    <string name="module_error_worker_unavailable">The module backend has not replied. Install the matching module and reboot.</string>
+    <string name="module_error_operation_wait">The backend is still finishing the restart. Tap Refresh in a moment to confirm status.</string>
+    <string name="module_error_clients_busy">Tracking clients are still connected. Stop PicoFacialBridge and any other tracking app, then tap Apply again.</string>
+    <string name="module_error_failed">Tracking service reported injection failure after restart.</string>
+    <string name="module_error_unsafe">Tracking service entered recovery after restart; refresh status shortly.</string>
+</resources>

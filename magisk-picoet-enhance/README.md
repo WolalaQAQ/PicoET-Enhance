@@ -18,17 +18,17 @@ Technical reference for the installed Magisk module at `/data/adb/modules/picoet
 | `customize.sh` | Install-time library hash check, permission setup, `/data/system/package_cache/*/PicoETEnhance-*` cleanup, and mode normalization |
 | `post-fs-data.sh` | Intentionally a no-op so boot is never blocked; transient properties reset on reboot |
 | `service.sh` | `late_start` supervisor: waits for `sys.boot_completed=1`, launches `picoet-panel`, runs `picoet.sh ensure` and `picoet-camera reconcile` in a loop |
-| `picoet.sh` | Root CLI controller and watchdog transaction script (`status`, `dual`/`on`, `off`, `toggle`, `reload-processing`, internal `boot`/`ensure`) |
+| `picoet.sh` | Root CLI controller and watchdog transaction script (`status`, `module-status`, `dual`/`on`, `off`, `toggle`, `reload-processing`, `apply-module`, internal `boot`/`ensure`) |
 | `action.sh` | Magisk **Action** button handler (`picoet.sh toggle --force`, then prints `status`) |
-| `uninstall.sh` | Post-removal cleanup of state files, runtime directories, rate/post-processing configs, and transient properties |
+| `uninstall.sh` | Post-removal cleanup of state files, runtime directories, rate/NPU/post-processing configs, and transient properties |
 | `bin/picoet-inject` | ARM64 `ptrace` injector, file/lock helper (`--run-locked`, `--prepare-runtime`, `--save-mode`, `--normalize-mode`, `--read-file`, `--read-log`) |
-| `bin/picoet-config` | Root CLI for reading, validating, and atomically writing `/data/local/tmp/picoet-postprocessing.conf` |
+| `bin/picoet-config` | Root CLI for reading, validating, and atomically writing post-processing config (`/data/local/tmp/picoet-postprocessing.conf`) and module rate/NPU parameters (`module-read`, `module-check`, `module-write`) |
 | `bin/picoet-panel` | Module-owned root mailbox worker serving fixed requests from the zero-permission `dev.pico.etenhance` APK |
 | `bin/picoet-camera` | Module-owned controller for the LAN camera adapter and IPC daemon (`on`, `off`, `status`, `reconcile`, `halt`, `results-on/off`, `eyes-on/off`) |
 | `bin/ptj_ipc_daemon` | Standalone root transport daemon (libjpeg-turbo encoding, UDP discovery, HTTP MJPEG, `PTJ1`, `PSL1`, `PSE1`) |
-| `lib/libpicoet_hook.so` | In-process hook payload (pupil gate, independent per-eye expressions, 90/90 Hz scheduling, `EPI1` v2 export, 44-parameter stock post-processing config) |
+| `lib/libpicoet_hook.so` | In-process hook payload (pupil gate, independent per-eye expressions, configurable rate scheduling & SNPE NPU profile, `EPI1` v2 export, 44-parameter stock post-processing config) |
 | `lib/libpicoet_camera_jpeg.so`, `lib/libptj_source.so` | In-process LAN camera adapter and shared-memory shim (`PTJIPC5`), staged per service instance on demand |
-| `system/app/PicoETEnhance/PicoETEnhance.apk` | Systemlessly overlaid zero-permission companion app (**LAN broadcast** & **Post-processing** tabs) |
+| `system/app/PicoETEnhance/PicoETEnhance.apk` | Systemlessly overlaid zero-permission companion app (**Module**, **Post-processing**, and **LAN broadcast** tabs) |
 | `postprocessing-{default,balanced,responsive,raw}.conf` | Preset configurations for PICO's 44 built-in post-processing parameters |
 
 ## Runtime Properties, State Files & Logs
@@ -43,6 +43,8 @@ Technical reference for the installed Magisk module at `/data/adb/modules/picoet
 | --- | --- |
 | `/data/local/tmp/picoet-mode`, `/data/local/tmp/picoet-gate` | Saved mode (`dual`/`off`) and gate (`on`/`off`), written atomically with `u:object_r:shell_data_file:s0` |
 | `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz` | Optional startup-only rate overrides (positive integers `1..90`; defaults `90/90`, mouth clamped to eye; survive upgrades) |
+| `/data/local/tmp/picoet-independent-eyes` | Optional startup-only independent per-eye expressions flag (`1`/`0` or `on`/`off`; default `1`; survives upgrades) |
+| `/data/local/tmp/picoet-npu-profile` | Optional startup-only SNPE NPU performance profile (`0..8` or name; default `balanced`/`0`, stock `low_power_saver`/`6`; survives upgrades) |
 | `/data/local/tmp/picoet-postprocessing.conf` | Saved 44-parameter post-processing config (`version=1`, `key=value`, max 16 KiB; read once at payload startup; survives upgrades) |
 | `/data/local/tmp/picoet-hook.log` | Payload runtime log |
 | `/data/local/tmp/picoet-runtime/` | Private runtime directory holding per-PID payload state reports (`<pid>.state`) and async `unsafe` tokens |
@@ -58,26 +60,28 @@ MOD=/data/adb/modules/picoet-enhance
 
 # Mode & status
 sh "$MOD/picoet.sh" status
+sh "$MOD/picoet.sh" module-status     # machine-readable saved + live module status
 sh "$MOD/picoet.sh" dual              # alias: on (adds --force to drop connected clients)
 sh "$MOD/picoet.sh" off               # restore stock service without injection
 sh "$MOD/picoet.sh" toggle            # dual -> off when ready, otherwise enables dual
 sh "$MOD/picoet.sh" reload-processing # validate config & restart if enhanced and idle (no --force)
+sh "$MOD/picoet.sh" apply-module      # validate stdin module draft, save params/mode, and restart if idle (no --force)
 
-# Post-processing config helper
-"$MOD/bin/picoet-config" read|check|write|defaults|balanced|responsive|raw
+# Post-processing & module config helper
+"$MOD/bin/picoet-config" read|check|write|defaults|balanced|responsive|raw|module-read|module-check|module-write
 ```
 
-- Fresh installs initialize `dual/on` at 90/90 Hz; upgrades preserve an existing `off` state.
-- `status` reports `effective_eye_hz` and `effective_mouth_hz` (configured targets, not measured FPS), `phase`, `applied_mode`, `applied_gate`, active `dumpsys` clients, and the last 5 lines of `/data/local/tmp/picoet-hook.log`.
-- To apply rate overrides, stop tracking clients, write `/data/local/tmp/picoet-eye-hz` and/or `/data/local/tmp/picoet-mouth-hz`, and run `picoet.sh dual`. Delete the files and re-run `dual` to restore 90/90 Hz.
-- `picoet-config write` reads from `stdin` and rejects invalid, duplicate, or unknown keys. Malformed or improperly owned config files fail explicitly at payload startup rather than silently falling back.
+- Fresh installs initialize `dual/on` at 90/90 Hz and `balanced` (`0`); upgrades preserve existing mode, rate, and NPU files.
+- `status` reports `effective_eye_hz`, `effective_mouth_hz`, and `effective_npu_profile` (configured startup targets, not measured FPS or live hardware clocks), `phase`, `applied_mode`, `applied_gate`, active `dumpsys` clients, and the last 5 lines of `/data/local/tmp/picoet-hook.log`.
+- To apply rate or NPU profile overrides, stop tracking clients, write `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz`, and/or `/data/local/tmp/picoet-npu-profile`, and run `picoet.sh dual`. Delete the files and re-run `dual` to restore `90/90 Hz` and `balanced`.
+- `picoet-config write` reads from `stdin` and rejects invalid, duplicate, or unknown keys. Malformed or improperly owned post-processing config files fail explicitly at payload startup rather than silently falling back.
 
 ## Injection Lifecycle & Recovery Budgets
 
 All control actions (`picoet.sh` and `picoet-camera`) serialize on `/data/adb/picoet-enhance/control.lock`.
 
 1. **Readiness gate**: `service.sh` waits for `sys.boot_completed=1`. Before any `ptrace` attach, `picoet.sh` verifies `init.svc.pxreyetrackingservice=running` and a bounded `dumpsys -t 1 pxreyetrackingservice` response containing all three stock algorithm lines (`ET`, `FT`, `IPD`) for the exact `pid:starttime` instance.
-2. **Runtime verification**: An executable mapping of `libpicoet_hook.so` is never treated as ready on its own. The payload must atomically publish a schema-2 report matching the live `pid:starttime` with `phase=ready`. Wait for `phase=ready applied_mode=dual applied_gate=on` before starting tracking clients. Engines already initialized prior to injection are kept running and warm up enhancement state without forcing an engine rebuild.
+2. **Runtime verification**: An executable mapping of `libpicoet_hook.so` is never treated as ready on its own. The payload atomically publishes a schema-4 report matching the live `pid:starttime` with `phase=ready` (and `picoet.sh` remains backward-compatible with schema-2 and schema-3 reports). Wait for `phase=ready applied_mode=dual` before starting tracking clients. Engines already initialized prior to injection are kept running and warm up enhancement state without forcing an engine rebuild.
 3. **Injector exit codes & recovery rules**:
    - `0` — Attached and `dlopen` succeeded (readiness still confirmed via payload state file).
    - `2` — Safe/known failure; blocks further automatic injection until an explicit mode command or reboot.
@@ -96,4 +100,4 @@ All control actions (`picoet.sh` and `picoet-camera`) serialize on `/data/adb/pi
 
 ## Uninstalling
 
-Uninstall **PicoET-Enhance** in Magisk and reboot. `uninstall.sh` removes known state files, runtime directories, rate/post-processing configs, and transient properties without recursing into unexpected directories or nested mounts.
+Uninstall **PicoET-Enhance** in Magisk and reboot. `uninstall.sh` removes known state files, runtime directories, rate/NPU/post-processing configs, and transient properties without recursing into unexpected directories or nested mounts.

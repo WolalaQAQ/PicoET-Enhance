@@ -1,0 +1,97 @@
+<resources>
+    <string name="cancel">取消</string>
+    <string name="module_status_heading">增强模式</string>
+    <string name="module_enhanced_title">启用 PicoET-Enhance</string>
+    <string name="module_enhanced_hint">关闭后会重启眼追服务并不再注入模块，恢复原厂行为。</string>
+    <string name="module_features_heading">增强功能开关</string>
+    <string name="module_features_hint">在启用增强模式时，可按需分别开关真实瞳孔与左右眼独立表情。</string>
+    <string name="module_pupil_gate_title">真实瞳孔直径</string>
+    <string name="module_pupil_gate_hint">打开服务内门控以输出真实瞳孔直径与逐眼视线数据；关闭后不挂接门控。</string>
+    <string name="module_independent_eyes_title">左右眼独立表情</string>
+    <string name="module_independent_eyes_hint">解除眨眼、眼动方向、瞪眼与眉部的跨眼耦合；关闭后恢复原厂双眼联动，仍保留自定义频率、NPU 挡位与后处理。</string>
+    <string name="module_feature_on">开</string>
+    <string name="module_feature_off">关</string>
+    <string name="module_runtime_loading">正在读取模块状态…</string>
+    <string name="module_runtime_service_unavailable">正在等待眼追服务就绪…</string>
+    <string name="module_runtime_ready">已就绪 · 眼 {0} Hz · 嘴 {1} Hz · NPU 目标 {2}</string>
+    <string name="module_runtime_ready_other">服务已运行（增强未完全就绪）</string>
+    <string name="module_runtime_stock">原厂模式（已关闭增强）</string>
+    <string name="module_runtime_pending">正在等待眼追引擎初始化…</string>
+    <string name="module_runtime_initializing">正在初始化模块…</string>
+    <string name="module_runtime_failed">注入失败 · 请检查模块状态</string>
+    <string name="module_runtime_unsafe">眼追服务正在恢复</string>
+    <string name="module_runtime_unmapped">增强模块未注入</string>
+    <string name="module_runtime_unreported">状态尚未回报</string>
+    <string name="module_clients_busy">当前有 {0} 个追踪客户端连接中。应用设置前请先停止 Bridge 等客户端。</string>
+    <string name="module_clients_busy_generic">检测到追踪客户端正在运行。应用设置前请先停止 Bridge 等客户端。</string>
+    <string name="module_clients_unknown">暂未确认客户端连接状态，应用时会先检查空闲后再重启。</string>
+    <string name="module_clients_idle">当前无追踪客户端连接</string>
+    <string name="module_blocked_notice">连续异常后自动注入已暂停，应用设置后会重置恢复预算并重新尝试。</string>
+    <string name="module_presets_heading">功耗与频率预设</string>
+    <string name="module_presets_hint">可一键选择续航与流畅度组合，也可以在下方单独调节频率和 NPU 挡位。</string>
+    <string name="module_preset_default_perf">满频默认</string>
+    <string name="module_preset_default_perf_hint">90 / 90 Hz · 均衡 NPU。流畅度最高，耗电量相对较高。</string>
+    <string name="module_preset_balanced_save">均衡省电</string>
+    <string name="module_preset_balanced_save_hint">60 / 45 Hz · 低均衡 NPU。兼顾流畅度与续航，降低推理与 NPU 负载。</string>
+    <string name="module_preset_stock_save">原厂省电</string>
+    <string name="module_preset_stock_save_hint">原厂节奏 · 极低功耗 NPU。保留真实瞳孔、左右眼独立与后处理，频率和 NPU 目标与原厂一致。</string>
+    <string name="module_rates_heading">眼追与面捕频率</string>
+    <string name="module_rates_hint">降低目标频率可减少神经网络推理次数与耗电量；嘴部频率不能高于眼追频率。</string>
+    <string name="module_eye_hz_title">眼追目标频率</string>
+    <string name="module_eye_hz_less">更省电</string>
+    <string name="module_eye_hz_more">眼动更跟手</string>
+    <string name="module_mouth_hz_title">面捕（嘴部）目标频率</string>
+    <string name="module_mouth_hz_less">更省电</string>
+    <string name="module_mouth_hz_more">口型更跟手</string>
+    <string name="module_mouth_clamp_note">每次嘴部更新都会同步计算眼部，因此嘴部频率上限受当前眼追频率（{0} Hz）限制。</string>
+    <string name="module_hz_value">{0} Hz</string>
+    <string name="module_hz_range">允许范围：{0} – {1} Hz（默认 {2} Hz）。</string>
+    <string name="module_npu_heading">NPU 性能挡位</string>
+    <string name="module_npu_hint">设置眼嘴引擎初始化时向 NPU 请求的性能级别。挡位越低越省电，但高频率下需要足够算力才不会变慢。</string>
+    <string name="module_npu_low_power_saver">极低功耗（原厂）</string>
+    <string name="module_npu_low_power_saver_hint">PICO 原厂默认挡位，功耗目标最低；适合搭配原厂频率或中低频率使用。</string>
+    <string name="module_npu_low_power_saver_tech">SNPE PerformanceProfile_t = LOW_POWER_SAVER (6)</string>
+    <string name="module_npu_power_saver">低功耗</string>
+    <string name="module_npu_power_saver_hint">偏省电的 NPU 挡位，性能略高于原厂极低功耗。</string>
+    <string name="module_npu_power_saver_tech">SNPE PerformanceProfile_t = POWER_SAVER (2)</string>
+    <string name="module_npu_high_power_saver">较省电</string>
+    <string name="module_npu_high_power_saver_hint">介于低功耗与低均衡之间的省电挡位。</string>
+    <string name="module_npu_high_power_saver_tech">SNPE PerformanceProfile_t = HIGH_POWER_SAVER (7)</string>
+    <string name="module_npu_low_balanced">低均衡</string>
+    <string name="module_npu_low_balanced_hint">较轻量的均衡挡位，适合中高频率下兼顾发热与续航。</string>
+    <string name="module_npu_low_balanced_tech">SNPE PerformanceProfile_t = LOW_BALANCED (8)</string>
+    <string name="module_npu_balanced">均衡（默认）</string>
+    <string name="module_npu_balanced_hint">PicoET-Enhance 默认挡位，可稳定支撑 90 / 90 Hz 全频推理。</string>
+    <string name="module_npu_balanced_tech">SNPE PerformanceProfile_t = BALANCED (0)</string>
+    <string name="module_npu_high_performance">高性能</string>
+    <string name="module_npu_high_performance_hint">更高的 NPU 频率调度，耗电与发热会随之增加。</string>
+    <string name="module_npu_high_performance_tech">SNPE PerformanceProfile_t = HIGH_PERFORMANCE (1)</string>
+    <string name="module_npu_sustained_high_performance">持续高性能</string>
+    <string name="module_npu_sustained_high_performance_hint">持续维持高频调度，耗电与发热明显升高。</string>
+    <string name="module_npu_sustained_high_performance_tech">SNPE PerformanceProfile_t = SUSTAINED_HIGH_PERFORMANCE (4)</string>
+    <string name="module_npu_burst">突发最高</string>
+    <string name="module_npu_burst_hint">最高突发性能挡位，耗电与发热最高，通常无需开启。</string>
+    <string name="module_npu_burst_tech">SNPE PerformanceProfile_t = BURST (5)</string>
+    <string name="module_npu_system_settings">跟随系统</string>
+    <string name="module_npu_system_settings_hint">不主动请求 NPU 性能挡位，交由系统默认策略决定。</string>
+    <string name="module_npu_system_settings_tech">SNPE PerformanceProfile_t = SYSTEM_SETTINGS (3)</string>
+    <string name="module_state_synced">当前设置已生效</string>
+    <string name="module_state_modified">有未应用的修改</string>
+    <string name="module_state_pending_apply">已保存 · 待应用</string>
+    <string name="module_state_verifying">正在核实服务状态…</string>
+    <string name="module_hint_synced">运行中的眼追服务与当前配置一致。</string>
+    <string name="module_hint_modified">请先停止追踪客户端，再点击“应用”保存并重启眼追服务。</string>
+    <string name="module_hint_waiting">正在等待模块后台完成操作，关闭界面不会中断重启。</string>
+    <string name="module_hint_waiting_slow">后台仍在重启并初始化眼追服务，请稍候…</string>
+    <string name="module_refresh">刷新</string>
+    <string name="module_reset_defaults">恢复默认</string>
+    <string name="module_apply_summary_on">模式：增强开启\n真实瞳孔：{0}\n左右眼独立：{1}\n眼追频率：{2} Hz\n嘴部频率：{3} Hz\nNPU 挡位：{4}</string>
+    <string name="module_apply_summary_off">模式：原厂模式（关闭增强）</string>
+    <string name="module_apply_verifying">设置已提交，正在核实眼追服务就绪状态…</string>
+    <string name="module_apply_done">已确认新设置生效，现在可以重新连接追踪客户端。</string>
+    <string name="module_error_worker_unavailable">模块后台尚未回复。请确认已安装配套模块并重启头显。</string>
+    <string name="module_error_operation_wait">后台仍在完成重启操作，请稍后点击“刷新”确认最终状态。</string>
+    <string name="module_error_clients_busy">仍有追踪客户端连接中。请先停止 PicoFacialBridge 及其他追踪应用，再点击“应用”。</string>
+    <string name="module_error_failed">重启后眼追服务报告注入失败，请查看模块日志。</string>
+    <string name="module_error_unsafe">重启后眼追服务进入恢复流程，请稍后刷新状态。</string>
+</resources>

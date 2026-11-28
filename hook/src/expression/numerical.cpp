@@ -326,6 +326,78 @@ void postprocess_eye20(const float input[kEyeChannels], float output[kEyeChannel
     }
 }
 
+void postprocess_eye20_coupled(const float input[kEyeChannels], float output[kEyeChannels], const PostProcessingConfig& config) {
+    float snapshot[kEyeChannels];
+    memcpy(snapshot, input, sizeof(snapshot));
+    memcpy(output, snapshot, sizeof(snapshot));
+    if (!config.eye_enabled) return;
+
+    const float blink_l = snapshot[Blink];
+    const float blink_r = snapshot[kChannelsPerEye + Blink];
+    const float blink_diff = fabsf(blink_l - blink_r);
+
+    // Stock 0x623e0..0x62474: average left and right brows before nonlinear brow curve.
+    const float down = 0.5f * (snapshot[BrowDown] + snapshot[kChannelsPerEye + BrowDown]);
+    const float up = 0.5f * (snapshot[BrowInnerUp] + snapshot[kChannelsPerEye + BrowInnerUp]);
+    float down4 = down * down;
+    float up4 = up * up;
+    down4 = down * down4;
+    up4 = up * up4;
+    down4 = down * down4;
+    up4 = up * up4;
+    if (config.brow_power != 4) {
+        down4 = powf(fabsf(down), static_cast<float>(config.brow_power));
+        up4 = powf(fabsf(up), static_cast<float>(config.brow_power));
+    }
+    const double denominator = static_cast<double>(down4 + up4) + 1e-10;
+    const double down_weight = static_cast<double>(down4) / denominator;
+    const double up_weight = static_cast<double>(up4) / denominator;
+    const float processed_down = static_cast<float>(down_weight * static_cast<double>(down + up));
+    const float processed_up = static_cast<float>(up_weight * static_cast<double>(up + processed_down));
+    float linked_up = processing_mix(up, processed_up, config.brow_curve);
+    float linked_down = processing_mix(down, processed_down, config.brow_curve);
+
+    // Stock 0x62478..0x624bc: average mirrored EyeLook and EyeWide when |BlinkL - BlinkR| < 0.7f.
+    if (blink_diff < 0.7f) {
+        const float avg_down = 0.5f * (snapshot[LookDown] + snapshot[kChannelsPerEye + LookDown]);
+        const float avg_in_out = 0.5f * (snapshot[LookIn] + snapshot[kChannelsPerEye + LookOut]);
+        const float avg_out_in = 0.5f * (snapshot[LookOut] + snapshot[kChannelsPerEye + LookIn]);
+        const float avg_up = 0.5f * (snapshot[LookUp] + snapshot[kChannelsPerEye + LookUp]);
+        const float avg_wide = 0.5f * (snapshot[Wide] + snapshot[kChannelsPerEye + Wide]);
+        output[LookDown] = output[kChannelsPerEye + LookDown] = avg_down;
+        output[LookIn] = output[kChannelsPerEye + LookOut] = avg_in_out;
+        output[LookOut] = output[kChannelsPerEye + LookIn] = avg_out_in;
+        output[LookUp] = output[kChannelsPerEye + LookUp] = avg_up;
+        output[Wide] = output[kChannelsPerEye + Wide] = avg_wide;
+    }
+
+    // Stock 0x624c0..0x62508: shared Wide->Brow and max(BlinkL, BlinkR)->Brow linkage.
+    if (linked_up < static_cast<float>(config.wide_brow_threshold)) {
+        linked_up = processing_mix(linked_up,
+            output[Wide] * static_cast<float>(config.wide_brow_gain) + linked_up, config.wide_brow);
+    }
+    if (linked_down < static_cast<float>(config.blink_brow_threshold)) {
+        const float max_blink = blink_l < blink_r ? blink_r : blink_l;
+        linked_down = processing_mix(linked_down,
+            max_blink * static_cast<float>(config.blink_brow_gain) + linked_down, config.blink_brow);
+    }
+    output[BrowDown] = output[kChannelsPerEye + BrowDown] = linked_down;
+    output[BrowInnerUp] = output[kChannelsPerEye + BrowInnerUp] = linked_up;
+    output[BrowOuterUp] = processing_mix(snapshot[BrowOuterUp], linked_up, config.inner_outer);
+    output[kChannelsPerEye + BrowOuterUp] =
+        processing_mix(snapshot[kChannelsPerEye + BrowOuterUp], linked_up, config.inner_outer);
+
+    // Stock 0x6250c..0x6259c: cross-eye Blink blend followed by endpoint snapping.
+    const float blend_k = (static_cast<double>(blink_r) > 0.7 || static_cast<double>(blink_l) > 0.7) ? -9.0f : -3.0f;
+    const float weight = expf(blend_k * blink_diff);
+    const float complement = 1.0f - weight;
+    const float blended_l = blink_r * weight + blink_l * complement;
+    const float blended_r = blink_l * weight + blink_r * complement;
+    output[Blink] = processing_mix(blended_l, blink_endpoint(blended_l, config), config.blink_endpoints);
+    output[kChannelsPerEye + Blink] =
+        processing_mix(blended_r, blink_endpoint(blended_r, config), config.blink_endpoints);
+}
+
 void reset_filter(FilterState &state) {
     state = {};
 }

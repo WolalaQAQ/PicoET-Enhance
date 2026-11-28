@@ -39,7 +39,7 @@ abstract class ProcessingActivity extends Activity {
 
     final int id(String key) { return getResources().getIdentifier(key, "string", getPackageName()); }
     final String s(String key) { return localized.getString(id(key)); }
-    private String fmt(String key, Object... values) {
+    final String fmt(String key, Object... values) {
         String result = s(key);
         for (int i = 0; i < values.length; ++i) result = result.replace("{" + i + "}", String.valueOf(values[i]));
         return result;
@@ -115,7 +115,7 @@ abstract class ProcessingActivity extends Activity {
             if (savedInstance != null && savedInstance.containsKey("applied_snapshot"))
                 state.applied = ProcessingSettings.parse(savedInstance.getString("applied_snapshot"));
         } catch (IllegalArgumentException error) { Toast.makeText(this, s("draft_invalid"), Toast.LENGTH_LONG).show(); }
-        channel = new PanelChannel(new File(createDeviceProtectedStorageContext().getFilesDir(), "control"));
+        channel = new PanelChannel(new File(createDeviceProtectedStorageContext().getFilesDir(), "control"), PanelChannel.LANE_TUNING);
         pending = preferences.getString("pending", ""); pendingAction = preferences.getString("pending_action", "");
         if (pendingAction.equals("read")) {
             pending = ""; pendingAction = "";
@@ -128,6 +128,11 @@ abstract class ProcessingActivity extends Activity {
         String next = localized.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("zh") ? "en" : "zh";
         preferences.edit().putString("language", next).apply();
         recreate();
+    }
+
+    final void invalidateAppliedProcessing() {
+        state.applied = null;
+        if (panel != null) refreshControls();
     }
 
     final View tuningPanel() {

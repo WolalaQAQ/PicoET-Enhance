@@ -226,6 +226,34 @@ int main(int argc, char** argv) {
             CHECK(format_postprocessing(config) == format_postprocessing(raw_postprocessing()));
     }
     parser_tests(); bypass_tests();
+    // Verify coupled eye postprocessing restores stock cross-eye coupling.
+    {
+        float raw[kEyeChannels] {};
+        raw[BrowDown] = 0.6f; raw[10 + BrowDown] = 0.0f;
+        raw[BrowInnerUp] = 0.8f; raw[10 + BrowInnerUp] = 0.0f;
+        raw[Blink] = 0.5f; raw[10 + Blink] = 0.1f;
+        raw[LookDown] = 0.8f; raw[10 + LookDown] = 0.2f;
+        raw[LookIn] = 0.9f; raw[10 + LookOut] = 0.1f;
+        raw[LookOut] = 0.1f; raw[10 + LookIn] = 0.7f;
+        raw[Wide] = 0.8f; raw[10 + Wide] = 0.2f;
+        float indep[kEyeChannels] {}, coupled[kEyeChannels] {};
+        postprocess_eye20(raw, indep);
+        postprocess_eye20_coupled(raw, coupled);
+        // Independent keeps eyes separate; coupled averages brows, mirrored looks, wide, and blends blink.
+        CHECK(std::fabs(indep[BrowInnerUp] - indep[10 + BrowInnerUp]) > 0.3f);
+        CHECK(std::fabs(coupled[BrowInnerUp] - coupled[10 + BrowInnerUp]) < 1e-6f);
+        CHECK(std::fabs(coupled[BrowDown] - coupled[10 + BrowDown]) < 1e-6f);
+        CHECK(std::fabs(coupled[LookDown] - 0.5f) < 1e-6f && std::fabs(coupled[10 + LookDown] - 0.5f) < 1e-6f);
+        CHECK(std::fabs(coupled[LookIn] - 0.5f) < 1e-6f && std::fabs(coupled[10 + LookOut] - 0.5f) < 1e-6f);
+        CHECK(std::fabs(coupled[LookOut] - 0.4f) < 1e-6f && std::fabs(coupled[10 + LookIn] - 0.4f) < 1e-6f);
+        CHECK(std::fabs(coupled[Wide] - 0.5f) < 1e-6f && std::fabs(coupled[10 + Wide] - 0.5f) < 1e-6f);
+        CHECK(coupled[Blink] < indep[Blink] && coupled[10 + Blink] > indep[10 + Blink]);
+        // When |BlinkL - BlinkR| >= 0.7f, stock keeps EyeLook and EyeWide unaveraged.
+        raw[Blink] = 0.9f; raw[10 + Blink] = 0.05f;
+        postprocess_eye20_coupled(raw, coupled);
+        CHECK(std::fabs(coupled[LookIn] - 0.9f) < 1e-6f && std::fabs(coupled[10 + LookOut] - 0.1f) < 1e-6f);
+        CHECK(std::fabs(coupled[Wide] - 0.8f) < 1e-6f && std::fabs(coupled[10 + Wide] - 0.2f) < 1e-6f);
+    }
     preset_tests(balanced_postprocessing()); preset_tests(responsive_postprocessing());
 #ifdef PICOET_TEST_BASELINE
     baseline_tests();
