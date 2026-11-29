@@ -11,7 +11,7 @@ public final class ModuleStateTest {
             + "saved.independent_eyes=1\n"
             + "saved.eye_hz=60\n"
             + "saved.mouth_hz=45\n"
-            + "saved.npu_profile=low_balanced\n"
+            + "saved.npu_profile=high_power_saver\n"
             + "runtime.service_ready=1\n"
             + "runtime.phase=ready\n"
             + "runtime.mode=dual\n"
@@ -19,26 +19,28 @@ public final class ModuleStateTest {
             + "runtime.independent_eyes=1\n"
             + "runtime.eye_hz=60\n"
             + "runtime.mouth_hz=45\n"
-            + "runtime.npu_profile=low_balanced\n"
+            + "runtime.npu_profile=high_power_saver\n"
             + "runtime.client_state=idle\n"
             + "runtime.clients=0\n"
             + "runtime.blocked=0\n";
         ModuleState state = ModuleState.parse(sample);
         check(state.saved.enhanced && state.saved.pupilGate && state.saved.independentEyes);
         check(state.saved.eyeHz == 60 && state.saved.mouthHz == 45);
-        check(state.saved.npuProfile.equals("low_balanced"));
+        check(state.saved.npuProfile.equals("high_power_saver"));
         check(state.runtimeServiceReady && state.runtimeIndependentEyes == 1);
         check(state.matchesRuntime(state.saved));
         check(!state.matchesRuntime(state.saved.withPupilGate(false)));
         check(!state.matchesRuntime(state.saved.withIndependentEyes(false)));
         check(state.saved.matchingPreset().equals("balanced_save"));
+        check(ModuleState.Draft.defaults().npuProfile.equals("low_balanced"));
+        check(ModuleState.Draft.defaults().matchingPreset().equals("default_perf"));
         check("idle".equals(state.runtimeClientState) && state.runtimeClients == 0 && !state.isBusy() && !state.runtimeBlocked);
 
         // Power presets preserve pupilGate and independentEyes switches.
         ModuleState.Draft customFeatures = ModuleState.Draft.defaults().withPupilGate(false).withIndependentEyes(false);
         ModuleState.Draft presetKept = customFeatures.withPreset("balanced_save");
         check(presetKept.enhanced && !presetKept.pupilGate && !presetKept.independentEyes);
-        check(presetKept.eyeHz == 60 && presetKept.mouthHz == 45 && presetKept.npuProfile.equals("low_balanced"));
+        check(presetKept.eyeHz == 60 && presetKept.mouthHz == 45 && presetKept.npuProfile.equals("high_power_saver"));
         check(presetKept.matchingPreset().equals("balanced_save"));
 
         // Eye Hz reduction automatically clamps mouth Hz.
@@ -121,7 +123,7 @@ public final class ModuleStateTest {
                 sample.replace("runtime.independent_eyes=1", "runtime.independent_eyes=2"),
                 sample.replace("saved.eye_hz=60", "saved.eye_hz=0"),
                 sample.replace("saved.mouth_hz=45", "saved.mouth_hz=70"),
-                sample.replace("saved.npu_profile=low_balanced", "saved.npu_profile=unknown"),
+                sample.replace("saved.npu_profile=high_power_saver", "saved.npu_profile=unknown"),
                 sample.replace("runtime.service_ready=1", "runtime.service_ready=2"),
                 sample.replace("runtime.phase=ready", "runtime.phase=mystery"),
                 sample.replace("runtime.client_state=idle", "runtime.client_state=other"),

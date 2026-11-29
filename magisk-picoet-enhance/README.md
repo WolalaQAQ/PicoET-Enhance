@@ -44,7 +44,7 @@ Technical reference for the installed Magisk module at `/data/adb/modules/picoet
 | `/data/local/tmp/picoet-mode`, `/data/local/tmp/picoet-gate` | Saved mode (`dual`/`off`) and gate (`on`/`off`), written atomically with `u:object_r:shell_data_file:s0` |
 | `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz` | Optional startup-only rate overrides (positive integers `1..90`; defaults `90/90`, mouth clamped to eye; survive upgrades) |
 | `/data/local/tmp/picoet-independent-eyes` | Optional startup-only independent per-eye expressions flag (`1`/`0` or `on`/`off`; default `1`; survives upgrades) |
-| `/data/local/tmp/picoet-npu-profile` | Optional startup-only SNPE NPU performance profile (`0..8` or name; default `balanced`/`0`, stock `low_power_saver`/`6`; survives upgrades) |
+| `/data/local/tmp/picoet-npu-profile` | Optional startup-only SNPE NPU performance profile (`0..8` or name; default `low_balanced`/`8`, stock `low_power_saver`/`6`; survives upgrades) |
 | `/data/local/tmp/picoet-postprocessing.conf` | Saved 44-parameter post-processing config (`version=1`, `key=value`, max 16 KiB; read once at payload startup; survives upgrades) |
 | `/data/local/tmp/picoet-hook.log` | Payload runtime log |
 | `/data/local/tmp/picoet-runtime/` | Private runtime directory holding per-PID payload state reports (`<pid>.state`) and async `unsafe` tokens |
@@ -71,9 +71,9 @@ sh "$MOD/picoet.sh" apply-module      # validate stdin module draft, save params
 "$MOD/bin/picoet-config" read|check|write|defaults|balanced|responsive|raw|module-read|module-check|module-write
 ```
 
-- Fresh installs initialize `dual/on` at 90/90 Hz and `balanced` (`0`); upgrades preserve existing mode, rate, and NPU files.
+- Fresh installs initialize `dual/on` at 90/90 Hz and `low_balanced` (`8`); upgrades preserve existing mode, rate, and NPU files.
 - `status` reports `effective_eye_hz`, `effective_mouth_hz`, and `effective_npu_profile` (configured startup targets, not measured FPS or live hardware clocks), `phase`, `applied_mode`, `applied_gate`, active `dumpsys` clients, and the last 5 lines of `/data/local/tmp/picoet-hook.log`.
-- To apply rate or NPU profile overrides, stop tracking clients, write `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz`, and/or `/data/local/tmp/picoet-npu-profile`, and run `picoet.sh dual`. Delete the files and re-run `dual` to restore `90/90 Hz` and `balanced`.
+- To apply rate or NPU profile overrides, stop tracking clients, write `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz`, and/or `/data/local/tmp/picoet-npu-profile`, and run `picoet.sh dual`. Delete the files and re-run `dual` to restore `90/90 Hz` and `low_balanced`.
 - `picoet-config write` reads from `stdin` and rejects invalid, duplicate, or unknown keys. Malformed or improperly owned post-processing config files fail explicitly at payload startup rather than silently falling back.
 
 ## Injection Lifecycle & Recovery Budgets

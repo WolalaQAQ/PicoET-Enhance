@@ -8,7 +8,7 @@ final class ModuleState {
     static final int MAX_HZ = 90;
     static final int DEFAULT_EYE_HZ = 90;
     static final int DEFAULT_MOUTH_HZ = 90;
-    static final String DEFAULT_NPU_PROFILE = "balanced";
+    static final String DEFAULT_NPU_PROFILE = "low_balanced";
     static final String STOCK_NPU_PROFILE = "low_power_saver";
     static final int[] QUICK_RATES = {24, 45, 60, 72, 90};
     static final String[] PRESETS = {"default_perf", "balanced_save", "stock_save"};
@@ -89,8 +89,8 @@ final class ModuleState {
 
         static Draft preset(String id) {
             switch (id) {
-                case "default_perf": return new Draft(true, true, true, 90, 90, "balanced");
-                case "balanced_save": return new Draft(true, true, true, 60, 45, "low_balanced");
+                case "default_perf": return new Draft(true, true, true, 90, 90, "low_balanced");
+                case "balanced_save": return new Draft(true, true, true, 60, 45, "high_power_saver");
                 case "stock_save": return new Draft(true, true, true, 24, 24, "low_power_saver");
                 default: throw new IllegalArgumentException("Unknown preset: " + id);
             }

@@ -15,6 +15,7 @@ static void check(bool condition, const char* label) {
 }
 
 int main() {
+    check(kDefaultNpuProfile == 8 && std::string(npu_profile_name(kDefaultNpuProfile)) == "low_balanced", "default profile is low_balanced");
     // 1. Verify all 9 SNPE 1.61.0.3616 PerformanceProfile_t entries by code and name.
     const struct { uint32_t code; const char* name; } expected[] = {
         {0, "balanced"},

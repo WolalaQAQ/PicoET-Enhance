@@ -91,11 +91,11 @@ sh /data/adb/modules/picoet-enhance/picoet.sh status
   - **真实瞳孔直径**：独立控制是否挂接服务内门控（`isBusinessDev -> 1`）以输出真实瞳孔直径与逐眼视线数据。
   - **左右眼独立表情**：独立控制是否解除眨眼、眼动方向、瞪眼与眉部的跨眼耦合；关闭后恢复原厂双眼联动，仍保留自定义频率、NPU 挡位与后处理调节。
 - **快速功耗预设**：
-  - **满频默认**：眼 `90 Hz` / 嘴 `90 Hz` / NPU `均衡（默认）`，响应最跟手，推理负载相对较高。
-  - **均衡省电**：眼 `60 Hz` / 嘴 `45 Hz` / NPU `低均衡`，降低目标推理频率与 NPU 挡位，兼顾流畅度与续航。
+  - **满频默认**：眼 `90 Hz` / 嘴 `90 Hz` / NPU `低均衡（默认）`，满频稳定追踪并采用较轻量的 DSP 调度。
+  - **均衡省电**：眼 `60 Hz` / 嘴 `45 Hz` / NPU `较省电`，降低目标推理频率并下降一档 NPU 频率，兼顾流畅度与续航。
   - **原厂省电**：眼 `24 Hz` / 嘴 `24 Hz` / NPU `极低功耗（原厂）`，保留真实瞳孔直径、左右眼独立表情与后处理调节，目标频率与 NPU 挡位保持与原厂一致。
 - **眼追与面捕频率（1–90 Hz）**：提供 `24` / `45` / `60` / `72` / `90 Hz` 快捷挡位，也可通过滑块、`◀`/`▶` 微调或点击数值精确输入。每次嘴部更新都会同步计算眼部，因此嘴部目标频率上限自动受当前眼追频率约束。
-- **NPU 性能挡位**：支持 PICO OS 5.13.7（SNPE 1.61.0.3616）全部 9 个 `PerformanceProfile_t` 挡位，按低功耗到高性能目标依次为 `极低功耗（原厂，6）`、`低功耗（2）`、`较省电（7）`、`低均衡（8）`、`均衡（默认，0）`、`高性能（1）`、`持续高性能（4）`、`突发最高（5）`，另提供 `跟随系统（3）` 将调度交由系统默认策略。
+- **NPU 性能挡位**：支持 PICO OS 5.13.7（SNPE 1.61.0.3616）全部 9 个 `PerformanceProfile_t` 挡位，按低功耗到高性能目标依次为 `极低功耗（原厂，6）`、`低功耗（2）`、`较省电（7）`、`低均衡（默认，8）`、`均衡（0）`、`高性能（1）`、`持续高性能（4）`、`突发最高（5）`，另提供 `跟随系统（3）` 将调度交由系统默认策略。
 - **应用流程**：修改先保存在界面草稿中；停止 **PicoFacialBridge** 及其他眼追 / 面捕客户端后点击底栏 **应用**，模块会校验参数、保存配置并重启 `pxreyetrackingservice` 使新设置生效（不会重启头显）。
 
 ### 后处理标签页
@@ -221,19 +221,19 @@ sh /data/adb/modules/picoet-enhance/picoet.sh reload-processing
 | --- | ---: | --- |
 | `/data/local/tmp/picoet-eye-hz` | `90` | 眼部表情目标频率（`1–90`）；`90` 表示处理每个符合接纳条件的新帧 |
 | `/data/local/tmp/picoet-mouth-hz` | `90` | 嘴部表情目标频率（`1–90`）；上限受眼部频率约束（每个嘴帧同时计算眼部） |
-| `/data/local/tmp/picoet-npu-profile` | `balanced`（`0`） | SNPE 性能挡位，可填名称或数字：`low_power_saver`（`6`，原厂）、`power_saver`（`2`）、`high_power_saver`（`7`）、`low_balanced`（`8`）、`balanced`（`0`，默认）、`high_performance`（`1`）、`sustained_high_performance`（`4`）、`burst`（`5`）、`system_settings`（`3`） |
+| `/data/local/tmp/picoet-npu-profile` | `low_balanced`（`8`） | SNPE 性能挡位，可填名称或数字：`low_power_saver`（`6`，原厂）、`power_saver`（`2`）、`high_power_saver`（`7`）、`low_balanced`（`8`，默认）、`balanced`（`0`）、`high_performance`（`1`）、`sustained_high_performance`（`4`）、`burst`（`5`）、`system_settings`（`3`） |
 
-示例 — 保持眼部 60 Hz、嘴部 45 Hz、NPU 切到低均衡：
+示例 — 保持眼部 60 Hz、嘴部 45 Hz、NPU 切到较省电：
 
 ```sh
 echo 60 > /data/local/tmp/picoet-eye-hz
 echo 45 > /data/local/tmp/picoet-mouth-hz
-echo low_balanced > /data/local/tmp/picoet-npu-profile
+echo high_power_saver > /data/local/tmp/picoet-npu-profile
 sh /data/adb/modules/picoet-enhance/picoet.sh dual
 sh /data/adb/modules/picoet-enhance/picoet.sh status
 ```
 
-删除上述文件并再次执行 `picoet.sh dual` 即可恢复默认 `90/90 Hz` 与 `balanced`。自定义设置在升级后保留，普通模式（`off`）不受其影响。
+删除上述文件并再次执行 `picoet.sh dual` 即可恢复默认 `90/90 Hz` 与 `low_balanced`。自定义设置在升级后保留，普通模式（`off`）不受其影响。
 
 </details>
 

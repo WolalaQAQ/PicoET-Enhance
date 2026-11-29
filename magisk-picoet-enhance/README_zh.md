@@ -44,7 +44,7 @@
 | `/data/local/tmp/picoet-mode`、`/data/local/tmp/picoet-gate` | 保存的模式（`dual`/`off`）与门控（`on`/`off`），以 `u:object_r:shell_data_file:s0` 标签原子写入 |
 | `/data/local/tmp/picoet-eye-hz`、`/data/local/tmp/picoet-mouth-hz` | 可选的启动期目标频率覆盖（正整数 `1..90`，默认 `90/90`，嘴部不超过眼部，升级保留） |
 | `/data/local/tmp/picoet-independent-eyes` | 可选的启动期左右眼独立表情开关（`1`/`0` 或 `on`/`off`，默认 `1`，升级保留） |
-| `/data/local/tmp/picoet-npu-profile` | 可选的启动期 SNPE NPU 性能挡位（`0..8` 或挡位名，默认 `balanced`/`0`，原厂为 `low_power_saver`/`6`，升级保留） |
+| `/data/local/tmp/picoet-npu-profile` | 可选的启动期 SNPE NPU 性能挡位（`0..8` 或挡位名，默认 `low_balanced`/`8`，原厂为 `low_power_saver`/`6`，升级保留） |
 | `/data/local/tmp/picoet-postprocessing.conf` | 已保存的 44 参数后处理配置（`version=1`、`key=value`，上限 16 KiB；载荷启动时读取一次，升级保留） |
 | `/data/local/tmp/picoet-hook.log` | 注入载荷运行日志 |
 | `/data/local/tmp/picoet-runtime/` | 私有运行期目录，存放按 PID 命名的载荷状态报告（`<pid>.state`）与异步 `unsafe` 标记 |
@@ -71,9 +71,9 @@ sh "$MOD/picoet.sh" apply-module      # 校验 stdin 模块草稿、保存参数
 "$MOD/bin/picoet-config" read|check|write|defaults|balanced|responsive|raw|module-read|module-check|module-write
 ```
 
-- 首次安装默认初始化为 `dual/on`（90/90 Hz、`balanced`/`0`）；升级保留已有的模式、频率与 NPU 挡位文件。
+- 首次安装默认初始化为 `dual/on`（90/90 Hz、`low_balanced`/`8`）；升级保留已有的模式、频率与 NPU 挡位文件。
 - `status` 输出 `effective_eye_hz`、`effective_mouth_hz` 与 `effective_npu_profile`（启动期生效的配置目标，非实测帧率或实时硬件频率）、`phase`、`applied_mode`、`applied_gate`、`dumpsys` 客户端连接数，以及 `/data/local/tmp/picoet-hook.log` 末尾 5 行。
-- 修改目标频率或 NPU 挡位时，先停止追踪客户端，写入 `/data/local/tmp/picoet-eye-hz`、`/data/local/tmp/picoet-mouth-hz` 和 / 或 `/data/local/tmp/picoet-npu-profile`，再运行 `picoet.sh dual`；删除对应文件并再次执行 `dual` 即可恢复 `90/90 Hz` 与 `balanced`。
+- 修改目标频率或 NPU 挡位时，先停止追踪客户端，写入 `/data/local/tmp/picoet-eye-hz`、`/data/local/tmp/picoet-mouth-hz` 和 / 或 `/data/local/tmp/picoet-npu-profile`，再运行 `picoet.sh dual`；删除对应文件并再次执行 `dual` 即可恢复 `90/90 Hz` 与 `low_balanced`。
 - `picoet-config write` 从 `stdin` 读取并拒绝非法、重复或未知字段；若启动时发现后处理配置文件损坏或属主异常，载荷会明确报错而非静默回退。
 
 ## 注入生命周期与恢复预算

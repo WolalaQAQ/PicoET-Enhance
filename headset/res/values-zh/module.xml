@@ -30,9 +30,9 @@
     <string name="module_presets_heading">功耗与频率预设</string>
     <string name="module_presets_hint">可一键选择续航与流畅度组合，也可以在下方单独调节频率和 NPU 挡位。</string>
     <string name="module_preset_default_perf">满频默认</string>
-    <string name="module_preset_default_perf_hint">90 / 90 Hz · 均衡 NPU。流畅度最高，耗电量相对较高。</string>
+    <string name="module_preset_default_perf_hint">90 / 90 Hz · 低均衡 NPU。满频稳定追踪，同时采用较轻量的 DSP 功耗调度。</string>
     <string name="module_preset_balanced_save">均衡省电</string>
-    <string name="module_preset_balanced_save_hint">60 / 45 Hz · 低均衡 NPU。兼顾流畅度与续航，降低推理与 NPU 负载。</string>
+    <string name="module_preset_balanced_save_hint">60 / 45 Hz · 较省电 NPU。兼顾流畅度与续航，实际降低推理频率与 NPU 挡位。</string>
     <string name="module_preset_stock_save">原厂省电</string>
     <string name="module_preset_stock_save_hint">原厂节奏 · 极低功耗 NPU。保留真实瞳孔、左右眼独立与后处理，频率和 NPU 目标与原厂一致。</string>
     <string name="module_rates_heading">眼追与面捕频率</string>
@@ -55,13 +55,13 @@
     <string name="module_npu_power_saver_hint">偏省电的 NPU 挡位，性能略高于原厂极低功耗。</string>
     <string name="module_npu_power_saver_tech">SNPE PerformanceProfile_t = POWER_SAVER (2)</string>
     <string name="module_npu_high_power_saver">较省电</string>
-    <string name="module_npu_high_power_saver_hint">介于低功耗与低均衡之间的省电挡位。</string>
+    <string name="module_npu_high_power_saver_hint">比低均衡下降一档 NPU 频率，适合搭配 45–60 Hz 使用以明显省电。</string>
     <string name="module_npu_high_power_saver_tech">SNPE PerformanceProfile_t = HIGH_POWER_SAVER (7)</string>
-    <string name="module_npu_low_balanced">低均衡</string>
-    <string name="module_npu_low_balanced_hint">较轻量的均衡挡位，适合中高频率下兼顾发热与续航。</string>
+    <string name="module_npu_low_balanced">低均衡（默认）</string>
+    <string name="module_npu_low_balanced_hint">PicoET-Enhance 默认挡位，可稳定支撑 90 / 90 Hz 全频推理并采用较轻量的 DSP 调度。</string>
     <string name="module_npu_low_balanced_tech">SNPE PerformanceProfile_t = LOW_BALANCED (8)</string>
-    <string name="module_npu_balanced">均衡（默认）</string>
-    <string name="module_npu_balanced_hint">PicoET-Enhance 默认挡位，可稳定支撑 90 / 90 Hz 全频推理。</string>
+    <string name="module_npu_balanced">均衡</string>
+    <string name="module_npu_balanced_hint">标准均衡挡位，可稳定支撑 90 / 90 Hz 全频推理，DSP 调度略高于低均衡。</string>
     <string name="module_npu_balanced_tech">SNPE PerformanceProfile_t = BALANCED (0)</string>
     <string name="module_npu_high_performance">高性能</string>
     <string name="module_npu_high_performance_hint">更高的 NPU 频率调度，耗电与发热会随之增加。</string>

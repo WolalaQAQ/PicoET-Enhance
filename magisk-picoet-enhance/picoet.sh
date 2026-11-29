@@ -17,7 +17,7 @@
 #   /data/local/tmp/picoet-eye-hz, picoet-mouth-hz : startup-only positive integer
 #       targets, capped at 90; defaults 90/90, mouth clamped to eye. Restart needed.
 #   /data/local/tmp/picoet-npu-profile : startup-only SNPE PerformanceProfile_t
-#       (0..8 or name, default balanced=0, stock low_power_saver=6). Restart needed.
+#       (0..8 or name, default low_balanced=8, stock low_power_saver=6). Restart needed.
 
 # Magisk may invoke ./action.sh; the injector requires an absolute payload path.
 MODDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
@@ -518,7 +518,7 @@ case "$MODE" in
         r_blocked=0
         [ -f "$BLOCKED" ] && r_blocked=1
         printf 'version=1\nsaved.mode=%s\nsaved.pupil_gate=%s\nsaved.independent_eyes=%s\nsaved.eye_hz=%s\nsaved.mouth_hz=%s\nsaved.npu_profile=%s\nruntime.service_ready=%s\nruntime.phase=%s\nruntime.mode=%s\nruntime.gate=%s\nruntime.independent_eyes=%s\nruntime.eye_hz=%s\nruntime.mouth_hz=%s\nruntime.npu_profile=%s\nruntime.client_state=%s\nruntime.clients=%s\nruntime.blocked=%s\n' \
-            "${s_mode:-off}" "${s_gate:-1}" "${s_indep:-1}" "${s_eye:-90}" "${s_mouth:-90}" "${s_npu:-balanced}" \
+            "${s_mode:-off}" "${s_gate:-1}" "${s_indep:-1}" "${s_eye:-90}" "${s_mouth:-90}" "${s_npu:-low_balanced}" \
             "$SERVICE_READY" "$PHASE" "$APPLIED_MODE" "$APPLIED_GATE" "$EFFECTIVE_INDEPENDENT_EYES" \
             "$EFFECTIVE_EYE_HZ" "$EFFECTIVE_MOUTH_HZ" "$EFFECTIVE_NPU_PROFILE" \
             "$CLIENT_STATE" "$CLIENT_COUNT" "$r_blocked"
