@@ -3411,13 +3411,16 @@ impl Runtime {
     }
 
     pub fn head_command(&self, action: &str, step: usize) -> Result<usize, String> {
-        self.inner
-            .model
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or("Start the v24a model first")?
-            .head_command(action, step)
+        let mut model_guard = self.inner.model.lock().unwrap();
+        let model = model_guard.as_mut().ok_or("Start the v24a model first")?;
+        let count = model.head_command(action, step)?;
+        if matches!(action, "finish" | "reset") {
+            let desc = model.describe();
+            drop(model_guard);
+            let mut state = self.inner.state.lock().unwrap();
+            state.description = desc;
+        }
+        Ok(count)
     }
     pub fn config_path(&self) -> &Path {
         &self.inner.config_path
@@ -4701,18 +4704,25 @@ mod tests {
         };
         let hdr = make_header(1, 77, JPEG, 100);
         let mut cfg = RuntimeConfig::default();
-        // curated mode: JawOpen=stock, TongueLeft=model, CheekPuffLeft/Right=model, LipFunnelUpper/Lower=stock
+        // curated mode: JawOpen=stock, TongueLeft=model, CheekPuffLeft/Right=model, LipFunnelUpper/Lower=model
         cfg.mouth_mode = "curated".to_string();
 
         let merged = merge_mouth_prediction(&pred, &hdr, &cfg, Some(&(rec.clone(), now)), None, now);
         assert!((merged["channels"]["JawOpen"].as_f64().unwrap() - 0.85).abs() < 1e-5);
         assert!((merged["channels"]["TongueLeft"].as_f64().unwrap() - 0.77).abs() < 1e-5);
-        // CheekPuff children are both model -> aggregate parent CheekPuff comes from model
+        // CheekPuff and MouthFunnel children are both model -> aggregate parents come from model
         assert!((merged["channels"]["CheekPuff"].as_f64().unwrap() - 0.44).abs() < 1e-5);
-        // MouthFunnel children are both stock -> LipFunnelUpper/Lower and MouthFunnel come from stock final33[MouthFunnel]
-        assert!((merged["channels"]["LipFunnelUpper"].as_f64().unwrap() - 0.60).abs() < 1e-5);
-        assert!((merged["channels"]["LipFunnelLower"].as_f64().unwrap() - 0.60).abs() < 1e-5);
-        assert!((merged["channels"]["MouthFunnel"].as_f64().unwrap() - 0.60).abs() < 1e-5);
+        assert!((merged["channels"]["LipFunnelUpper"].as_f64().unwrap() - 0.31).abs() < 1e-5);
+        assert!((merged["channels"]["LipFunnelLower"].as_f64().unwrap() - 0.35).abs() < 1e-5);
+        assert!((merged["channels"]["MouthFunnel"].as_f64().unwrap() - 0.33).abs() < 1e-5);
+
+        // hybrid mode: MouthFunnel children are both stock -> LipFunnelUpper/Lower and MouthFunnel come from stock final33[MouthFunnel]
+        cfg.mouth_mode = "hybrid".to_string();
+        let merged_hybrid =
+            merge_mouth_prediction(&pred, &hdr, &cfg, Some(&(rec.clone(), now)), None, now);
+        assert!((merged_hybrid["channels"]["LipFunnelUpper"].as_f64().unwrap() - 0.60).abs() < 1e-5);
+        assert!((merged_hybrid["channels"]["LipFunnelLower"].as_f64().unwrap() - 0.60).abs() < 1e-5);
+        assert!((merged_hybrid["channels"]["MouthFunnel"].as_f64().unwrap() - 0.60).abs() < 1e-5);
 
         // Now test "off" channel sets valid_mask=1 and value=0.0
         let mut custom = resolve_channel_sources("curated", None, None);

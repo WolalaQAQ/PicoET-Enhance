@@ -41,9 +41,12 @@ CURATED_MODEL_TARGETS = (
     # 9 pure extended channels missing in PICO stock
     'TongueLeft', 'TongueRight', 'TongueUp', 'TongueDown', 'TongueRoll',
     'CheekSuckLeft', 'CheekSuckRight', 'MouthTightenerLeft', 'MouthTightenerRight',
-    # Synced tongue extension (PICO stock misses left/short/roll tongue) + left/right split cheek puff
-    'TongueOut', 'CheekPuffLeft', 'CheekPuffRight',
-    # 6 native channels with severe JawOpen / TongueOut crosstalk in PICO stock
+    # 8 split channels that PICO stock only exposes as merged aggregates
+    'CheekPuffLeft', 'CheekPuffRight',
+    'MouthUpperLeft', 'MouthUpperRight', 'MouthLowerLeft', 'MouthLowerRight',
+    'LipFunnelUpper', 'LipFunnelLower',
+    # 7 native channels with severe crosstalk or synced tongue extension
+    'TongueOut',
     'MouthSmileL', 'MouthSmileR', 'MouthFrownL', 'MouthFrownR', 'MouthUpperUpL', 'MouthUpperUpR',
 )
 CURATED_STOCK_TARGETS = tuple(name for name in ROUTABLE_CHANNELS if name not in CURATED_MODEL_TARGETS)
@@ -58,8 +61,8 @@ MOUTH_PRESETS = {
 assert len(ROUTABLE_CHANNELS) == 46
 assert len(PURE_EXTENDED_CHANNELS) == 9
 assert len(STOCK_CAPABLE_CHANNELS) == 37
-assert len(CURATED_MODEL_TARGETS) == 18
-assert len(CURATED_STOCK_TARGETS) == 28
+assert len(CURATED_MODEL_TARGETS) == 24
+assert len(CURATED_STOCK_TARGETS) == 22
 
 
 def validate_channel_sources(channel_sources):

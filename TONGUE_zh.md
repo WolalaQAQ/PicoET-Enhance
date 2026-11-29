@@ -43,9 +43,9 @@ cargo run --release --manifest-path pc-studio/src-tauri/Cargo.toml
 
 工作台会自动在局域网（UDP `45681`）搜索头显：仅发现一台时自动选中，发现多台时从下拉列表选择；若局域网隔离广播，可在 **设置 → 头显与端口连接** 手动填写地址与端口。
 
-使用默认 50 通道模型时，先查看 DINOv3 License，再点击 **同意许可并下载 v24a**。PC Studio 会校验 FP16 ONNX、JSON 描述文件和许可证的发行哈希，并选用全模型路由。可选镜像需提供相同的三个文件。若从本地导入，将 `.onnx` 与同名 `.json` 放在同一目录，再点击 **选择文件**。
+使用默认 50 通道模型时，先查看 DINOv3 License，再点击 **同意许可并下载 v24a**。PC Studio 会校验 FP16 ONNX、JSON 描述文件和许可证的发行哈希，并自动保存模型路径（不改动当前通道分流预设或滤波设置）。可选镜像需提供相同的三个文件。若从本地导入，将 `.onnx` 与同名 `.json` 放在同一目录，再点击 **选择文件**。
 
-开始追踪后，点击 **15 秒舌部校准**。依次保持放松、伸舌、向左、向右、向上、向下和卷舌，直到界面提示下一步。每步采集 15 个有效帧。六个舌通道的个人映射保存在本机，只对当前模型生效；其余 44 个通道保留模型原始输出。点击 **恢复默认舌部映射** 可删除个人映射。
+点击 **15 秒舌部校准** 后会进入「采集」引导界面（若尚未开启追踪会自动拉起），配合实时嘴部相机画面、动作参考图、倒计时与语音提示，依次完成放松、伸舌、向左、向右、向上、向下和卷舌（每步采集 15 个有效帧，支持暂停、重做或跳过卷舌）。六个舌通道的个人映射保存在本机，只对当前模型生效；其余 44 个通道保留模型原始输出。点击 **恢复默认舌部映射** 可删除个人映射。
 
 ### ONNX Runtime DLL 与推理后端
 
@@ -127,14 +127,14 @@ python camera-source/device.py stop   --serial <serial> --state pc-studio/user-d
 
 | 预设 | 原厂通道数 | 模型通道数 | 说明 |
 |---|---:|---:|---|
-| **精选混合**（`curated`，推荐默认） | 28 | 18 | 稳定基础口型交由头显原生 `final33` 直接驱动，缺失、单侧拆分与原厂串扰严重的通道交由新模型 |
+| **精选混合**（`curated`，推荐默认） | 22 | 24 | 稳定基础口型交由头显原生 `final33` 直接驱动，原厂缺失、原厂仅合并与原厂串扰严重的通道交由新模型 |
 | **原厂全量混合**（`hybrid`） | 37 | 9 | 头显支持的 37 项均优先用原生值，仅 9 项原厂缺失通道用新模型 |
 | **仅新模型**（`model_only`） | 0 | 46 | 全部 46 项均由 PC 模型驱动，不订阅头显原厂结果流（`LABELS`） |
 
-**精选混合（`curated`）**交由新模型的 18 项通道包括：
+**精选混合（`curated`）**交由新模型的 24 项通道包括：
 - **9 项原厂缺失通道**：`TongueLeft`、`TongueRight`、`TongueUp`、`TongueDown`、`TongueRoll`、`CheekSuckLeft`、`CheekSuckRight`、`MouthTightenerLeft`、`MouthTightenerRight`
-- **3 项耦合或单侧拆分通道**：`TongueOut`、`CheekPuffLeft`、`CheekPuffRight`
-- **6 项原厂串扰明显通道**：`MouthSmileL`、`MouthSmileR`、`MouthFrownL`、`MouthFrownR`、`MouthUpperUpL`、`MouthUpperUpR`
+- **8 项原厂仅合并通道**：`CheekPuffLeft`、`CheekPuffRight`、`MouthUpperLeft`、`MouthUpperRight`、`MouthLowerLeft`、`MouthLowerRight`、`LipFunnelUpper`、`LipFunnelLower`
+- **7 项舌部同步及原厂串扰明显通道**：`TongueOut`、`MouthSmileL`、`MouthSmileR`、`MouthFrownL`、`MouthFrownR`、`MouthUpperUpL`、`MouthUpperUpR`
 
 三套预设共用下方的 **逐项调整形态键来源** 表格（46 项按解剖部位分 6 组，覆盖 29 项独立原厂键、8 项由头显聚合源拆分出的独立键，以及 9 项可切「新模型／关闭」的扩展键）。修改任意单项后会自动切换为 `custom`；只要有至少 1 路选择原厂，就会复用同一条 `PSL1` 连接读取头显结果。
 

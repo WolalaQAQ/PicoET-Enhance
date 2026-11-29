@@ -74,6 +74,15 @@ h2 { font-size: 15px; font-weight: 650; margin: 0; color: #2b4440; }
 .model-file strong { display: block; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #model-location { display: block; font-size: 10px; color: #98a69d; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 250px; }
 #model-browse { font-size: 11px; padding: 8px 12px; background: #f4f7f3; }
+.model-actions { margin-top: 10px; gap: 8px; }
+.model-actions button { font-size: 11px; padding: 7px 12px; }
+#head-guide { background: #edf7f2; border-color: #b6decb; color: #165e55; }
+#head-guide:hover:not(:disabled) { background: #dcf0e6; border-color: var(--accent); }
+#head-status-badge[data-active="true"] { background: #dcefe4; color: #1f6f57; border-color: #b6decb; }
+.model-mirror-box { margin-top: 10px; }
+.model-mirror-box > summary { font-size: 11px; color: var(--muted); }
+.model-mirror-box[open] > summary { margin-bottom: 8px; }
+#head-progress { display: block; margin-top: 8px; color: #1f6f57; }
 .run-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0 26px; }
 .actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .actions button { font-size: 11px; }
@@ -351,9 +360,7 @@ html[data-guiding="true"] #guide-hint { font-size:12px; flex:1; margin:0; }
 .morph-meta { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:3px; }
 .morph-meta code { font-family:Consolas, monospace; font-size:10px; color:#6d8278; }
 .morph-tag { font-size:10px; padding:1px 6px; border-radius:999px; font-weight:600; line-height:1.4; }
-.morph-tag[data-quality="good"] { background:#dcf1e6; color:#15654c; }
 .morph-tag[data-quality="merged"] { background:#e4f0f6; color:#275d73; }
-.morph-tag[data-quality="weak"] { background:#f5efe3; color:#7e5c26; }
 .morph-tag[data-quality="missing"] { background:#eceff0; color:#667577; }
 .source-seg { display:inline-flex; flex-shrink:0; border:1px solid #d5dfda; border-radius:7px; overflow:hidden; background:#fff; }
 .source-btn { border:0; border-radius:0; padding:5px 8px; font-size:11px; font-weight:600; background:transparent; color:#667874; white-space:nowrap; }

@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0-beta.2] - 2026-11-29
+
+### Changes
+- **Guided 15-second personal tongue calibration**: Integrated the 7-step tongue calibration directly into the Capture guide view with live mouth camera preview, reference expression images, preparation/hold countdowns, spoken prompts, and pause, redo, skip-roll, and cancel controls. Starting calibration launches live tracking automatically when stopped, and the Tracking page now shows a live personal-calibration status badge.
+- **Model download UX & configuration preservation**: Downloading or selecting the default `v24a` model now only sets the model path and no longer overwrites your channel-routing preset or One-Euro filter parameters. Once `v24a` is downloaded or active, the license/download button and mirror box hide automatically and the config is saved.
+- **Curated hybrid preset & morph-target labels**: Completed the **Curated hybrid** preset so all 8 merged-only headset targets (`CheekPuffLeft/Right`, `MouthUpperLeft/Right`, `MouthLowerLeft/Right`, `LipFunnelUpper/Lower`) are driven by the PC model alongside the 9 missing targets and 7 tongue-sync/crosstalk targets (**22 native / 24 model**, previously 28 / 18). Removed the "Native: clean / weak" badges from the per-target routing table, keeping only **Missing in native** and **Native: merged** tags plus a matching **Missing / merged** filter chip.
+
+### Notes
+- `versionCode` is 34. Headset native hooks and the companion app have no functional changes from `v2.8.0` / `v2.9.0-beta.1`; existing headsets only need to update PC Studio on Windows.
+- Default `v24a` FP16 model weights are unchanged and continue to download with SHA-256 verification from the `v2.9.0-beta.1` release assets.
+
 ## [2.9.0-beta.1] - 2026-11-29
 
 This is the first public pre-release of **PicoET-Enhance** with **PC-side 90 Hz whole-mouth and tongue tracking** (built on top of `v2.8.0`; it does not replace the stable release channel).

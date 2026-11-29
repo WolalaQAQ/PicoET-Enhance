@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {createApp, createTauriFetcher, captureProgress, deriveView, channelValue, requestJson, PRIMARY_CHANNELS, ROUTABLE_CHANNELS, MOUTH_PRESETS, PAGES, routePage, EXPRESSION_POLL_MS} from "../web/app.mjs";
+import {createApp, createTauriFetcher, captureProgress, deriveView, channelValue, requestJson, PRIMARY_CHANNELS, ROUTABLE_CHANNELS, MOUTH_PRESETS, PAGES, routePage, EXPRESSION_POLL_MS, TONGUE_CALIB_PRESET_ID, TONGUE_CALIB_FRAMES} from "../web/app.mjs";
 import {DIAGNOSTIC_GROUPS, messages, preferredLanguage, initialLanguage, errorMessage, LANGUAGE_KEY, PINNED_CHANNELS_KEY} from "../web/i18n.mjs";
 
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
@@ -880,15 +880,19 @@ test("cancelling the model picker keeps the current model and settings unchanged
   const {app, server, el} = setup(t); await app.init(); await app.chooseModel();
   assert.equal(el("model_path").value, server.config.model_path); assert.equal(app.state.dirty, false);
 });
-test("selecting the verified v24a pair activates all model channels and FONC filter parameters", async t => {
+test("selecting the verified v24a pair only sets model_path and leaves routing and filter settings untouched", async t => {
   const {app, server, el} = setup(t);
   await app.init();
+  el("preset-hybrid").emit("click");
+  el("filter_min_cutoff").value = "6.5";
+  el("filter_beta").value = "2.5";
+  const beforeRouting = {...app.state.channelSources};
   server.selectedModel = {cancelled:false, path:"models/v24a.onnx", default_model:true};
   await app.chooseModel();
   assert.equal(el("model_path").value, server.selectedModel.path);
-  assert.ok(Object.values(app.state.channelSources).every(source => source === "model"));
-  assert.equal(el("filter_min_cutoff").value, "2.2");
-  assert.equal(el("filter_beta").value, "3.5");
+  assert.deepEqual(app.state.channelSources, beforeRouting);
+  assert.equal(el("filter_min_cutoff").value, "6.5");
+  assert.equal(el("filter_beta").value, "2.5");
 });
 test("file dialog cannot open twice and late completion cannot update a destroyed page", async t => {
   const {app, server, el} = setup(t); await app.init(); let resolve;
@@ -1078,7 +1082,7 @@ test("three routing presets, 46-target customization, filters and bilingual swit
   assert.equal(el("preset-curated").attributes["aria-pressed"], "true");
   assert.equal(el("preset-hybrid").attributes["aria-pressed"], "false");
   assert.equal(el("preset-model-only").attributes["aria-pressed"], "false");
-  assert.match(el("hybrid-channels-summary").textContent, /Native 28 · Model 18/);
+  assert.match(el("hybrid-channels-summary").textContent, /Native 22 · Model 24/);
   assert.equal(el("hybrid-live-hint").hidden, false);
   assert.equal(el("hybrid-live-hint").textContent, messages.en.hybridStockWaiting);
 
@@ -1108,12 +1112,15 @@ test("three routing presets, 46-target customization, filters and bilingual swit
   app.morphControls.get("TongueRoll").offBtn.emit("click");
   assert.equal(app.state.dirty, true);
   assert.equal(el("routing-preset-badge").textContent, messages.en.presetStateCustom);
-  assert.match(el("hybrid-channels-summary").textContent, /Native 29 · Model 16 · Off 1/);
+  assert.match(el("hybrid-channels-summary").textContent, /Native 23 · Model 22 · Off 1/);
 
   app.setLanguage("zh-CN");
   assert.equal(el("routing-preset-badge").textContent, messages["zh-CN"].presetStateCustom);
   assert.equal(el("preset-curated-title").textContent, messages["zh-CN"].presetCuratedTitle);
-  assert.equal(app.morphControls.get("JawOpen").tagEl.textContent, messages["zh-CN"].tagGood);
+  assert.equal(app.morphControls.get("JawOpen").tagEl, null);
+  assert.equal(app.morphControls.get("MouthSmileL").tagEl, null);
+  assert.equal(app.morphControls.get("LipFunnelUpper").tagEl.textContent, messages["zh-CN"].tagMerged);
+  assert.equal(app.morphControls.get("TongueLeft").tagEl.textContent, messages["zh-CN"].tagMissing);
   assert.equal(el("channel-search").attributes.placeholder, messages["zh-CN"].channelSearchPlaceholder);
 
   await app.save();
@@ -1122,6 +1129,8 @@ test("three routing presets, 46-target customization, filters and bilingual swit
   assert.equal(customPost.channel_sources.MouthSmileL, "stock");
   assert.equal(customPost.channel_sources.TongueRoll, "off");
   assert.equal(customPost.channel_sources.JawOpen, "stock");
+  assert.equal(customPost.channel_sources.LipFunnelUpper, "model");
+  assert.equal(customPost.channel_sources.MouthUpperLeft, "model");
   assert.equal(server.status.running, true);
 
   // Filter chips and search do not mark settings dirty.
@@ -1129,10 +1138,12 @@ test("three routing presets, 46-target customization, filters and bilingual swit
   assert.equal(app.state.dirty, false);
   assert.equal(app.morphControls.get("MouthSmileL").rowEl.hidden, false);
   assert.equal(app.morphControls.get("TongueLeft").rowEl.hidden, true);
-  el("filter-good").emit("click");
+  el("filter-limited").emit("click");
   assert.equal(app.morphControls.get("LipFunnelUpper").rowEl.hidden, false);
   assert.equal(app.morphControls.get("CheekPuffLeft").rowEl.hidden, false);
+  assert.equal(app.morphControls.get("TongueLeft").rowEl.hidden, false);
   assert.equal(app.morphControls.get("MouthSmileL").rowEl.hidden, true);
+  assert.equal(app.morphControls.get("JawOpen").rowEl.hidden, true);
   el("filter-all").emit("click");
   el("channel-search").value = "funnel";
   el("channel-search").emit("input");
@@ -1267,10 +1278,11 @@ test("expression monitor renders 50 anatomical channels with live origin tags, r
   el("expr-src-native").emit("click");
   assert.equal(app.rows.get("channel-table/JawOpen").cellEl.hidden, false);
   assert.equal(app.rows.get("channel-table/MouthPucker").cellEl.hidden, false);
-  assert.equal(app.rows.get("channel-table/LipFunnelUpper").cellEl.hidden, false);
+  assert.equal(app.rows.get("channel-table/LipFunnelUpper").cellEl.hidden, true);
   assert.equal(app.rows.get("channel-table/TongueLeft").cellEl.hidden, true);
   el("expr-src-model").emit("click");
   assert.equal(app.rows.get("channel-table/TongueLeft").cellEl.hidden, false);
+  assert.equal(app.rows.get("channel-table/LipFunnelUpper").cellEl.hidden, false);
   assert.equal(app.rows.get("channel-table/JawOpen").cellEl.hidden, true);
   assert.equal(app.rows.get("channel-table/TongueRoll").cellEl.hidden, true);
   el("expr-src-all").emit("click");
@@ -2154,4 +2166,187 @@ test("missing ONNX Runtime dynamic library maps to clear bilingual guidance", ()
   assert.match(messages["zh-CN"].ortMissing, /onnxruntime\.dll/);
   assert.match(messages["zh-CN"].ortMissing, /PicoET-PC-Studio\.exe/);
   assert.match(messages["zh-CN"].ortMissing, /ORT_DYLIB_PATH/);
+});
+
+test("15s tongue calibration runs inside the Capture guide with reference images, focus mode, voice, pause, skip-roll and reset", async t => {
+  let clock = 1000;
+  let nextTimerId = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  const timers = {
+    setInterval(fn, ms) { const id = nextTimerId++; intervals.set(id, {fn, ms}); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    setTimeout(fn, ms) { const id = nextTimerId++; timeouts.set(id, {fn, ms}); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
+  };
+  const spoken = [];
+  const speech = {cancel() {}, speak(u) { spoken.push(u); }};
+  class Utterance { constructor(text) { this.text = text; this.lang = ""; } }
+
+  const f = setup(t, {now: () => clock, timers, speech, Utterance});
+  f.doc.documentElement.attributes = {};
+  f.doc.documentElement.setAttribute = (k, v) => { f.doc.documentElement.attributes[k] = v; };
+  for (const id of ["TongueOut", "TongueLeft", "TongueRight", "TongueUp", "TongueDown", "TongueRoll"]) {
+    f.server.reference.poses.push({
+      id,
+      title: {en: id, zh: id},
+      instruction: {en: `Do ${id}`, zh: `做 ${id}`},
+      front: `${id}.webp`,
+      profile: `${id}-profile.webp`,
+      animation: `${id}-motion.webp`,
+      provenance: [],
+    });
+  }
+  f.server.status.model.fonc_enabled = true;
+  f.server.status.model.personal_head_active = false;
+  const headCalls = [];
+  const stepCounts = Array(7).fill(0);
+  f.server.before = (path, opts) => {
+    if (path !== "/api/model/head") return null;
+    const body = JSON.parse(opts.body);
+    headCalls.push(body);
+    if (body.action === "start" || body.action === "cancel") {
+      stepCounts.fill(0);
+      return Response.json(0);
+    }
+    if (body.action === "step") {
+      stepCounts[body.step] = 0;
+      return Response.json(0);
+    }
+    if (body.action === "step_status") {
+      stepCounts[body.step] = Math.min(TONGUE_CALIB_FRAMES, stepCounts[body.step] + 5);
+      return Response.json(stepCounts[body.step]);
+    }
+    if (body.action === "pause") return Response.json(0);
+    if (body.action === "skip") {
+      stepCounts[body.step] = 0;
+      return Response.json(0);
+    }
+    if (body.action === "finish") {
+      f.server.status.model.personal_head_active = true;
+      return Response.json(0);
+    }
+    if (body.action === "reset") {
+      f.server.status.model.personal_head_active = false;
+      return Response.json(0);
+    }
+    return Response.json(0);
+  };
+
+  await f.app.init();
+  // Clicking the Tracking card's 15s tongue calibration button navigates to Capture and picks tongue_calib.
+  f.el("head-guide").emit("click");
+  assert.equal(f.app.state.page, "recording");
+  assert.equal(f.el("capture-preset").value, TONGUE_CALIB_PRESET_ID);
+  assert.equal(f.el("capture-action-list").children.length, 7);
+  assert.equal(f.el("record-consent-row").hidden, true);
+  assert.equal(f.el("record-options").hidden, true);
+  assert.equal(f.el("review").hidden, true);
+  assert.equal(f.el("guide-prepare").value, "3");
+  assert.equal(f.el("record-start").textContent, messages.en.calibStart);
+
+  // Start live tracking, enable voice, then start guided calibration.
+  await f.app.start("live");
+  f.el("voice-enabled").checked = true;
+  f.el("voice-enabled").emit("change");
+  await f.app.startCalibration();
+  assert.equal(f.app.state.calib.active, true);
+  assert.equal(f.doc.documentElement.attributes["data-guiding"], "true");
+  assert.equal(f.el("capture-progress-count").textContent, "1 / 7");
+  assert.equal(f.el("reference-image").src, "./guide-reference/neutral.webp");
+  assert.ok(spoken.length >= 1);
+
+  // Advance steps 0..5 through prepare (3s) + hold (15 frames via 3 polls of +5).
+  const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  for (let s = 0; s < 6; s++) {
+    assert.equal(f.app.state.calib.index, s);
+    assert.equal(f.app.state.calib.phase, "prepare");
+    clock += 3100;
+    const prepTimer = f.app.state.calib.timer;
+    intervals.get(prepTimer).fn();
+    await flush();
+    assert.equal(f.app.state.calib.phase, "hold");
+    if (s === 1) {
+      // During hold on TongueOut, still front image + side profile are shown.
+      assert.equal(f.el("reference-image").src, "./guide-reference/TongueOut.webp");
+      assert.equal(f.el("reference-profile-image").src, "./guide-reference/TongueOut-profile.webp");
+      // Pause and resume cleanly redoes the step from prepare.
+      await f.app.pauseCalibration();
+      assert.equal(f.app.state.calib.paused, true);
+      f.app.resumeCalibration();
+      assert.equal(f.app.state.calib.paused, false);
+      assert.equal(f.app.state.calib.phase, "prepare");
+      assert.equal(f.el("reference-image").src, "./guide-reference/TongueOut-motion.webp");
+      clock += 3100;
+      intervals.get(f.app.state.calib.timer).fn();
+      await flush();
+      assert.equal(f.app.state.calib.phase, "hold");
+    }
+    for (let p = 0; p < 3; p++) {
+      const holdTimer = f.app.state.calib.timer;
+      if (holdTimer != null) await intervals.get(holdTimer).fn();
+    }
+  }
+
+  // Step 6 is TongueRoll: Skip roll button is visible and finishes calibration cleanly.
+  assert.equal(f.app.state.calib.index, 6);
+  assert.equal(f.el("guide-skip").hidden, false);
+  assert.equal(f.el("guide-skip").textContent, messages.en.calibSkipRoll);
+  await f.app.skipCalibRoll();
+  assert.equal(f.app.state.calib.active, false);
+  assert.equal(f.app.state.calib.phase, "done");
+  assert.equal(f.doc.documentElement.attributes["data-guiding"], "false");
+  assert.equal(f.el("head-status-badge").textContent, messages.en.headBadgeActive);
+  assert.equal(f.el("head-status-badge").attributes["data-active"], "true");
+  assert.ok(headCalls.some(c => c.action === "skip" && c.step === 6));
+  assert.ok(headCalls.some(c => c.action === "finish"));
+
+  // Restoring default head sends reset and updates status badge.
+  await f.app.resetPersonalHead();
+  assert.ok(headCalls.some(c => c.action === "reset"));
+  assert.equal(f.el("head-status-badge").textContent, messages.en.headBadgeDefault);
+  assert.equal(f.el("head-status-badge").attributes["data-active"], "false");
+});
+
+test("guided tongue calibration auto-starts live tracking when stopped and supports manual mode and cancel", async t => {
+  const f = setup(t);
+  f.server.status.model.fonc_enabled = true;
+  const headCalls = [];
+  f.server.before = (path, opts) => {
+    if (path !== "/api/model/head") return null;
+    const body = JSON.parse(opts.body);
+    headCalls.push(body);
+    return Response.json(0);
+  };
+  await f.app.init();
+  f.app.openCalibGuide();
+  f.el("guide-mode").value = "manual";
+  f.el("guide-mode").emit("change");
+  await f.app.startCalibration();
+  assert.ok(f.server.calls.some(c => c.path === "/api/start" && JSON.parse(c.body).mode === "live"));
+  assert.equal(f.app.state.calib.active, true);
+  assert.equal(f.app.state.calib.automatic, false);
+  assert.equal(f.el("guide-ready").hidden, false);
+  await f.app.cancelCalibration();
+  assert.equal(f.app.state.calib.active, false);
+  assert.ok(headCalls.some(c => c.action === "cancel"));
+});
+
+test("default v24a download hides the download button and mirror box once downloaded and persists config", async t => {
+  const f = setup(t);
+  f.server.config.model_path = "";
+  f.server.before = (path) => {
+    if (path === "/api/model/default") return Response.json("models/v24a-fp16/vft_student_50_fp16.onnx");
+    return null;
+  };
+  await f.app.init();
+  assert.equal(f.el("default-download").hidden, false);
+  assert.equal(f.el("model-mirror-box").hidden, false);
+  assert.equal(f.el("head-guide").hidden, true);
+  await f.el("default-download").emit("click");
+  assert.equal(f.el("default-download").hidden, true);
+  assert.equal(f.el("model-mirror-box").hidden, true);
+  assert.equal(f.el("head-guide").hidden, false);
+  assert.equal(f.el("head-progress").textContent, messages.en.v24aReady);
+  assert.ok(f.server.calls.some(c => c.path === "/api/config" && JSON.parse(c.body).model_path.endsWith("vft_student_50_fp16.onnx")));
 });

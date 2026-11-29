@@ -245,7 +245,7 @@ pub const STOCK_CAPABLE_CHANNELS: [&str; 37] = [
     "LipFunnelLower",
 ];
 
-pub const CURATED_MODEL_TARGETS: [&str; 18] = [
+pub const CURATED_MODEL_TARGETS: [&str; 24] = [
     "TongueLeft",
     "TongueRight",
     "TongueUp",
@@ -255,9 +255,15 @@ pub const CURATED_MODEL_TARGETS: [&str; 18] = [
     "CheekSuckRight",
     "MouthTightenerLeft",
     "MouthTightenerRight",
-    "TongueOut",
     "CheekPuffLeft",
     "CheekPuffRight",
+    "MouthUpperLeft",
+    "MouthUpperRight",
+    "MouthLowerLeft",
+    "MouthLowerRight",
+    "LipFunnelUpper",
+    "LipFunnelLower",
+    "TongueOut",
     "MouthSmileL",
     "MouthSmileR",
     "MouthFrownL",
@@ -448,7 +454,7 @@ mod tests {
         assert_eq!(ROUTABLE_CHANNELS.len(), 46);
         assert_eq!(PURE_EXTENDED_CHANNELS.len(), 9);
         assert_eq!(STOCK_CAPABLE_CHANNELS.len(), 37);
-        assert_eq!(CURATED_MODEL_TARGETS.len(), 18);
+        assert_eq!(CURATED_MODEL_TARGETS.len(), 24);
         assert_eq!(ALL_VALID, 0x3ffffffffffff);
         let unique: HashSet<&str> = CHANNELS.iter().copied().collect();
         assert_eq!(unique.len(), 50);

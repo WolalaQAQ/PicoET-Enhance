@@ -43,9 +43,9 @@ PC Studio runs as a single-instance desktop app with system-tray support and doe
 
 The workbench automatically discovers matching headsets on your LAN over UDP `45681`: a single device is selected automatically, or you can pick one from the list when several are present. If your network isolates discovery broadcasts, enter the address and port manually under **Settings → Headset & ports**.
 
-For the default 50-channel model, review the DINOv3 License and choose **Accept license and download v24a**. PC Studio verifies the FP16 ONNX file, JSON sidecar and license against the release hashes and selects model-only routing. An optional mirror must serve the same three files. To use local files, keep the `.onnx` and same-name `.json` together, then use **Choose file**.
+For the default 50-channel model, review the DINOv3 License and choose **Accept license and download v24a**. PC Studio verifies the FP16 ONNX file, JSON sidecar, and license against the release hashes and saves the model path without changing your routing preset or filter settings. An optional mirror must serve the same three files. To use local files, keep the `.onnx` and same-name `.json` together, then use **Choose file**.
 
-Start tracking and choose **15-second tongue calibration**. Hold each displayed pose until the next appears: rest, tongue out, left, right, up, down and roll. Each pose needs 15 usable mouth frames. PC Studio saves the six personal tongue mappings locally for that model; the other 44 channels retain their model outputs. **Restore default head** removes the saved mapping.
+Choose **15-second tongue calibration** to open the guided Capture view (starting live tracking automatically if stopped). Follow the live mouth preview, reference expression images, countdowns, and spoken prompts through rest, tongue out, left, right, up, down, and roll (15 usable frames per pose, with pause, redo, and skip-roll controls). PC Studio saves the six personal tongue mappings locally for that model; the other 44 channels retain their model outputs. **Restore default head** removes the saved mapping.
 
 ### ONNX Runtime DLL & inference backends
 
@@ -127,14 +127,14 @@ Pick a preset under **Settings → Channel routing presets** (`mouth_mode`). Sav
 
 | Preset | Native targets | Model targets | Behavior |
 |---|---:|---:|---|
-| **Curated hybrid** (`curated`, default) | 28 | 18 | Headset native `final33` drives 28 stable mouth shapes; the model drives missing, split, and severe-crosstalk targets |
+| **Curated hybrid** (`curated`, default) | 22 | 24 | Headset native `final33` drives 22 stable mouth shapes; the model drives missing, merged-only, and severe-crosstalk targets |
 | **Full native hybrid** (`hybrid`) | 37 | 9 | All 37 headset-supported targets prefer native output; the 9 missing targets use the model |
 | **Model only** (`model_only`) | 0 | 46 | All 46 morph targets come from the PC model without opening the headset `LABELS` stream |
 
-The 18 model-driven targets in **Curated hybrid** (`curated`) are:
+The 24 model-driven targets in **Curated hybrid** (`curated`) are:
 - **9 missing in native**: `TongueLeft`, `TongueRight`, `TongueUp`, `TongueDown`, `TongueRoll`, `CheekSuckLeft`, `CheekSuckRight`, `MouthTightenerLeft`, `MouthTightenerRight`
-- **3 coupled or split**: `TongueOut`, `CheekPuffLeft`, `CheekPuffRight`
-- **6 prone to native crosstalk**: `MouthSmileL`, `MouthSmileR`, `MouthFrownL`, `MouthFrownR`, `MouthUpperUpL`, `MouthUpperUpR`
+- **8 merged-only in native**: `CheekPuffLeft`, `CheekPuffRight`, `MouthUpperLeft`, `MouthUpperRight`, `MouthLowerLeft`, `MouthLowerRight`, `LipFunnelUpper`, `LipFunnelLower`
+- **7 tongue-sync and severe native-crosstalk targets**: `TongueOut`, `MouthSmileL`, `MouthSmileR`, `MouthFrownL`, `MouthFrownR`, `MouthUpperUpL`, `MouthUpperUpR`
 
 All three presets edit the same **Adjust source per morph target** table below (46 targets across 6 anatomical groups: 29 direct native controls, 8 subdivided controls split from aggregate headset slots, and 9 pure extensions switchable between `model` and `off`). Changing any individual target switches the badge to `custom`, and a single shared `PSL1` stream opens whenever at least one target uses native output.
 

@@ -1458,6 +1458,7 @@ impl FaceModel {
             "fallbacks": self.meta.fallbacks,
             "model_kind": "face50",
             "fonc_enabled": self.fonc.is_some(),
+            "personal_head_active": self.personal.as_ref().is_some_and(|p| p.active()),
             "schema": SCHEMA,
             "channels": FACE_CHANNELS.as_slice(),
             "trained_channels": self.trained_channels,

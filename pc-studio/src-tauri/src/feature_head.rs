@@ -51,6 +51,68 @@ mod tests {
         restored.command("reset", 0, &native).unwrap();
         assert!(!load().active());
     }
+
+    #[test]
+    fn pause_redo_cancel_and_skip_tongue_roll_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guide =
+            FeatureHead::load(dir.path().to_owned(), "fixture".into(), "modelhash".into()).unwrap();
+        let mut native = FastCosineHead {
+            dim: DIM,
+            w_unit: vec![0.; 50 * DIM],
+            scale: [1.; 50],
+            bias: [0.; 50],
+        };
+        let roll_idx = TONGUE_IDXS[5];
+        native.w_unit[roll_idx * DIM + 9] = 0.75;
+        native.scale[roll_idx] = 2.0;
+        native.bias[roll_idx] = -0.25;
+
+        // Collect steps 0..6, pausing and redoing step 2 mid-way.
+        let mut ts_ns = 1_000_000_000u64;
+        for step in 0..6 {
+            guide.command("step", step, &native).unwrap();
+            let mut feature = vec![0.; DIM];
+            feature[step] = 1.;
+            if step == 2 {
+                for _ in 0..5 {
+                    guide.collect(&feature, Some(ts_ns));
+                    ts_ns += 100_000_000;
+                }
+                assert_eq!(guide.command("step_status", 2, &native).unwrap(), 5);
+                guide.command("pause", 2, &native).unwrap();
+                assert!(!guide.collecting());
+                // Redoing step 2 clears the partial 5 frames cleanly.
+                guide.command("step", 2, &native).unwrap();
+                assert_eq!(guide.command("step_status", 2, &native).unwrap(), 0);
+            }
+            for _ in 0..FRAMES {
+                guide.collect(&feature, Some(ts_ns));
+                ts_ns += 100_000_000;
+            }
+            assert_eq!(guide.command("step_status", step, &native).unwrap(), FRAMES);
+        }
+        // Skip TongueRoll (step 6) and finish.
+        guide.command("skip", 6, &native).unwrap();
+        assert_eq!(guide.command("step_status", 6, &native).unwrap(), 0);
+        guide.command("finish", 0, &native).unwrap();
+        assert!(guide.active());
+        let profile = guide.profile.as_ref().unwrap();
+        // TongueRoll row keeps native prior when skipped.
+        assert!((profile.rows[5][9] - 1.5).abs() < 1e-6);
+        assert!((profile.rows[5][DIM] - (-0.25)).abs() < 1e-6);
+        // Core tongue channels are fitted.
+        assert!(profile.rows[0][1] > 1.0);
+        assert!(profile.rows[1][2] > 1.0);
+
+        // Starting and cancelling a later calibration preserves the saved profile.
+        guide.command("start", 0, &native).unwrap();
+        guide.command("step", 0, &native).unwrap();
+        guide.command("cancel", 0, &native).unwrap();
+        assert!(guide.active());
+        assert!(!guide.collecting());
+        assert_eq!(guide.command("status", 0, &native).unwrap(), 0);
+    }
 }
 
 const DIM: usize = 512;
@@ -74,14 +136,21 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 // Damped Newton with a conjugate-gradient Hessian solve. The bias is the last
 // feature (always 1) and receives the same prior penalty as the other weights.
-fn fit(rows: &[Vec<f64>], channel: usize, prior: Vec<f64>) -> Result<Vec<f32>, String> {
-    let observed: Vec<_> = rows
+fn fit(steps: &[Vec<Vec<f64>>; 7], channel: usize, prior: Vec<f64>) -> Result<Vec<f32>, String> {
+    let observed: Vec<_> = steps
         .iter()
         .enumerate()
-        .filter_map(|(i, x)| label(i / FRAMES, channel).map(|positive| (x, positive)))
+        .flat_map(|(step, rows)| {
+            label(step, channel)
+                .into_iter()
+                .flat_map(move |positive| rows.iter().map(move |x| (x, positive)))
+        })
         .collect();
     let positives = observed.iter().filter(|(_, p)| *p).count();
     let negatives = observed.len() - positives;
+    if positives == 0 || negatives == 0 {
+        return Ok(prior.into_iter().map(|w| w as f32).collect());
+    }
     let mut coef = prior.clone();
     for _ in 0..50 {
         let mut grad: Vec<_> = coef
@@ -157,7 +226,7 @@ pub struct FeatureHead {
     id: String,
     hash: String,
     profile: Option<Profile>,
-    samples: Vec<Vec<f64>>,
+    step_samples: [Vec<Vec<f64>>; 7],
     step: Option<usize>,
     last_ns: Option<u64>,
 }
@@ -168,6 +237,16 @@ impl FeatureHead {
     }
     pub fn active(&self) -> bool {
         self.profile.is_some()
+    }
+    fn clear_session(&mut self) {
+        for rows in &mut self.step_samples {
+            rows.clear();
+        }
+        self.step = None;
+        self.last_ns = None;
+    }
+    fn total_samples(&self) -> usize {
+        self.step_samples.iter().map(Vec::len).sum()
     }
     pub fn load(dir: PathBuf, id: String, hash: String) -> Result<Self, String> {
         let path = dir.join(format!("tongue-head-{hash}.json"));
@@ -194,7 +273,7 @@ impl FeatureHead {
             id,
             hash,
             profile,
-            samples: vec![],
+            step_samples: std::array::from_fn(|_| Vec::new()),
             step: None,
             last_ns: None,
         })
@@ -206,16 +285,31 @@ impl FeatureHead {
         native: &FastCosineHead,
     ) -> Result<usize, String> {
         match action {
-            "start" => {
-                self.samples.clear();
+            "start" | "cancel" => {
+                self.clear_session();
+            }
+            "pause" => {
                 self.step = None;
                 self.last_ns = None;
             }
-            "step" if step < 7 && self.samples.len() == step * FRAMES => {
+            "step" if step < 7 => {
+                self.step_samples[step].clear();
                 self.step = Some(step);
+                self.last_ns = None;
+            }
+            "skip" if step == 6 => {
+                self.step_samples[6].clear();
+                self.step = None;
+                self.last_ns = None;
+            }
+            "step_status" if step < 7 => {
+                return Ok(self.step_samples[step].len());
             }
             "status" => {}
-            "finish" if self.samples.len() == 7 * FRAMES => {
+            "finish"
+                if self.step_samples[..6].iter().all(|v| v.len() == FRAMES)
+                    && (self.step_samples[6].is_empty() || self.step_samples[6].len() == FRAMES) =>
+            {
                 let mut rows = Vec::new();
                 for (j, &c) in TONGUE_IDXS.iter().enumerate() {
                     let mut prior: Vec<_> = native.w_unit[c * DIM..(c + 1) * DIM]
@@ -223,7 +317,7 @@ impl FeatureHead {
                         .map(|v| (v * native.scale[c]) as f64)
                         .collect();
                     prior.push(native.bias[c] as f64);
-                    rows.push(fit(&self.samples, j, prior)?);
+                    rows.push(fit(&self.step_samples, j, prior)?);
                 }
                 let profile = Profile {
                     model_id: self.id.clone(),
@@ -233,8 +327,7 @@ impl FeatureHead {
                 let json = serde_json::to_string(&profile).map_err(|e| e.to_string())?;
                 crate::config::write_text_atomic(&self.path, &json).map_err(|e| e.to_string())?;
                 self.profile = Some(profile);
-                self.samples.clear();
-                self.step = None;
+                self.clear_session();
             }
             "reset" => {
                 match fs::remove_file(&self.path) {
@@ -243,12 +336,11 @@ impl FeatureHead {
                     Err(e) => return Err(e.to_string()),
                 }
                 self.profile = None;
-                self.samples.clear();
-                self.step = None;
+                self.clear_session();
             }
             _ => return Err("Incomplete or out-of-order calibration step".into()),
         }
-        Ok(self.samples.len())
+        Ok(self.total_samples())
     }
     pub fn collect(&mut self, corrected: &[f32], source_ns: Option<u64>) {
         if self.step.is_none() {
@@ -267,9 +359,9 @@ impl FeatureHead {
             {
                 let mut row: Vec<_> = corrected.iter().map(|&v| (v / norm) as f64).collect();
                 row.push(1.);
-                self.samples.push(row);
+                self.step_samples[step].push(row);
                 self.last_ns = Some(ns);
-                if self.samples.len() == (step + 1) * FRAMES {
+                if self.step_samples[step].len() >= FRAMES {
                     self.step = None;
                 }
             }
