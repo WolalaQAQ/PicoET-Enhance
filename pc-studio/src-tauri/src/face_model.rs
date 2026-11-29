@@ -528,6 +528,7 @@ where
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FacePrediction {
+    pub redon_trigger: bool,
     #[serde(serialize_with = "serialize_f32_50")]
     pub values: [f32; 50],
     pub channels: BTreeMap<String, f32>,
@@ -629,6 +630,9 @@ impl Default for PredictContext {
 
 /// Trait implemented by all real models and mock test models for `Runtime`.
 pub trait MouthModel: Send {
+    fn head_command(&mut self, _action: &str, _step: usize) -> Result<usize, String> {
+        Err("Start a v24a whole-mouth model first".into())
+    }
     fn model_kind(&self) -> &'static str;
     fn describe(&self) -> Value;
     fn predict(&mut self, gray400: &[u8], ctx: PredictContext) -> Result<ModelOutput, String>;
@@ -739,6 +743,7 @@ fn canonical_path_string(path: &Path) -> String {
 
 #[derive(Debug, Clone)]
 struct IoSpec {
+    fonc_dim: Option<usize>,
     input_name: String,
     input_shape: [usize; 4],
     state_input_name: Option<String>,
@@ -878,6 +883,13 @@ fn build_session_for_provider(
                 s_in.as_str() => state_ref,
             ])
             .map_err(|e| format!("Warmup inference failed on {provider}: {e}"))?;
+    } else if let Some(dim) = spec.fonc_dim {
+        let zeros = vec![0f32; dim];
+        let delta =
+            TensorRef::from_array_view(([1, dim], zeros.as_slice())).map_err(|e| e.to_string())?;
+        session
+            .run(ort::inputs!["frame"=> input_ref,"fonc_delta"=> delta])
+            .map_err(|e| format!("FONC warmup on {provider}: {e}"))?;
     } else {
         let _ = session
             .run(ort::inputs![spec.input_name.as_str() => input_ref])
@@ -1236,6 +1248,9 @@ fn parse_temporal_meta(
 }
 
 pub struct FaceModel {
+    personal: Option<crate::feature_head::FeatureHead>,
+    last_fonc_prediction: Option<FacePrediction>,
+    fonc: Option<crate::fonc_online::OnlineFoncState>,
     meta: OrtSessionMeta,
     #[allow(dead_code)]
     channels: Vec<String>,
@@ -1290,6 +1305,7 @@ impl FaceModel {
 
         let input_shape = [1, 1, manifest.height, manifest.width];
         let mut io_spec = IoSpec {
+            fonc_dim: None,
             input_name: Self::INPUT_NAME.to_string(),
             input_shape,
             state_input_name: manifest.state_input_name.clone(),
@@ -1298,6 +1314,22 @@ impl FaceModel {
             allow_auto_detect_state: true,
         };
 
+        let fonc = manifest_json
+            .get("fonc")
+            .map(|v| {
+                let m = serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid FONC manifest: {e}"))?;
+                crate::fonc_online::OnlineFoncState::from_manifest(&m)
+            })
+            .transpose()?;
+        if fonc.is_some()
+            && (manifest.width != 400
+                || manifest.height != 400
+                || !manifest.channel_to_schema_idx.iter().copied().eq(0..50))
+        {
+            return Err("Invalid FONC channel or input layout".into());
+        }
+        io_spec.fonc_dim = fonc.as_ref().map(|f| f.dim);
         let ort_meta = load_ort_session(path, path, device, &mut io_spec)?;
 
         let state_input_name = io_spec.state_input_name;
@@ -1329,7 +1361,13 @@ impl FaceModel {
                 && check_outlet_f32_exact(&inputs[1], s_in, &[r as i64, c as i64])
                 && check_outlet_f32_exact(&outputs[1], s_out, &[r as i64, c as i64])
         } else {
-            inputs.len() == 1 && outputs.len() == 1
+            inputs.len() == 1
+                && if let Some(f) = &fonc {
+                    outputs.len() == 2
+                        && check_outlet_f32_exact(&outputs[1], "pre_cosine", &[1, f.dim as i64])
+                } else {
+                    outputs.len() == 1
+                }
         };
 
         if !(frame_ok && state_ok) {
@@ -1339,7 +1377,22 @@ impl FaceModel {
             );
         }
 
+        let personal = if fonc.is_some() {
+            let id = manifest_json["model_id"]
+                .as_str()
+                .ok_or("Missing FONC model_id")?;
+            Some(crate::feature_head::FeatureHead::load(
+                crate::config::resolve_data_dir(),
+                id.into(),
+                crate::default_model::file_hash(path)?,
+            )?)
+        } else {
+            None
+        };
         let mut model = Self {
+            personal,
+            fonc,
+            last_fonc_prediction: None,
             meta: ort_meta,
             channels: manifest.channels,
             channel_to_schema_idx: manifest.channel_to_schema_idx,
@@ -1378,6 +1431,10 @@ impl FaceModel {
     }
 
     pub fn reset_state(&mut self) {
+        self.last_fonc_prediction = None;
+        if let Some(f) = &mut self.fonc {
+            f.reset_all();
+        }
         self.state = self.state_shape.map(|[r, c]| vec![0.0f32; r * c]);
         self.state_session_id = None;
         self.state_source_ns = None;
@@ -1400,6 +1457,7 @@ impl FaceModel {
             "available_providers": self.meta.available_providers,
             "fallbacks": self.meta.fallbacks,
             "model_kind": "face50",
+            "fonc_enabled": self.fonc.is_some(),
             "schema": SCHEMA,
             "channels": FACE_CHANNELS.as_slice(),
             "trained_channels": self.trained_channels,
@@ -1452,12 +1510,82 @@ impl FaceModel {
         ctx: PredictContext,
     ) -> Result<FacePrediction, String> {
         let start = Instant::now();
-        let x = prepare_input(gray400, self.width, self.height)?;
+        if gray400.len() != 160000 {
+            return Err("Expected 400x400 gray frame".into());
+        }
+        let x = if self.fonc.is_some() {
+            Vec::new()
+        } else {
+            prepare_input(gray400, self.width, self.height)?
+        };
         let pre = Instant::now();
 
         let raw_output: Vec<f32>;
 
-        if self.is_temporal() {
+        let mut redon_trigger = false;
+        if let Some(fonc) = &mut self.fonc {
+            if self.state_session_id != ctx.session_id {
+                fonc.reset_all();
+                self.last_fonc_prediction = None;
+                self.state_session_id = ctx.session_id;
+            }
+            if ctx.source_ns.is_some() && self.state_source_ns == ctx.source_ns {
+                if let Some(mut previous) = self.last_fonc_prediction.clone() {
+                    previous.redon_trigger = false;
+                    return Ok(previous);
+                }
+            }
+            self.state_source_ns = ctx.source_ns;
+            let (raw_dt, dt) = fonc.step_timing(ctx.source_ns);
+            let (blocks, glare) = crate::fonc_online::compute_b50_and_glare_400(gray400);
+            let gate = fonc.gate.step(&blocks, raw_dt);
+            redon_trigger = gate.redon_trigger;
+            if redon_trigger {
+                fonc.reset_reservoir(true);
+                fonc.last_valid_out.fill(0.0);
+            }
+            raw_output = if gate.is_occluded {
+                fonc.occluded_output(gate.occluded_s).to_vec()
+            } else {
+                let x: Vec<_> = gray400.iter().map(|&p| p as f32 * (1.0 / 255.0)).collect();
+                let frame = TensorRef::from_array_view((self.input_shape, x.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                let delta =
+                    TensorRef::from_array_view(([1, fonc.dim], fonc.cached_fonc_delta.as_slice()))
+                        .map_err(|e| e.to_string())?;
+                let outputs = self
+                    .meta
+                    .session
+                    .run(ort::inputs!["frame"=>frame,"fonc_delta"=>delta])
+                    .map_err(|e| e.to_string())?;
+                let (_, p) = extract_output_f32(&outputs, "blendshapes")?;
+                let (_, h) = extract_output_f32(&outputs, "pre_cosine")?;
+                if h.len() != fonc.dim || !p.iter().chain(h).all(|v| v.is_finite()) {
+                    return Err("Invalid FONC output".into());
+                }
+                let input_probs = p.try_into().map_err(|_| "Invalid blendshape count")?;
+                if let Some(personal) = &mut self.personal {
+                    if personal.collecting() {
+                        let corrected: Vec<_> = h
+                            .iter()
+                            .zip(&fonc.cached_fonc_delta)
+                            .map(|(h, d)| h - d)
+                            .collect();
+                        personal.collect(&corrected, ctx.source_ns);
+                    }
+                }
+                let probabilities = fonc.postprocess_valid_frame(
+                    &blocks,
+                    glare,
+                    dt,
+                    gate.frame_valid_conf,
+                    input_probs,
+                    h,
+                    self.personal.as_ref(),
+                );
+                probabilities.to_vec()
+            };
+        } else if self.is_temporal() {
             if Self::should_reset_temporal_state(
                 self.state.is_some(),
                 self.state_session_id,
@@ -1557,7 +1685,8 @@ impl FaceModel {
         }
 
         let end = Instant::now();
-        Ok(FacePrediction {
+        let prediction = FacePrediction {
+            redon_trigger,
             values,
             channels,
             valid_mask: self.valid_mask,
@@ -1568,11 +1697,24 @@ impl FaceModel {
                 postprocess: 0.0,
                 total: end.duration_since(start).as_secs_f64() * 1000.0,
             },
-        })
+        };
+        if self.fonc.is_some() {
+            self.last_fonc_prediction = Some(prediction.clone());
+        }
+        Ok(prediction)
     }
 }
 
 impl MouthModel for FaceModel {
+    fn head_command(&mut self, action: &str, step: usize) -> Result<usize, String> {
+        let fonc = self.fonc.as_mut().ok_or("Select a v24a model first")?;
+        let personal = self.personal.as_mut().ok_or("Personal head unavailable")?;
+        let count = personal.command(action, step, fonc.head.as_ref().unwrap())?;
+        if matches!(action, "finish" | "reset") {
+            fonc.recompute_reservoir_caches(Some(personal));
+        }
+        Ok(count)
+    }
     fn model_kind(&self) -> &'static str {
         "face50"
     }
@@ -1666,6 +1808,7 @@ impl MouthLinkModel {
 
         let input_shape = [1, 1, height, width];
         let mut io_spec = IoSpec {
+            fonc_dim: None,
             input_name: Self::INPUT_NAME.to_string(),
             input_shape,
             state_input_name: None,
@@ -1821,6 +1964,7 @@ impl SegmentationModel {
         let path = checkpoint.as_ref();
         let artifact = path.with_extension("onnx");
         let mut io_spec = IoSpec {
+            fonc_dim: None,
             input_name: Self::INPUT_NAME.to_string(),
             input_shape: Self::INPUT_SHAPE,
             state_input_name: None,
@@ -1979,6 +2123,12 @@ impl LoadedModel {
 }
 
 impl MouthModel for LoadedModel {
+    fn head_command(&mut self, action: &str, step: usize) -> Result<usize, String> {
+        match self {
+            Self::Face50(m) => m.head_command(action, step),
+            _ => Err("Select a v24a model first".into()),
+        }
+    }
     fn model_kind(&self) -> &'static str {
         match self {
             LoadedModel::Face50(_) => "face50",
@@ -2589,6 +2739,7 @@ for sz in (384, 224, 160, 400):
                     return Err("bad size".to_string());
                 }
                 Ok(ModelOutput::Face50(FacePrediction {
+                    redon_trigger: false,
                     values: [0.0; 50],
                     channels: BTreeMap::new(),
                     valid_mask: 0,

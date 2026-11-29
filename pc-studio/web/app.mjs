@@ -241,6 +241,8 @@ export function createTauriFetcher(tauriCore, fallbackFetch = null) {
       const sample = params.get("sample") ?? "";
       return runJpeg("get_review_image", {session, sample}, 404);
     }
+    if (method === "POST" && pathname === "/api/model/default") return run("download_default",parseBody());
+    if (method === "POST" && pathname === "/api/model/head") return run("feature_head",parseBody());
     if (method === "POST" && pathname === "/api/model/select") {
       const body = parseBody();
       return run("select_model", {initial: typeof body.initial === "string" ? body.initial : ""});
@@ -340,6 +342,7 @@ export function initialPinnedChannels(storage) {
   return [...PRIMARY_CHANNELS];
 }
 export function createApp(doc, options = {}) {
+  let guiding=false;
   const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis), timers = options.timers ?? globalThis;
   const now = options.now ?? Date.now, urls = options.urlApi ?? globalThis.URL, storage = options.storage;
   const speech = options.speech ?? globalThis.speechSynthesis, Utterance = options.Utterance ?? globalThis.SpeechSynthesisUtterance;
@@ -1586,6 +1589,13 @@ export function createApp(doc, options = {}) {
       t(state.discovering ? "discoverySearching" : state.discovered.length ? "discoveryFound" : state.discoveryDone ? "discoveryEmpty" : "discoveryHelp");
     const path = get("model_path").value.trim();
     get("model-name").textContent = path ? path.split(/[\\/]/).pop() : t("noModel");
+    get("default-download").textContent=t("downloadV24a");
+    get("default-mirror").placeholder=t("modelMirror");
+    get("head-guide").textContent=t("headGuide");
+    get("head-reset").textContent=t("headReset");
+    get("default-download").disabled=state.pickingModel || current.running || Boolean(state.status?.read_only);
+    get("head-guide").disabled=!current.running || !state.status?.model?.fonc_enabled || guiding;
+    get("head-reset").disabled=!state.status?.model?.fonc_enabled || guiding;
     get("model-location").textContent = path || t("modelOptional");
     get("model-location").setAttribute("title", path);
     get("model-browse").textContent = t(state.pickingModel ? "choosingModel" : "browseModel");
@@ -1608,12 +1618,25 @@ export function createApp(doc, options = {}) {
     } catch (error) { if (!state.destroyed) { state.discovered = []; state.discoveryError = error.message; } }
     finally { state.discovering = false; if (!state.destroyed) render(); }
   }
+  function useDefaultModel(path) {
+    get("model_path").value=path;
+    get("filter_enabled").checked=true;
+    state.channelSources={...MOUTH_PRESETS.model_only};
+    get("filter_min_cutoff").value="2.2";
+    get("filter_beta").value="3.5";
+    get("filter_d_cutoff").value="1";
+    get("stale_ms").value="350";
+    state.dirty=true;
+  }
   async function chooseModel() {
     if (get("model-browse").disabled || state.destroyed) return;
     state.pickingModel = true; state.error = ""; render();
     try {
       const result = await requestJson(fetcher, "/api/model/select", {initial: get("model_path").value.trim()}, 300000);
-      if (!state.destroyed && !result.cancelled) { get("model_path").value = result.path; state.dirty = true; }
+      if (!state.destroyed && !result.cancelled) {
+        if(result.default_model) useDefaultModel(result.path);
+        else {get("model_path").value=result.path;state.dirty=true;}
+      }
     } catch (error) { if (!state.destroyed) state.error = error.message; }
     finally { state.pickingModel = false; if (!state.destroyed) render(); }
   }
@@ -1902,6 +1925,45 @@ export function createApp(doc, options = {}) {
   }
   get("channel-search").addEventListener("input", () => { state.channelQuery = get("channel-search").value; render(); });
   get("discover").addEventListener("click", discover);
+  const dinov3License=get("dinov3-license");
+  wireExternalLink(dinov3License,dinov3License.getAttribute?.("href"));
+  const headRequest=(action, step=0)=>requestJson(fetcher,"/api/model/head",{action,step});
+  get("default-download").addEventListener("click",async()=>{
+    if (state.pickingModel || state.status?.read_only || view().running) return;
+    state.pickingModel=true;render();
+    try {
+      const path=await requestJson(fetcher,"/api/model/default",{accepted:true,mirror:get("default-mirror").value.trim()},300000);
+      useDefaultModel(path);
+
+    } catch(e){state.error=e.message;} finally {state.pickingModel=false;render();}
+  });
+  get("head-guide").addEventListener("click",async()=>{
+    if(guiding) return;
+    guiding=true;
+    const progress=get("head-progress"),steps=t("tongueGuideSteps");
+    const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    try {
+      await headRequest("start");
+      for(const [i,step] of steps.entries()) {
+        progress.textContent=`${i+1}/7 · ${step}`;
+        if(get("voice-enabled").checked && speech && Utterance) {
+          const utterance=new Utterance(step);utterance.lang=state.language;speech.speak(utterance);
+        }
+        await delay(500);await headRequest("step",i);
+        const deadline=Date.now()+15000;
+        while(await headRequest("status")<(i+1)*15){
+          if(state.destroyed || Date.now()>deadline) throw Error(t("noGuideFrames"));
+          await delay(100);
+        }
+      }
+      await headRequest("finish");progress.textContent=t("headSaved");
+    } catch(e){progress.textContent=e.message;} finally {guiding=false;}
+  });
+  get("head-reset").addEventListener("click",async()=>{
+    if(guiding)return;
+    try{await headRequest("reset");get("head-progress").textContent=t("headRestored");}
+    catch(e){state.error=e.message;render();}
+  });
   get("model-browse").addEventListener("click", chooseModel);
   get("headset-select").addEventListener("change", () => {
     const device = state.discovered.find(item => `${item.host}:${item.port}` === get("headset-select").value);

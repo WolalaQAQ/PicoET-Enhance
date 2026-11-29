@@ -2897,8 +2897,9 @@ dependencies = [
 
 [[package]]
 name = "picoet-pc-studio"
-version = "2.6.2-dev.1"
+version = "2.9.0-beta.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crc32fast",
  "if-addrs",
@@ -2908,6 +2909,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.5.10",
  "tauri",
  "tauri-build",

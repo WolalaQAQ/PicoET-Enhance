@@ -132,13 +132,16 @@ static int prepare_state(void)
     return 0;
 }
 
-static int save_mode(const char *mode)
+static int save_mode(const char *mode, const char *gate)
 {
     if (strcmp(mode, "off") && strcmp(mode, "dual")) return 2;
+    if (gate && strcmp(gate, "on") && strcmp(gate, "off")) return 2;
     if (prepare_state()) return 2;
     if (save_setting("/data/local/tmp/picoet-mode", !strcmp(mode, "off") ? "off\n" : "dual\n"))
         return 2;
-    return save_setting("/data/local/tmp/picoet-gate", !strcmp(mode, "off") ? "off\n" : "on\n");
+    const char *gate_value = gate ? (!strcmp(gate, "on") ? "on\n" : "off\n")
+                                  : (!strcmp(mode, "off") ? "off\n" : "on\n");
+    return save_setting("/data/local/tmp/picoet-gate", gate_value);
 }
 
 static int prepare_runtime(int reset)
@@ -209,7 +212,20 @@ static int normalize_mode(void)
     if (n == (ssize_t)sizeof(value)) n = -1;
     while (n > 0 && value[n - 1] == '\n') --n;
     const char *mode = n == 3 && !memcmp(value, "off", 3) ? "off" : "dual";
-    int rc = save_mode(mode);
+    const char *gate = NULL;
+    int gfd = open("/data/local/tmp/picoet-gate", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat gst;
+    ssize_t gn = -1;
+    char gval[32];
+    if (gfd >= 0 && fstat(gfd, &gst) == 0 && S_ISREG(gst.st_mode) && gst.st_uid == 0 && gst.st_nlink == 1)
+        gn = read(gfd, gval, sizeof(gval));
+    if (gfd >= 0) close(gfd);
+    if (gn > 0 && gn < (ssize_t)sizeof(gval)) {
+        while (gn > 0 && (gval[gn - 1] == '\n' || gval[gn - 1] == '\r')) --gn;
+        if (gn == 2 && !memcmp(gval, "on", 2)) gate = "on";
+        else if (gn == 3 && !memcmp(gval, "off", 3)) gate = "off";
+    }
+    int rc = save_mode(mode, gate);
     if (!rc && puts(mode) < 0) rc = 2;
     close(lock);
     return rc;
@@ -987,7 +1003,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "--read-file") && argc == 3) return read_control_file(argv[2], 0);
         if (!strcmp(argv[1], "--read-log") && argc == 2)
             return read_control_file("/data/local/tmp/picoet-hook.log", 1);
-        if (!strcmp(argv[1], "--save-mode") && argc == 3) return save_mode(argv[2]);
+        if (!strcmp(argv[1], "--save-mode") && (argc == 3 || argc == 4))
+            return save_mode(argv[2], argc == 4 ? argv[3] : NULL);
         if (!strcmp(argv[1], "--normalize-mode") && argc == 2) return normalize_mode();
         if (!strcmp(argv[1], "--prepare-runtime") && argc == 2) return prepare_runtime(0);
         if (!strcmp(argv[1], "--prepare-runtime") && argc == 3 && !strcmp(argv[2], "--reset"))

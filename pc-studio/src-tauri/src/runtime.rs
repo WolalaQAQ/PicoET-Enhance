@@ -2508,7 +2508,8 @@ impl RuntimeInner {
             let inv = invalid_prediction(&kind, &mut state.face_filter, "stale");
             state.prediction = inv.clone();
             state.tongue.clear();
-            state.model_reset_pending = true;
+            // FONC measures the source gap on the next frame, including an occluded one.
+            state.model_reset_pending |= state.description["fonc_enabled"] != true;
             return Self::build_result_packet(state, &last_hdr, &inv, upper);
         }
         None
@@ -2709,6 +2710,12 @@ impl RuntimeInner {
                         } else {
                             invalid_prediction("face50", &mut state.face_filter, "stale")
                         };
+                        let fonc_enabled=state.description["fonc_enabled"].as_bool().unwrap_or(false);
+                        state.face_filter.set_fonc(fonc_enabled);
+                        if matches!(&model_output,Some(ModelOutput::Face50(fp)) if fp.redon_trigger)
+                        {
+                            state.face_filter.clear();
+                        }
                         let filtered = state.face_filter.apply_json(
                             &base_pred,
                             &pending.header,
@@ -2794,7 +2801,7 @@ impl RuntimeInner {
                     if upper2 > config.stale_ms {
                         let kind = config.model_kind.clone();
                         state.tongue.clear();
-                        state.model_reset_pending = true;
+                        state.model_reset_pending |= state.description["fonc_enabled"] != true;
                         prediction = invalid_prediction(&kind, &mut state.face_filter, "stale");
                     }
 
@@ -3403,6 +3410,15 @@ impl Runtime {
         Self { inner }
     }
 
+    pub fn head_command(&self, action: &str, step: usize) -> Result<usize, String> {
+        self.inner
+            .model
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or("Start the v24a model first")?
+            .head_command(action, step)
+    }
     pub fn config_path(&self) -> &Path {
         &self.inner.config_path
     }
@@ -4356,6 +4372,7 @@ mod tests {
                 }
             }
             Ok(ModelOutput::Face50(FacePrediction {
+                redon_trigger: false,
                 values: self.values,
                 channels: ch,
                 valid_mask: self.valid_mask,

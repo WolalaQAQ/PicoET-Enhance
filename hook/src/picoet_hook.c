@@ -20,6 +20,7 @@
 #include "expression/integration.h"
 #include "expression/postprocessing_file.h"
 #include "root_file.h"
+#include "runtime_settings.h"
 
 extern "C" {
 __attribute__((visibility("default"))) unsigned long long picoet_hook_marker = 0;
@@ -36,18 +37,21 @@ constexpr uint64_t kServiceFnv1a64 = 0xC51A2999AF634D51ULL;
 constexpr const char kGateSym[] = "_ZN3PXR7EyeUtil13isBusinessDevEv";
 constexpr const char kEyeModeFile[] = "/data/local/tmp/picoet-mode";
 constexpr const char kGateFile[] = "/data/local/tmp/picoet-gate";
+constexpr const char kIndependentEyesFile[] = "/data/local/tmp/picoet-independent-eyes";
 constexpr const char kEyeHzFile[] = "/data/local/tmp/picoet-eye-hz";
 constexpr const char kMouthHzFile[] = "/data/local/tmp/picoet-mouth-hz";
+constexpr const char kNpuProfileFile[] = "/data/local/tmp/picoet-npu-profile";
 constexpr const char kHookLog[] = "/data/local/tmp/picoet-hook.log";
 constexpr const char kPluginSoname[] = "libpxreyetracking.phoenix.so";
 constexpr uint64_t kPluginMinLoadBytes = 0x34279c;
 constexpr size_t kOffInfer = 0x613e0, kOffTrackor = 0x625b4, kOffOwnerInit = 0x60998;
 constexpr size_t kOffPipeline = 0x605ac, kOffNormalExit = 0x62c6c, kOffCatchExit = 0x62f70;
 constexpr size_t kOffMerge = 0x62f90, kOffDestroy = 0x6016c, kOffExport = 0x60754;
-constexpr const char kExpressionVersion[] = "expression-dual-rate-source-dt-effective-time-r3-profile0";
+constexpr const char kExpressionVersion[] = "expression-dual-rate-source-dt-effective-time-r4-feature-cfg";
 unsigned long long g_start_ticks;
-int g_enhanced_mode = 0, g_gate_requested = 1;
+int g_enhanced_mode = 0, g_gate_requested = 1, g_independent_eyes = 1;
 expression_high_rate::RateConfig g_rates;
+uint32_t g_npu_profile = picoet_runtime::kDefaultNpuProfile;
 uintptr_t g_expr_plugin;
 std::atomic<bool> g_expr_ready {false};
 
@@ -131,9 +135,10 @@ int publish_runtime(const char* phase)
     char name[64], record[160];
     const char* mode = __atomic_load_n(&picoet_dual_installed, __ATOMIC_RELAXED) ? "dual" : "off";
     snprintf(name, sizeof(name), "%ld.state", (long)getpid());
-    int len = snprintf(record, sizeof(record), "2 %ld %llu %s %s %s %u %u\n",
+    int len = snprintf(record, sizeof(record), "4 %ld %llu %s %s %s %u %u %u %u\n",
                        (long)getpid(), g_start_ticks, phase, mode,
-                       picoet_gate_installed ? "on" : "off", g_rates.eye_hz, g_rates.mouth_hz);
+                       picoet_gate_installed ? "on" : "off", g_rates.eye_hz, g_rates.mouth_hz,
+                       g_npu_profile, g_independent_eyes ? 1u : 0u);
     if (!g_start_ticks || len <= 0 || (size_t)len >= sizeof(record)) return -1;
     return publish_record(name, record, static_cast<size_t>(len));
 }
@@ -170,17 +175,6 @@ uint64_t fnv1a64_mem(const unsigned char* p, size_t n)
 }
 
 // ---- unchanged service-local P1 gate ---------------------------------------
-int read_gate_enabled()
-{
-    int fd = picoet_open_root_file(kGateFile, O_RDONLY, 0);
-    if (fd < 0) return 1;
-    char buf[8];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 1;
-    buf[n] = '\0';
-    return strncmp(buf, "off", 3) != 0;
-}
 int my_isBusinessDev()
 {
     unsigned long long n = __atomic_add_fetch(&picoet_gate_calls, 1, __ATOMIC_RELAXED);
@@ -241,7 +235,7 @@ void* find_phoenix()
     return base;
 }
 
-// ---- guarded FaceTrackor initialization: first builder profile 6 -> 0 -------
+// ---- guarded FaceTrackor initialization: first builder profile override -----
 // No global SNPE setter hook. Runtime, execution priority, retries and native ET
 // are unchanged. The scope exists only for an uninitialized FaceTrackor owner.
 struct SnpeBuild {
@@ -327,8 +321,10 @@ template<size_t site> void snpe_instruction(shadowhook_cpu_context_t* cpu, void*
         if (e.setter_calls == 1 && !e.builds[0].entered && !trace->boundary_unknown &&
             e.runtime[0] == 5 && e.original_profile == 6 &&
             cpu->regs[0] == reinterpret_cast<uintptr_t>(e.builders[0])) {
-            cpu->regs[1] = 0;
-            ++e.overrides;
+            if (g_npu_profile != picoet_runtime::kStockNpuProfile) {
+                cpu->regs[1] = g_npu_profile;
+                ++e.overrides;
+            }
         }
         e.forwarded_profile = int(uint32_t(cpu->regs[1]));
     } else if constexpr (site == 0x41100) {
@@ -700,9 +696,11 @@ int install_plugin(uintptr_t base)
     if (installed) {
         snpe_hooks_ready.store(true, std::memory_order_release);
         g_expr_ready.store(true, std::memory_order_release);
-        log_fmt("install complete; independent expressions eye_hz=%u mouth_hz=%u; source-dt; "
-                "effective observation time; EPI1 v2; scoped FaceTrackor profile0",
-                g_rates.eye_hz, g_rates.mouth_hz);
+        log_fmt("install complete; independent_eyes=%u pupil_gate=%u eye_hz=%u mouth_hz=%u; source-dt; "
+                "effective observation time; EPI1 v2; scoped FaceTrackor profile=%u (%s)",
+                unsigned(g_independent_eyes != 0), unsigned(picoet_gate_installed != 0),
+                g_rates.eye_hz, g_rates.mouth_hz, g_npu_profile,
+                picoet_runtime::npu_profile_name(g_npu_profile));
         return 0;
     }
     append_log("plugin install failed; rolling back plugin hooks and patches; service restart required");
@@ -725,26 +723,82 @@ int install_plugin(uintptr_t base)
 }
 
 // ---- original mode/bootstrap and asynchronous plugin discovery --------------
-uint32_t read_frequency(const char* path, uint32_t fallback)
+bool read_small_file_bounded(const char* path, std::string& content, int& open_errno)
 {
+    open_errno = 0;
     int fd = picoet_open_root_file(path, O_RDONLY, 0);
     if (fd < 0) {
-        if (errno != ENOENT) log_fmt("frequency: open %s failed errno=%d; default=%u", path, errno, fallback);
+        open_errno = errno;
+        return false;
+    }
+    char buf[picoet_runtime::kMaxSmallFileBytes + 2];
+    size_t total = 0;
+    ssize_t n = 0;
+    while (total < sizeof(buf) && (n = read(fd, buf + total, sizeof(buf) - total)) != 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            open_errno = errno;
+            close(fd);
+            return false;
+        }
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (total == 0 || total > picoet_runtime::kMaxSmallFileBytes) return false;
+    content.assign(buf, total);
+    return true;
+}
+uint32_t read_frequency(const char* path, uint32_t fallback)
+{
+    std::string content;
+    int err = 0;
+    if (!read_small_file_bounded(path, content, err)) {
+        if (err == ENOENT) return fallback;
+        if (err != 0) log_fmt("frequency: open %s failed errno=%d; default=%u", path, err, fallback);
+        else log_fmt("frequency: invalid/unreadable %s; default=%u", path, fallback);
         return fallback;
     }
-    char buf[32];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n > 0 && (size_t)n < sizeof(buf) - 1 && buf[0] >= '0' && buf[0] <= '9') {
-        buf[n] = '\0';
-        char* end;
-        errno = 0;
-        unsigned long value = strtoul(buf, &end, 10);
-        const bool valid_number = !errno && value > 0 && value <= UINT32_MAX;
-        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
-        if (valid_number && !*end && end == buf + n) return static_cast<uint32_t>(value);
-    }
+    uint32_t value = fallback;
+    if (picoet_runtime::parse_frequency_file(content, value)) return value;
     log_fmt("frequency: invalid/unreadable %s; default=%u", path, fallback);
+    return fallback;
+}
+uint32_t read_npu_profile()
+{
+    std::string content;
+    int err = 0;
+    if (!read_small_file_bounded(kNpuProfileFile, content, err)) {
+        if (err == ENOENT) return picoet_runtime::kDefaultNpuProfile;
+        if (err != 0)
+            log_fmt("npu-profile: open %s failed errno=%d; default=%u (%s)", kNpuProfileFile, err,
+                    picoet_runtime::kDefaultNpuProfile,
+                    picoet_runtime::npu_profile_name(picoet_runtime::kDefaultNpuProfile));
+        else
+            log_fmt("npu-profile: invalid/unreadable %s; default=%u (%s)", kNpuProfileFile,
+                    picoet_runtime::kDefaultNpuProfile,
+                    picoet_runtime::npu_profile_name(picoet_runtime::kDefaultNpuProfile));
+        return picoet_runtime::kDefaultNpuProfile;
+    }
+    uint32_t value = picoet_runtime::kDefaultNpuProfile;
+    if (picoet_runtime::parse_npu_profile_file(content, value)) return value;
+    log_fmt("npu-profile: invalid/unreadable %s; default=%u (%s)", kNpuProfileFile,
+            picoet_runtime::kDefaultNpuProfile,
+            picoet_runtime::npu_profile_name(picoet_runtime::kDefaultNpuProfile));
+    return picoet_runtime::kDefaultNpuProfile;
+}
+int read_bool_setting(const char* path, const char* label, int fallback)
+{
+    std::string content;
+    int err = 0;
+    if (!read_small_file_bounded(path, content, err)) {
+        if (err == ENOENT) return fallback;
+        if (err != 0) log_fmt("%s: open %s failed errno=%d; default=%d", label, path, err, fallback);
+        else log_fmt("%s: invalid/unreadable %s; default=%d", label, path, fallback);
+        return fallback;
+    }
+    bool value = fallback != 0;
+    if (picoet_runtime::parse_bool_file(content, value)) return value ? 1 : 0;
+    log_fmt("%s: invalid/unreadable %s; default=%d", label, path, fallback);
     return fallback;
 }
 int read_enhanced_mode()
@@ -780,7 +834,7 @@ void on_plugin_found(void* base)
         if (rc == -2) {
             // Do not let a service with residual branches/hooks continue running.
             // This private token also covers failures in the async poll thread,
-            // after the injector has already returned. Schema 2 stays unchanged.
+            // after the injector has already returned, independent of .state schema.
             char token[64];
             int len = snprintf(token, sizeof(token), "%ld:%llu\n", (long)getpid(), g_start_ticks);
             if (!g_start_ticks || len <= 0 || static_cast<size_t>(len) >= sizeof(token) ||
@@ -792,7 +846,7 @@ void on_plugin_found(void* base)
         report_runtime("failed");
         return;
     }
-    if (__atomic_load_n(&picoet_gate_installed, __ATOMIC_ACQUIRE))
+    if (!g_gate_requested || __atomic_load_n(&picoet_gate_installed, __ATOMIC_ACQUIRE))
         __atomic_store_n(&picoet_dual_installed, 1, __ATOMIC_RELEASE);
     report_runtime("ready");
 }
@@ -815,14 +869,18 @@ __attribute__((constructor)) void picoet_init()
     picoet_hook_marker = 0x5049434F45543150ULL;
     g_start_ticks = process_start_ticks();
     g_enhanced_mode = read_enhanced_mode();
-    g_gate_requested = read_gate_enabled();
+    g_gate_requested = read_bool_setting(kGateFile, "pupil-gate", 1);
+    g_independent_eyes = read_bool_setting(kIndependentEyesFile, "independent-eyes", 1);
+    expression_independent::configure_independent_eyes(g_independent_eyes != 0);
     const uint32_t eye_hz = read_frequency(kEyeHzFile, 90);
     const uint32_t mouth_hz = read_frequency(kMouthHzFile, 90);
     g_rates = expression_high_rate::configure_rates(eye_hz, mouth_hz);
-    log_fmt("frequency startup: requested_eye_hz=%u requested_mouth_hz=%u "
-            "effective_eye_hz=%u effective_mouth_hz=%u mouth_clamped=%u",
-            g_rates.requested_eye_hz, g_rates.requested_mouth_hz,
-            g_rates.eye_hz, g_rates.mouth_hz, unsigned(g_rates.mouth_hz != mouth_hz));
+    g_npu_profile = read_npu_profile();
+    log_fmt("startup: pupil_gate=%d independent_eyes=%d requested_eye_hz=%u requested_mouth_hz=%u "
+            "effective_eye_hz=%u effective_mouth_hz=%u mouth_clamped=%u npu_profile=%u (%s)",
+            g_gate_requested, g_independent_eyes, g_rates.requested_eye_hz, g_rates.requested_mouth_hz,
+            g_rates.eye_hz, g_rates.mouth_hz, unsigned(g_rates.mouth_hz != mouth_hz),
+            g_npu_profile, picoet_runtime::npu_profile_name(g_npu_profile));
     if (publish_runtime("initializing") != 0) {
         append_log("runtime state unavailable; refusing all hooks (prepare picoet-runtime directory)");
         return;

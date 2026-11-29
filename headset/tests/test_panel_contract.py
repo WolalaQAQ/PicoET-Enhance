@@ -267,17 +267,19 @@ class RootlessPanelContract(unittest.TestCase):
         self.assertEqual(set(activities), {'.MainActivity'})
         self.assertEqual(activities['.MainActivity'].get(ns+'exported'), 'true')
         home = (SOURCE/'MainActivity.java').read_text()
-        for fragment in ('"control/camera"', '"camera-on"', '"camera-off"',
+        for fragment in ('"camera"', '"camera-on"', '"camera-off"',
                          'CameraState.parse(reply[1])', 'camera.enabled', 'camera.clients[i]', 'camera.online',
                          '"/stream.mjpg"', 'cameraHandler.removeCallbacks(cameraPoll)', '"camera_retry_off"',
                          '"camera-results-on"', '"camera-results-off"', 'camera.resultsOnline', 'camera.resultsSupported',
-                         '"camera-eyes-on"', '"camera-eyes-off"', 'camera.eyesOnline', 'camera.eyesSupported'):
+                         '"camera-eyes-on"', '"camera-eyes-off"', 'camera.eyesOnline', 'camera.eyesSupported',
+                         '"module"', '"module-status"', '"module-apply"', 'ModuleState.parse(reply[1])'):
             self.assertIn(fragment, home)
         self.assertNotIn('ProcessingSettings', home)
-        self.assertEqual(re.findall(r'\b(\w+)\.putBoolean\("([^"]+)"', home), [('bundle', 'tuning_tab')])
+        self.assertEqual(re.findall(r'\b(\w+)\.putInt\("([^"]+)"', home), [('bundle', 'selected_tab')])
         worker = (ROOT/'hook/src/picoet-panel.cpp').read_text()
-        self.assertIn('for (bool camera : {false, true})', worker)
-        self.assertIn('module + "/bin/picoet-camera"', worker)
+        for fragment in ('picoet_panel::Lane::Tuning', 'picoet_panel::Lane::Camera', 'picoet_panel::Lane::Module',
+                         'parse_for_lane(', 'module + "/bin/picoet-camera"', '"module-status"', '"apply-module"'):
+            self.assertIn(fragment, worker)
 
     def test_home_matches_existing_tuning_panel_styles(self):
         home = (SOURCE/'MainActivity.java').read_text()
@@ -293,32 +295,65 @@ class RootlessPanelContract(unittest.TestCase):
         tuning = (SOURCE/'ProcessingActivity.java').read_text()
         self.assertNotIn('startActivity(', home)
         tabs = re.search(r'(?ms)^    private void selectTab\(.*?^    \}', home)[0]
-        for fragment in ('processingPage==null', 'processingPage=tuningPanel()', 'pages.addView(processingPage',
-                         'broadcastPage.setVisibility', 'processingPage.setVisibility'):
+        for fragment in ('processingPage == null', 'processingPage = tuningPanel()', 'pages.addView(processingPage',
+                         'modulePage.setVisibility', 'broadcastPage.setVisibility', 'processingPage.setVisibility'):
             self.assertIn(fragment, tabs)
         self.assertNotIn('request(', tabs)
-        self.assertIn('putBoolean("tuning_tab",tuningSelected)', home)
-        self.assertIn('bundle.getBoolean("tuning_tab")', home)
+        self.assertNotIn('requestModuleStatus(', tabs)
+        self.assertNotIn('enqueueModuleApply(', tabs)
+        self.assertIn('putInt("selected_tab", selectedTab)', home)
+        self.assertIn('bundle.getInt("selected_tab", TAB_MODULE)', home)
         self.assertIn('wide ? column() : row()', tuning)
         self.assertLess(tuning.index('body.addView(side'), tuning.index('body.addView(host'))
         self.assertNotIn('setContentView(', tuning)
 
     def test_result_toggles_share_one_card_without_linking_their_policies(self):
         home = (SOURCE/'MainActivity.java').read_text()
-        self.assertIn('addSwitchRow(resultsCard,"camera_results_title",resultsToggle', home)
-        self.assertIn('addSwitchRow(resultsCard,"camera_eyes_title",eyesToggle', home)
+        self.assertIn('addSwitchRow(resultsCard, "camera_results_title", resultsToggle', home)
+        self.assertIn('addSwitchRow(resultsCard, "camera_eyes_title", eyesToggle', home)
         self.assertIn('resultsToggle.setChecked(supportsResults && camera.resultsEnabled)', home)
         self.assertIn('eyesToggle.setChecked(supportsEyes && camera.eyesEnabled)', home)
-        self.assertIn('supportsResults&&supportsEyes?View.VISIBLE:View.GONE', home)
+        self.assertIn('supportsResults && supportsEyes ? View.VISIBLE : View.GONE', home)
 
     def test_top_level_tabs_share_the_title_row_instead_of_taking_an_extra_row(self):
         home = (SOURCE/'MainActivity.java').read_text()
         screen = re.search(r'(?ms)^    private void buildScreen\(.*?^    \}', home)[0]
         self.assertEqual(re.findall(r'root\.addView\((\w+)', screen), ['header', 'pages'])
         self.assertIn('header.addView(title', screen)
-        self.assertIn('new Button[]{broadcastTab,tuningTab,language}', screen)
-        self.assertIn('header.addView(control,params)', screen)
-        self.assertIn('control=button(s(label),false)', home)
+        self.assertIn('new Button[]{moduleTab, tuningTab, broadcastTab, language}', screen)
+        self.assertIn('header.addView(control, params)', screen)
+        self.assertIn('control = button(s(label), false)', home)
+
+    def test_module_npu_profiles_match_native_and_have_bilingual_copy(self):
+        native = (ROOT/'hook/src/runtime_settings.h').read_text(encoding='utf-8')
+        java = (SOURCE/'ModuleState.java').read_text(encoding='utf-8')
+        native_profiles = dict(re.findall(r'\{(\d+),\s*"([a-z_]+)"\}', native))
+        java_profiles = {name: code for name, code in re.findall(r'PROFILE_CODES\.put\("([a-z_]+)",\s*(\d+)\)', java)}
+        self.assertEqual(len(native_profiles), 9)
+        self.assertEqual({name: code for code, name in native_profiles.items()}, java_profiles)
+        for directory in ('values', 'values-zh'):
+            resources = self.resources(directory)
+            for name in java_profiles:
+                for suffix in ('', '_hint', '_tech'):
+                    with self.subTest(directory=directory, name=name, suffix=suffix):
+                        self.assertIn(f'module_npu_{name}{suffix}', resources)
+
+    def test_picoet_sh_client_inspection_and_snapshot_guards(self):
+        script = (ROOT/'magisk-picoet-enhance/picoet.sh').read_text(encoding='utf-8')
+        for fragment in (
+            'inspect_clients()',
+            'SERVICE_READY=1',
+            'CLIENT_STATE=busy',
+            'CLIENT_STATE=idle',
+            'CLIENT_STATE=unknown',
+            '(ET|FT|IPD) algorithm is started|clients\' pid are:',
+            'case "$report" in *"$nl"*) return 0 ;; esac',
+            'MODULE_PAYLOAD=$("$MODDIR/bin/picoet-config" module-check)',
+            'apply-module does not accept --force',
+            'if ! "$BIN" --save-mode "$MODE" "$REQ_GATE"; then',
+            'prev_module_cfg',
+        ):
+            self.assertIn(fragment, script)
 
     def test_camera_switch_is_bundled_opt_in_and_uses_existing_control_lock(self):
         service = (ROOT/'magisk-picoet-enhance/service.sh').read_text()

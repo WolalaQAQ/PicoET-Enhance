@@ -1,6 +1,7 @@
 pub mod capture_control;
 pub mod config;
 pub mod cymple_relay;
+mod default_model;
 pub mod discovery;
 pub mod face_capture;
 pub mod face_dataset;
@@ -9,6 +10,8 @@ pub mod face_model;
 pub mod face_presets;
 pub mod face_prompts;
 pub mod face_schema;
+mod feature_head;
+pub mod fonc_online;
 pub mod npz_replay;
 pub mod personalization;
 pub mod runtime;
@@ -651,6 +654,10 @@ pub fn validate_selected_model_path(selected: Option<PathBuf>) -> Result<Value, 
     if !normalized.with_extension("json").is_file() {
         return Err("The adjacent JSON model manifest was not found".to_string());
     }
+    let sidecar: Value = serde_json::from_slice(
+        &fs::read(normalized.with_extension("json")).map_err(|e| e.to_string())?
+    ).map_err(|e| e.to_string())?;
+    let default_model = default_model::is_release_pair(&normalized, &sidecar)?;
     let name = normalized
         .file_name()
         .and_then(|n| n.to_str())
@@ -659,6 +666,7 @@ pub fn validate_selected_model_path(selected: Option<PathBuf>) -> Result<Value, 
     Ok(json!({
         "cancelled": false,
         "path": resolved_str,
+        "default_model": default_model,
         "name": name,
     }))
 }
@@ -1255,6 +1263,36 @@ impl Drop for ModelDialogGuard {
 }
 
 #[tauri::command]
+fn feature_head(
+    action: String,
+    step: usize,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    state.check_not_exiting()?;
+    state.check_not_sealed_c("Unavailable during sealed capture")?;
+    state.runtime.head_command(&action, step)
+}
+#[tauri::command]
+async fn download_default(
+    accepted: bool,
+    mirror: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    state.check_not_sealed_c("Unavailable during sealed capture")?;
+    if !accepted {
+        return Err("Accept the DINOv3 License first".into());
+    }
+    let root = state
+        .runtime
+        .config_path()
+        .parent()
+        .ok_or("Missing data directory")?
+        .to_owned();
+    tauri::async_runtime::spawn_blocking(move || default_model::download(&root, &mirror))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn select_model(
     initial: Option<String>,
     window: tauri::WebviewWindow,
@@ -1538,6 +1576,8 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            feature_head,
+            download_default,
             get_status,
             get_expressions,
             get_config,

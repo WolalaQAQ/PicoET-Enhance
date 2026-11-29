@@ -52,6 +52,7 @@ void publish_stock(const MouthState& state, const float raw35[35], const FrameTi
 }
 uintptr_t plugin;
 Merge original_merge;
+bool independent_eyes_flag = true;
 struct OwnerState {
     State reference;
     SourceDtState dt_filter;
@@ -139,6 +140,8 @@ void configure(uintptr_t base, Merge merge) {
     plugin = base;
     original_merge = merge;
 }
+void configure_independent_eyes(bool enabled) { independent_eyes_flag = enabled; }
+bool independent_eyes_enabled() { return independent_eyes_flag; }
 void reset_owner(void* owner) { forget_owner(owner); }
 void forget_owner(void* owner) {
     expression_high_rate::forget_owner(owner);
@@ -247,7 +250,8 @@ void end_frame(float* output) {
         return;
     }
     const auto& config = runtime_postprocessing();
-    postprocess_eye20(frame.raw, frame.post, config);
+    if (independent_eyes_flag) postprocess_eye20(frame.raw, frame.post, config);
+    else postprocess_eye20_coupled(frame.raw, frame.post, config);
     void* contexts[2] = {&frame.state->left, &frame.state->right};
     filter_eye20_dt(frame.state->dt_filter, frame.raw, frame.post, frame.filtered,
                     frame.timing.source_ns, NativeBrowFilter::predict_dt, contexts, config);

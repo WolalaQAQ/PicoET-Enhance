@@ -1,6 +1,6 @@
 [package]
 name = "picoet-pc-studio"
-version = "2.6.2-dev.1"
+version = "2.9.0-beta.1"
 description = "PicoET-Enhance PC Studio whole-mouth inference, capture, and Cymple eye relay"
 license = "MIT"
 edition = "2021"
@@ -18,6 +18,9 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
+base64 = "0.22"
+sha2 = "0.10"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
@@ -47,8 +50,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
-tempfile = "3"
+
 
 [profile.release]
 codegen-units = 1

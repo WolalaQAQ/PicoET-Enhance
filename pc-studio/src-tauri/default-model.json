@@ -1,0 +1,23 @@
+{
+  "name": "v24a FP16 FONC-Ortho",
+  "model_id": "76a786a8-b6de-4f18-aaa4-073dd1549277",
+  "license": "DINOv3 License",
+  "base_url": "https://github.com/WolalaQAQ/PicoET-Enhance/releases/download/v2.9.0-beta.1",
+  "files": [
+    {
+      "name": "LICENSE-DINOV3.md",
+      "bytes": 7503,
+      "sha256": "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e"
+    },
+    {
+      "name": "vft_student_50_fp16.json",
+      "bytes": 156385,
+      "sha256": "724347bfba344d16f78f603cb5f4e1294ffdcacbdff951d9b7d225ce16cca4fa"
+    },
+    {
+      "name": "vft_student_50_fp16.onnx",
+      "bytes": 66858743,
+      "sha256": "35d541969f4e34bccc6f1e7adbc9668008727a548cb10ebcdf985048bf936ced"
+    }
+  ]
+}

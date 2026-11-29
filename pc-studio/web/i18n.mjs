@@ -2,6 +2,9 @@ export const LANGUAGE_KEY = "pico-tongue-language";
 export const PINNED_CHANNELS_KEY = "pico-mouth-pinned-channels";
 export const messages = {
   en: {
+    downloadV24a:"Accept license and download v24a", modelMirror:"Mirror URL (optional)",
+    headGuide:"15-second tongue calibration", headReset:"Restore default head", headSaved:"Saved", headRestored:"Default restored",
+    tongueGuideSteps:["Rest","Tongue out","Left","Right","Up","Down","Roll"], noGuideFrames:"No usable mouth frames",
     guidePrevStep:"Previous step", guideNextStep:"Next step", guideSelect:"Go to step",
     guideMode:"Step advance", guideAuto:"Automatic", guideManual:"Manual",
     guidePrepareSeconds:"Preparation per step (seconds)", guideContinue:"Continue last recording",
@@ -246,6 +249,9 @@ export const messages = {
     openReleasePage: "View release on GitHub",
   },
   "zh-CN": {
+    downloadV24a:"同意许可并下载 v24a", modelMirror:"镜像地址（可选）",
+    headGuide:"15 秒舌部校准", headReset:"恢复默认舌部映射", headSaved:"校准已保存", headRestored:"已恢复默认",
+    tongueGuideSteps:["放松","伸舌","向左","向右","向上","向下","卷舌"], noGuideFrames:"未收到可用的嘴部图像",
     guidePrevStep:"上一步", guideNextStep:"下一步", guideSelect:"跳到步骤",
     guideMode:"换步方式", guideAuto:"自动", guideManual:"手动",
     guidePrepareSeconds:"每步准备时间（秒）", guideContinue:"从上次断点续录",

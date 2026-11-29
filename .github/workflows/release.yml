@@ -216,7 +216,9 @@ jobs:
           set -euo pipefail
           cd release
           sha256sum --check --strict -- *.zip.sha256 *.exe.sha256
-          gh release create "$RELEASE_TAG" \
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$RELEASE_TAG" "${flags[@]}" \
             --verify-tag --notes-file release-notes.md \
             --title "PicoET-Enhance $RELEASE_TAG" \
             *.zip *.zip.sha256 *.exe *.exe.sha256 LICENSE THIRD_PARTY_NOTICES.md

@@ -2,6 +2,17 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## [2.9.0-beta.1] - 2026-11-29
+
+### 新功能
+- 可下载经哈希校验的 v24a FP16 整嘴模型，也可选择本地 ONNX 和同名 JSON。七步引导约需 15 秒，可单独校准六个舌通道。
+
+### 设计说明
+- 摘下头显时，遮挡门控暂停静息学习。校准在本机拟合 512 维特征头，保留模型及其余 44 通道。
+
+### 使用说明
+- 模型权重依 DINOv3 License 单独提供。个人特征头与模型 ID 和 ONNX 哈希绑定。
+
 ## [未发布]
 
 ### 新功能
@@ -26,6 +37,54 @@
 ### 注意事项
 - 启用需要头显原厂通道的分流（例如 `curated` 精选混合、`hybrid` 全量混合或 `custom` 中任选了“原厂”的方案）时，请在头显配套应用「结果共享」中打开「嘴部」；原生流未连上或过期时会自动回退到模型有效通道。全部形态键均走模型或关闭时（如 `model_only`），除录制需要外不订阅 `LABELS\n`。
 - 平滑为0时逐值直通；换会话／模型、无效结果、掩码变化或长时间缺源都会清状态。输出仍受manifest独立验证有效位限制，滤波不修复模型持续误判。
+
+## [2.8.0] - 2026-11-29
+
+### 新增功能
+- **头显伴侣应用新增「模块设置」标签页**：在免 Root 的 **PicoET-Enhance** 伴侣应用（`dev.pico.etenhance`）顶栏与「局域网广播」「后处理」同级新增 **模块设置** 页面，实时展示 `pxreyetrackingservice` 运行状态与客户端连接数，无需重启头显即可修改并应用模块参数。
+- **独立增强功能开关**：
+  - **真实瞳孔直径**（`/data/local/tmp/picoet-gate`）：独立控制是否挂接服务内门控（`isBusinessDev -> 1`），关闭后仍可保持增强模式、自定义频率、NPU 挡位与后处理生效。
+  - **左右眼独立表情**（`/data/local/tmp/picoet-independent-eyes`）：独立控制是否解除眨眼、眼动方向、瞪眼与眉部的跨眼耦合；关闭后恢复原厂双眼联动，仍保留自定义频率、NPU 挡位、真实瞳孔与后处理调节。
+- **眼嘴目标频率与 SNPE NPU 性能挡位调节**：
+  - 支持在 `1–90 Hz` 范围内调节眼追与嘴部目标频率（提供 `24` / `45` / `60` / `72` / `90 Hz` 快捷挡位、滑块、`◀` / `▶` 微调与点击精确输入，嘴部频率自动不超过眼追频率）。
+  - 完整开放 PICO OS 5.13.7（SNPE 1.61.0.3616）支持的全部 9 档 `PerformanceProfile_t`（`low_power_saver`、`power_saver`、`high_power_saver`、`low_balanced`、`balanced`、`high_performance`、`sustained_high_performance`、`burst`、`system_settings`），持久化在 `/data/local/tmp/picoet-npu-profile`。
+  - 提供三套快速功耗预设——**满频默认**（`90 / 90 Hz · 低均衡`）、**均衡省电**（`60 / 45 Hz · 较省电`）、**原厂省电**（`24 / 24 Hz · 极低功耗（原厂）`），切换预设保留功能开关状态，并支持一键**恢复默认**。
+- **命令行与运行状态报告 schema 4**：新增 `picoet-config module-read|module-check|module-write` 与 `picoet.sh module-status|apply-module`，将原子状态报告升级为 schema 4（向下兼容 schema 2/3），并将伴侣应用信箱严格拆分为独立通道（`control/`、`control/camera/`、`control/module/`）。
+
+### 设计说明
+- **默认 NPU 挡位调整为 `low_balanced`（8）**：结合 PICO OS 5.13.7 `/system/lib64/libSNPE.so`（1.61.0.3616）分析与实机 `npu_user_driver` 日志，`low_balanced`（8）与 `balanced`（0）在 HTA/NPU 侧均映射到 `NPU_MODE_4`，而 `low_balanced` 在 Hexagon DSP 侧投票更轻量。在 PICO 4 Pro 上 2700 帧双 90 Hz 眼嘴 + 原生 ET 并发回放中，`low_balanced` 实测稳跑 90.0 Hz、0 丢帧，热平衡耗时与 `balanced` 基本持平。
+- **均衡省电预设选用 `high_power_saver`（7）**：降到 `NPU_MODE_3` 后单帧 p95 约 `15.5 ms`，90 Hz 下会挤占原生 ET，但在 `60 / 45 Hz`（`16.67 ms` 预算）下余量充足，能够真正降低一档 HTA/NPU 频率并配合降频达到更明显的省电效果。
+- **多文件原子暂存与失败回滚**：应用模块设置时先完整校验全部参数，在 `/data/local/tmp` 中暂存后原子替换，若 `--save-mode` 失败则自动回滚旧配置。
+
+### 注意事项
+- `versionCode` 为 32。升级保留已有的模式、后处理、相机与自定义频率配置；未手动写入 `/data/local/tmp/picoet-npu-profile` 的设备升级后会自动启用新的 `low_balanced` 默认挡位。
+- 点击 **应用** 前需先停止 **PicoFacialBridge** 及其他眼追 / 面捕客户端；应用时会重启 `pxreyetrackingservice`，无需重启头显。
+- PC Studio 相对 `v2.7.0` 无功能改动（版本号同步升级至 `2.8.0` 以与头显模块保持一致）。
+
+## [2.7.0] - 2026-11-27
+
+### 变更
+- **PC Studio 使用 Rust + Tauri v2 全面重写**：用单个原生 Windows 可执行文件（约 `4.5 MB`，此前为 `69` 个文件 / 约 `45 MB`）替代原有的 Python + PyInstaller 打包方案与本地 `127.0.0.1:8787` HTTP 服务 / Edge 窗口。画面预览、局域网头显发现、Cymple 双眼 UDP 转发、配置读写与更新检查均通过 Tauri v2 二进制 IPC 完成，不再占用任何本地端口。
+- **原生系统托盘与单实例体验**：点击窗口关闭按钮统一隐藏到系统托盘，Cymple 双眼转发在后台持续以 90 Hz 稳定传输；再次启动程序或点击托盘图标即可无闪烁恢复原窗口；通过托盘菜单、顶栏「退出」或 `--stop` 可干净停止所有流并彻底退出进程。
+- **安装包覆盖升级与绿色便携优化**：在旧版 Python `v2.6.x` 上覆盖安装时，安装程序会自动停止运行中的旧版或新版实例、清理旧 `_internal/` 与 `pc-studio/` 残留目录、完整保留 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\` 配置，并提示缺失的 Microsoft Edge WebView2 Runtime。绿色便携包内置 `user-data/.portable`，解压即保持便携模式配置。
+- **文档与协议工具同步**：全面更新中英文 `README`、`CAMERA-PROTOCOL`、`magisk-picoet-enhance/README` 与 `THIRD_PARTY_NOTICES.md`（同步 Rust/Tauri 第三方开源声明）；将主机端 Python 协议与发现辅助模块迁入 `camera-source/checks/protocol_client.py`。
+
+### 注意事项
+- `versionCode` 为 31。头显端原生 hook、追踪、后处理、配套应用及局域网相机协议（`PTJ1`/`PTC1`/`PSL1`/`PSE1`）与 `v2.6.2` 完全一致；已装 `v2.6.2` 的头显无需仅为了升级 PC Studio `v2.7.0` 而重刷头显模块。
+- PC Studio 运行需 Windows 10/11（x64）与 Microsoft Edge WebView2 Runtime。
+
+## [2.6.2] - 2026-11-26
+
+### 修复
+- **头显相机重开与快速重连防黑屏**：由相机 shim 将每帧的 `capture_epoch` 透传给 `ptj_ipc_daemon`，仅在新 epoch 帧到达时重置 `core.cpp` 的序列状态，并改为先校验订阅者与 generation 再更新 `last_seen_seq`，消除旧尾帧污染导致快速重连后长时间黑屏的问题。
+- **头显 Wi-Fi 抖动、半开死连接与单槽回收**：将 `ptj_ipc_daemon` 的默认图像发送超时放宽至 1200 ms（发送缓冲 128 KB），同时将 `LABELS`/`EYES` 结果写入单批限制在 100 ms 内并先检查剩余预算再出队，避免丢包或拖慢主循环；在 Linux 端补齐 `TCP_USER_TIMEOUT`（15 秒），避免 PC 异常断网后半开连接占死单槽或租约；在 `LABELS`/`EYES`/`PAIR` 及 8 路图像满额接入前先探活回收已断连接；将阻塞的命令与 HTTP 握手改为有界非阻塞队列，防止单个卡住的连接拖垮 `server_loop`；补齐 `write_all` 的 `poll()` `EINTR` 重试，并并发停止三路核心与追踪租约，确保停机远快于 2 秒安全窗口。
+- **头显晚注入补绑、追踪租约与控制面自愈**：主 hook（`libpicoet_hook.so`）晚于相机模块注入时，控制循环自动重试绑定嘴部与眼部结果回调；`TrackingDemand` 对失败的 Binder `STOP` 同样每 2 秒重试并在连接失效时重建句柄；`camera_service` 的结果开关同步改为幂等早退，不再因唤醒瞬间超时写死 `camera.failure`，停机时按进程存活判断未附着守护进程。
+- **PC Studio keepalive 断连识别、唤醒即时对时与 Cymple 眼动转发**：在 `wire.py` 与 `stock.py`（`IdleStreamTimeout`/`IdleStockTimeout`）中严格区分本地读超时与系统 TCP keepalive 断连（`WSAETIMEDOUT 10060`/`ETIMEDOUT`），消除死连接下 100% CPU 空转；头显休眠唤醒导致单调时钟漂移时立即触发重对时，不再把唤醒后的前 10 秒画面当成过期帧丢弃；`CympleEyeRelay` 全面改用可取消建连、对 `END` 与异常统一做 0.5–5 秒指数退避、修复自动发现期间 `start()`/`stop()` 竞态并校验 `JPEG` 标志。
+- **PC Studio 本地服务、自动发现与网页界面**：固定前端静态资源（`.mjs`/`.js`/`.html`/`.css` 等）MIME 类型以防被 Windows 注册表覆盖；启用 `daemon_threads`、屏蔽预览写入断管报错并改用 `os.devnull` 消除无头模式日志内存增长；局域网发现验证超时放宽至 1.0 秒；修复停止状态下切换预览摄像头 500 ms 内弹回嘴部、「预览不可用」卡死、转发报错串扰顶栏、离线阈值误闪以及部分 Windows socket 错误码缺少中文说明的问题。
+
+### 注意事项
+- `versionCode` 为 30。`PTJIPC5` 布局、眼嘴追踪、后处理参数、预设及局域网相机协议保持兼容（`CAMERA-PROTOCOL.md` 补充了 `PSL1` 报文结构与连接规则）。升级保留已有模块与配套应用配置。
+- 本版本同时更新了头显端 Magisk 模块与 PC Studio，建议两端一并升级以获得成对的断流与重连修复。
 
 ## [2.6.1] - 2026-11-21
 

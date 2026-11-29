@@ -880,6 +880,16 @@ test("cancelling the model picker keeps the current model and settings unchanged
   const {app, server, el} = setup(t); await app.init(); await app.chooseModel();
   assert.equal(el("model_path").value, server.config.model_path); assert.equal(app.state.dirty, false);
 });
+test("selecting the verified v24a pair activates all model channels and FONC filter parameters", async t => {
+  const {app, server, el} = setup(t);
+  await app.init();
+  server.selectedModel = {cancelled:false, path:"models/v24a.onnx", default_model:true};
+  await app.chooseModel();
+  assert.equal(el("model_path").value, server.selectedModel.path);
+  assert.ok(Object.values(app.state.channelSources).every(source => source === "model"));
+  assert.equal(el("filter_min_cutoff").value, "2.2");
+  assert.equal(el("filter_beta").value, "3.5");
+});
 test("file dialog cannot open twice and late completion cannot update a destroyed page", async t => {
   const {app, server, el} = setup(t); await app.init(); let resolve;
   server.before = path => path === "/api/model/select" ? new Promise(done => { resolve = done; }) : null;

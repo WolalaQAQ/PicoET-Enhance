@@ -43,7 +43,9 @@ PC Studio runs as a single-instance desktop app with system-tray support and doe
 
 The workbench automatically discovers matching headsets on your LAN over UDP `45681`: a single device is selected automatically, or you can pick one from the list when several are present. If your network isolates discovery broadcasts, enter the address and port manually under **Settings → Headset & ports**.
 
-Click **Choose file** to select a whole-mouth `.onnx` model; place its same-name `.json` manifest in the same folder. This branch does not bundle general-purpose mouth or teacher weights. If you do not have a model yet, open **Capture** first to record your own data.
+For the default 50-channel model, review the DINOv3 License and choose **Accept license and download v24a**. PC Studio verifies the FP16 ONNX file, JSON sidecar and license against the release hashes and selects model-only routing. An optional mirror must serve the same three files. To use local files, keep the `.onnx` and same-name `.json` together, then use **Choose file**.
+
+Start tracking and choose **15-second tongue calibration**. Hold each displayed pose until the next appears: rest, tongue out, left, right, up, down and roll. Each pose needs 15 usable mouth frames. PC Studio saves the six personal tongue mappings locally for that model; the other 44 channels retain their model outputs. **Restore default head** removes the saved mapping.
 
 ### ONNX Runtime DLL & inference backends
 

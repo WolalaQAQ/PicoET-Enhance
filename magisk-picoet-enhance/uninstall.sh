@@ -22,7 +22,7 @@ rm -f "$state/camera.enabled" "$state/camera.enabled.new" "$state/camera.failure
     "$state/camera.failure.new" "$state/camera.instance" "$state/camera.instance.new"
 rmdir "$state" 2>/dev/null || true
 rm -f /data/local/tmp/picoet-mode /data/local/tmp/picoet-gate /data/local/tmp/picoet-hook.log
-rm -f /data/local/tmp/picoet-eye-hz /data/local/tmp/picoet-mouth-hz
+rm -f /data/local/tmp/picoet-eye-hz /data/local/tmp/picoet-mouth-hz /data/local/tmp/picoet-npu-profile /data/local/tmp/picoet-independent-eyes
 rm -f /data/local/tmp/picoet-postprocessing.conf
 resetprop --delete picoet.enhance.mode 2>/dev/null
 resetprop --delete picoet.enhance.gate 2>/dev/null

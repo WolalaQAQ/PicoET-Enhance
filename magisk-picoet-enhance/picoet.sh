@@ -16,6 +16,8 @@
 #   /data/local/tmp/picoet-gate : off for normal mode, on for dual
 #   /data/local/tmp/picoet-eye-hz, picoet-mouth-hz : startup-only positive integer
 #       targets, capped at 90; defaults 90/90, mouth clamped to eye. Restart needed.
+#   /data/local/tmp/picoet-npu-profile : startup-only SNPE PerformanceProfile_t
+#       (0..8 or name, default low_balanced=8, stock low_power_saver=6). Restart needed.
 
 # Magisk may invoke ./action.sh; the injector requires an absolute payload path.
 MODDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
@@ -92,9 +94,60 @@ service_ready() {
     done
     [ "$(service_identity)" = "$1" ]
 }
+inspect_clients() {
+    SERVICE_READY=0
+    CLIENT_STATE=unknown
+    CLIENT_COUNT=-1
+    [ "$(getprop sys.boot_completed)" = 1 ] || return 1
+    [ -n "$1" ] || return 1
+    service_ready "$1" || return 1
+    SERVICE_READY=1
+    max_clients=0
+    for n in $(printf '%s\n' "$dump" | sed -n 's/.*There is \([0-9][0-9]*\) client.*/\1/p'); do
+        case "$n" in ''|*[!0-9]*) continue ;; esac
+        [ "$n" -gt "$max_clients" ] && max_clients=$n
+    done
+    if [ "$max_clients" -gt 0 ]; then
+        CLIENT_STATE=busy
+        CLIENT_COUNT=$max_clients
+        return 0
+    fi
+    if printf '%s\n' "$dump" | grep -Eq "(ET|FT|IPD) algorithm is started|clients' pid are:"; then
+        CLIENT_STATE=busy
+        CLIENT_COUNT=-1
+        return 0
+    fi
+    all_stopped=1
+    for algorithm in ET FT IPD; do
+        printf '%s\n' "$dump" | grep -Eq "${algorithm} algorithm is not started" || all_stopped=0
+    done
+    if [ "$all_stopped" = 1 ]; then
+        CLIENT_STATE=idle
+        CLIENT_COUNT=0
+        return 0
+    fi
+    CLIENT_STATE=unknown
+    CLIENT_COUNT=-1
+    return 0
+}
 mapped_exec() {
     [ -n "$1" ] || return 1
     grep -Eq '^[0-9a-f]+-[0-9a-f]+ [-r][-w]x[ps] .* /[^ ]*/libpicoet_hook[.]so( [(]deleted[)])?$' "/proc/$1/maps" 2>/dev/null
+}
+
+npu_profile_name() {
+    case "$1" in
+        0) echo balanced ;;
+        1) echo high_performance ;;
+        2) echo power_saver ;;
+        3) echo system_settings ;;
+        4) echo sustained_high_performance ;;
+        5) echo burst ;;
+        6) echo low_power_saver ;;
+        7) echo high_power_saver ;;
+        8) echo low_balanced ;;
+        *) echo unreported ;;
+    esac
 }
 
 # The payload atomically reports actual installed flags, not the requested mode.
@@ -106,6 +159,8 @@ runtime_snapshot() {
     APPLIED_GATE=off
     EFFECTIVE_EYE_HZ=unreported
     EFFECTIVE_MOUTH_HZ=unreported
+    EFFECTIVE_NPU_PROFILE=unreported
+    EFFECTIVE_INDEPENDENT_EYES=unreported
     PHASE=unmapped
     MAPPED=no
     [ "$(getprop sys.boot_completed)" = 1 ] || return 0
@@ -119,13 +174,31 @@ runtime_snapshot() {
     fi
     PHASE=unreported
     report=$("$BIN" --read-file "$RUNTIME_DIR/$RUN_PID.state" 2>/dev/null) || return 0
-    if ! IFS=' ' read -r schema report_pid report_start report_phase report_mode report_gate report_eye_hz report_mouth_hz extra <<EOF
+    nl='
+'
+    case "$report" in *"$nl"*) return 0 ;; esac
+    if ! IFS=' ' read -r schema report_pid report_start report_phase report_mode report_gate report_eye_hz report_mouth_hz report_npu_profile report_indep_eyes extra <<EOF
 $report
 EOF
     then
         return 0
     fi
-    [ "$schema" = 2 ] && [ "$report_pid:$report_start" = "$RUN_TOKEN" ] && [ -z "$extra" ] || return 0
+    if [ "$schema" = 2 ]; then
+        [ -z "$report_npu_profile" ] && [ -z "$report_indep_eyes" ] && [ -z "$extra" ] || return 0
+        report_npu_profile=0
+        report_indep_eyes=1
+    elif [ "$schema" = 3 ]; then
+        [ -z "$report_indep_eyes" ] && [ -z "$extra" ] || return 0
+        case "$report_npu_profile" in [0-8]) ;; *) return 0 ;; esac
+        report_indep_eyes=1
+    elif [ "$schema" = 4 ]; then
+        [ -z "$extra" ] || return 0
+        case "$report_npu_profile" in [0-8]) ;; *) return 0 ;; esac
+        case "$report_indep_eyes" in 0|1) ;; *) return 0 ;; esac
+    else
+        return 0
+    fi
+    [ "$report_pid:$report_start" = "$RUN_TOKEN" ] || return 0
     case "$report_phase" in initializing|pending|ready|failed) ;; *) return 0 ;; esac
     case "$report_mode" in off|left|right|dual) ;; *) return 0 ;; esac
     case "$report_gate" in on|off) ;; *) return 0 ;; esac
@@ -138,6 +211,8 @@ EOF
     APPLIED_GATE=$report_gate
     EFFECTIVE_EYE_HZ=$report_eye_hz
     EFFECTIVE_MOUTH_HZ=$report_mouth_hz
+    EFFECTIVE_NPU_PROFILE=$(npu_profile_name "$report_npu_profile")
+    EFFECTIVE_INDEPENDENT_EYES=$report_indep_eyes
 }
 clear_publish() {
     resetprop -n picoet.enhance.gate off 2>/dev/null
@@ -170,7 +245,14 @@ initialize_boot() {
     boot_mode=off
     value=$("$BIN" --read-file "$MODE_FILE" 2>/dev/null)
     [ "$value" = off ] || boot_mode=dual
-    "$BIN" --save-mode "$boot_mode" || die "cannot initialize mode"
+    boot_gate=
+    gval=$("$BIN" --read-file "$GATE_FILE" 2>/dev/null)
+    case "$gval" in on|off) boot_gate=$gval ;; esac
+    if [ -n "$boot_gate" ]; then
+        "$BIN" --save-mode "$boot_mode" "$boot_gate" || die "cannot initialize mode"
+    else
+        "$BIN" --save-mode "$boot_mode" || die "cannot initialize mode"
+    fi
     clear_publish
     echo "$boot_id" > "$STATE_DIR/boot.id" || die "cannot save boot identity"
     log "boot_completed=1; runtime reset; waiting for Binder readiness"
@@ -332,7 +414,7 @@ inject_now() {
         fi
         publish
         if [ $rc -eq 0 ] && [ "$RUN_TOKEN" = "$attempt_token" ] && [ "$MAPPED" = yes ]; then
-            log "payload pid=$pid phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ"
+            log "payload pid=$pid phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
             [ "$PHASE" != failed ] && [ "$PHASE" != unreported ] && [ "$PHASE" != initializing ]
             return $?
         fi
@@ -390,12 +472,12 @@ restart_and_inject() {
 
 MODE=$1
 case "$MODE" in
-    status|boot|ensure|off|dual|on|toggle|reload-processing) ;;
-    *) echo "usage: $0 status | off|dual|on|toggle [--force] | reload-processing | ensure"; exit 2 ;;
+    status|module-status|boot|ensure|off|dual|on|toggle|reload-processing|apply-module) ;;
+    *) echo "usage: $0 status | module-status | off|dual|on|toggle [--force] | reload-processing | apply-module | ensure"; exit 2 ;;
 esac
 # `on` is the companion-property spelling; normalize it to the saved `dual` mode.
 [ "$MODE" = on ] && MODE=dual
-if [ "$MODE" != status ]; then
+if [ "$MODE" != status ] && [ "$MODE" != module-status ]; then
     [ "$(getprop sys.boot_completed)" = 1 ] || { echo "boot not complete; no changes made" >&2; exit 1; }
     umask 077
     mkdir -p "$STATE_DIR" || exit 1
@@ -412,7 +494,7 @@ case "$MODE" in
         exit 0 ;;
     status)
         runtime_snapshot
-        echo "saved_mode=$(saved_mode) saved_gate=$(saved_gate) injected=$MAPPED service_pid=${RUN_PID:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ externalfunc=$(getprop ro.pxr.externalfunc)"
+        echo "saved_mode=$(saved_mode) saved_gate=$(saved_gate) injected=$MAPPED service_pid=${RUN_PID:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE externalfunc=$(getprop ro.pxr.externalfunc)"
         [ -f "$BLOCKED" ] && echo "automatic_injection_blocked=$(cat "$BLOCKED")"
         if [ -f "$PLOG" ]; then
             echo "log_tail:"
@@ -420,17 +502,58 @@ case "$MODE" in
         fi
         clients
         exit 0 ;;
+    module-status)
+        runtime_snapshot
+        saved_cfg=$("$MODDIR/bin/picoet-config" module-read 2>/dev/null) || {
+            echo "cannot read saved module settings" >&2
+            exit 1
+        }
+        s_mode=$(printf '%s\n' "$saved_cfg" | sed -n 's/^mode=//p')
+        s_gate=$(printf '%s\n' "$saved_cfg" | sed -n 's/^pupil_gate=//p')
+        s_indep=$(printf '%s\n' "$saved_cfg" | sed -n 's/^independent_eyes=//p')
+        s_eye=$(printf '%s\n' "$saved_cfg" | sed -n 's/^eye_hz=//p')
+        s_mouth=$(printf '%s\n' "$saved_cfg" | sed -n 's/^mouth_hz=//p')
+        s_npu=$(printf '%s\n' "$saved_cfg" | sed -n 's/^npu_profile=//p')
+        inspect_clients "$RUN_TOKEN"
+        r_blocked=0
+        [ -f "$BLOCKED" ] && r_blocked=1
+        printf 'version=1\nsaved.mode=%s\nsaved.pupil_gate=%s\nsaved.independent_eyes=%s\nsaved.eye_hz=%s\nsaved.mouth_hz=%s\nsaved.npu_profile=%s\nruntime.service_ready=%s\nruntime.phase=%s\nruntime.mode=%s\nruntime.gate=%s\nruntime.independent_eyes=%s\nruntime.eye_hz=%s\nruntime.mouth_hz=%s\nruntime.npu_profile=%s\nruntime.client_state=%s\nruntime.clients=%s\nruntime.blocked=%s\n' \
+            "${s_mode:-off}" "${s_gate:-1}" "${s_indep:-1}" "${s_eye:-90}" "${s_mouth:-90}" "${s_npu:-low_balanced}" \
+            "$SERVICE_READY" "$PHASE" "$APPLIED_MODE" "$APPLIED_GATE" "$EFFECTIVE_INDEPENDENT_EYES" \
+            "$EFFECTIVE_EYE_HZ" "$EFFECTIVE_MOUTH_HZ" "$EFFECTIVE_NPU_PROFILE" \
+            "$CLIENT_STATE" "$CLIENT_COUNT" "$r_blocked"
+        exit 0 ;;
     ensure)
         inject_now
         exit $? ;;
-    off|dual|toggle|reload-processing)
+    off|dual|toggle|reload-processing|apply-module)
         FORCE=0
+        ALLOW_FORCE=1
+        MODULE_PAYLOAD=
+        REQ_GATE=
         if [ "$MODE" = reload-processing ]; then
             [ "$(saved_mode)" = dual ] || die "enhanced mode is off; configuration saved but not applied"
             "$MODDIR/bin/picoet-config" read >/dev/null || die "invalid postprocessing configuration; no restart"
             # This command never forces clients off or changes the selected mode.
             [ "$#" = 1 ] || die "reload-processing does not accept --force"
+            ALLOW_FORCE=0
             MODE=dual
+        elif [ "$MODE" = apply-module ]; then
+            [ "$#" = 1 ] || die "apply-module does not accept --force"
+            ALLOW_FORCE=0
+            MODULE_PAYLOAD=$("$MODDIR/bin/picoet-config" module-check) ||
+                die "invalid module configuration; no restart"
+            req_mode=$(printf '%s\n' "$MODULE_PAYLOAD" | sed -n 's/^mode=//p')
+            req_pupil=$(printf '%s\n' "$MODULE_PAYLOAD" | sed -n 's/^pupil_gate=//p')
+            case "$req_mode" in
+                dual|off) MODE=$req_mode ;;
+                *) die "invalid module mode; no restart" ;;
+            esac
+            case "$req_pupil" in
+                1) REQ_GATE=on ;;
+                0) REQ_GATE=off ;;
+                *) die "invalid pupil_gate; no restart" ;;
+            esac
         fi
         for a in "$@"; do
             [ "$a" = --force ] && FORCE=1
@@ -438,29 +561,52 @@ case "$MODE" in
         if [ "$FORCE" = 0 ]; then
             token=$(service_identity)
             if [ -n "$token" ]; then
-                service_ready "$token" || die "cannot verify tracking clients: Binder not ready"
-                [ -z "$(printf '%s\n' "$dump" | grep -E 'There is [1-9][0-9]* clients')" ] ||
-                    die "tracking clients connected, restart would drop them; rerun with --force"
+                inspect_clients "$token" || die "cannot verify tracking clients: Binder not ready"
+                if [ "$CLIENT_STATE" = busy ]; then
+                    if [ "$ALLOW_FORCE" = 1 ]; then
+                        die "tracking clients connected, restart would drop them; rerun with --force"
+                    else
+                        die "tracking clients connected; stop tracking clients before applying"
+                    fi
+                elif [ "$CLIENT_STATE" != idle ]; then
+                    die "cannot verify tracking clients: incomplete service status"
+                fi
             fi
+        fi
+        prev_module_cfg=
+        if [ -n "$MODULE_PAYLOAD" ]; then
+            prev_module_cfg=$("$MODDIR/bin/picoet-config" module-read 2>/dev/null) || prev_module_cfg=
+            printf '%s\n' "$MODULE_PAYLOAD" | "$MODDIR/bin/picoet-config" module-write >/dev/null ||
+                die "cannot save module parameters"
         fi
         if [ "$MODE" = toggle ]; then
             # Decide under the control lock from actual readiness. A failed
             # dual request must retry enabling, not masquerade as enhanced.
             runtime_snapshot
-            if [ "$PHASE" = ready ] && [ "$APPLIED_MODE" = dual ] && [ "$APPLIED_GATE" = on ]; then
+            if [ "$PHASE" = ready ] && [ "$APPLIED_MODE" = dual ]; then
                 MODE=off
             else
                 MODE=dual
             fi
         fi
-        GATE=off
-        [ "$MODE" = dual ] && GATE=on
-        log "switching to mode=$MODE gate=$GATE (eye/face tracking restarts)"
-        "$BIN" --save-mode "$MODE" || die "cannot save mode/gate"
+        if [ -z "$REQ_GATE" ]; then
+            existing_gate=$("$BIN" --read-file "$GATE_FILE" 2>/dev/null)
+            case "$existing_gate" in
+                on|off) REQ_GATE=$existing_gate ;;
+                *) [ "$MODE" = dual ] && REQ_GATE=on || REQ_GATE=off ;;
+            esac
+        fi
+        log "switching to mode=$MODE gate=$REQ_GATE (eye/face tracking restarts)"
+        if ! "$BIN" --save-mode "$MODE" "$REQ_GATE"; then
+            if [ -n "$prev_module_cfg" ]; then
+                printf '%s\n' "$prev_module_cfg" | "$MODDIR/bin/picoet-config" module-write >/dev/null 2>&1 || true
+            fi
+            die "cannot save mode/gate"
+        fi
         acknowledge_unsafe
         rm -f "$BLOCKED" "$RECOVERY_USED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" || die "cannot reset recovery budget"
         restart_and_inject || die "mode application failed; see status/inject.log"
         publish
-        log "mode=$MODE gate=$(saved_gate) service pid ${old:-none} -> ${new:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE"
+        log "mode=$MODE gate=$(saved_gate) service pid ${old:-none} -> ${new:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
         exit 0 ;;
 esac

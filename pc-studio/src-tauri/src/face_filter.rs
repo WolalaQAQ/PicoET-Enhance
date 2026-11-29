@@ -142,6 +142,7 @@ pub struct FilteredFace {
 /// Per-valid-channel One-Euro filter operating on the mouth image sensor clock.
 #[derive(Debug, Default, Clone)]
 pub struct FaceFilter {
+    fonc: bool,
     key: Option<FilterKey>,
     source_ns: Option<u64>,
     values: Option<[f64; 50]>,
@@ -152,6 +153,13 @@ pub struct FaceFilter {
 impl FaceFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_fonc(&mut self, enabled: bool) {
+        if self.fonc != enabled {
+            self.clear();
+            self.fonc = enabled;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -196,11 +204,14 @@ impl FaceFilter {
 
         if valid_mask == 0 {
             self.clear();
+        } else if self.fonc && enabled && dt == 0.0 && self.key == Some(key) {
+            // A duplicated camera frame contributes no new filter sample.
         } else if !enabled || reset {
             self.values = Some(*raw);
             self.raw = Some(*raw);
             self.derivative = Some([0.0; 50]);
         } else {
+            let dt = if self.fonc { dt.clamp(1e-4, 0.10) } else { dt };
             let derivative_alpha = Self::alpha(d_cutoff, dt);
             let prev_raw = self.raw.as_ref().expect("filter state initialized");
             let deriv = self.derivative.as_mut().expect("filter state initialized");
@@ -210,7 +221,8 @@ impl FaceFilter {
                     continue;
                 }
                 let value = raw[i];
-                let velocity = (value - prev_raw[i]) / dt;
+                let previous = if self.fonc { vals[i] } else { prev_raw[i] };
+                let velocity = (value - previous) / dt;
                 deriv[i] += derivative_alpha * (velocity - deriv[i]);
                 let cutoff = min_cutoff + beta * deriv[i].abs();
                 vals[i] += Self::alpha(cutoff, dt) * (value - vals[i]);
@@ -310,7 +322,13 @@ impl FaceFilter {
             }
             obj.insert(
                 "raw_values".to_string(),
-                Value::Array(filtered.raw_values.iter().map(|&v| Value::from(v)).collect()),
+                Value::Array(
+                    filtered
+                        .raw_values
+                        .iter()
+                        .map(|&v| Value::from(v))
+                        .collect(),
+                ),
             );
             obj.insert("raw_channels".to_string(), raw_channels);
             obj.insert(
@@ -493,7 +511,10 @@ mod tests {
             stale_ms: 350.0,
         };
         apply_frame(&mut filter, &config, 0.0, 1000.0, 1, 1);
-        assert_eq!(apply_frame(&mut filter, &config, 0.9, 1011.0, 1, 1).values[0], 0.9);
+        assert_eq!(
+            apply_frame(&mut filter, &config, 0.9, 1011.0, 1, 1).values[0],
+            0.9
+        );
 
         filter.clear();
         config.filter_enabled = Some(true);
@@ -510,8 +531,14 @@ mod tests {
         assert!(snappy < 1.0);
 
         config.filter_beta = 2.0;
-        assert_eq!(apply_frame(&mut filter, &config, 0.3, 1022.0, 1, 1).values[0], 0.3);
+        assert_eq!(
+            apply_frame(&mut filter, &config, 0.3, 1022.0, 1, 1).values[0],
+            0.3
+        );
         config.filter_d_cutoff = 0.5;
-        assert_eq!(apply_frame(&mut filter, &config, 0.6, 1033.0, 1, 1).values[0], 0.6);
+        assert_eq!(
+            apply_frame(&mut filter, &config, 0.6, 1033.0, 1, 1).values[0],
+            0.6
+        );
     }
 }

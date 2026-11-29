@@ -1,4 +1,5 @@
 <resources>
+    <string name="module_tab">模块设置</string>
     <string name="broadcast_tab">局域网广播</string>
     <string name="tuning_tab">后处理</string>
     <string name="camera_title">广播总开关</string>
