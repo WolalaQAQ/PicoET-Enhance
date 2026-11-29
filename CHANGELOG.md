@@ -4,39 +4,24 @@ English | [简体中文](CHANGELOG_zh.md)
 
 ## [2.9.0-beta.1] - 2026-11-29
 
-### Features
-- Download the hash-verified v24a FP16 whole-mouth model or select a local ONNX and JSON pair. A seven-pose guide personalizes the six tongue channels in about 15 seconds.
-
-### Design Rationale
-- The occlusion gate freezes neutral learning when the headset is removed. Calibration fits a local 512-feature head without changing the model or its other 44 channels.
-
-### Notes & Caveats
-- Model weights are a separate download under the DINOv3 License. The personal head is bound to the model ID and ONNX checksum.
-
-## [Unreleased]
+This is the first public pre-release of **PicoET-Enhance** with **PC-side 90 Hz whole-mouth and tongue tracking** (built on top of `v2.8.0`; it does not replace the stable release channel).
 
 ### Features
-- Separate **Expression monitor** and **Connection diagnostics** into a dedicated `#/diagnostics` workspace page with segmented tab switching (`Expression monitor` vs `Connection diagnostics`), moving telemetry out of Settings. Redesign the Expression monitor around a 10-channel core spotlight grid, anatomical region tabs across all 50 `pico-mouth50-v1` channels in symmetric paired cards, live source badges (`Native`, `Fallback`, `Model`, `Off`, `Untrained`), active/source filters, bilingual search, and a UI-side Freeze toggle; structure Connection diagnostics into a 2×2 card dashboard with an issue badge alert.
-- Upgrade PC Studio whole-mouth channel routing to three presets (`curated` recommended default, `hybrid` full native, and `model_only`) backed by a unified 46-morph-target per-channel source editor (`channel_sources`, grouped by anatomy with native-quality tags, quick group/filter controls, and instant search). Changes hot-switch live without stopping camera tracking or restarting VRCFaceTracking, while preserving backward compatibility for saved `hybrid_channels` configs.
-- Share one single headset `LABELS\n` (`PSL1`) TCP subscription whenever any routed morph target selects native stock or `receive_results` recording is active, merging fresh `final33` values (including valid zero, and mapping aggregate channels cleanly onto subdivided targets without overwrite leaks) with One-Euro-filtered model outputs before emitting `MFR1` packets.
-- Filter valid face50 channels with source-time One-Euro smoothing; expose `smoothing_ms` in the bilingual Settings page and preserve raw predictions alongside filtered logs.
-- Pair with the simplified `UnifiedPicoModule` pure-sink receiver (which writes `MFR1` directly and yields `BridgeSplit` face demand via `PXR_SUB` while keeping eye tracking uninterrupted).
-- Put LAN broadcast and post-processing in two tabs. Keep the tuning sidebar and parameter panel, and group the two independent result switches.
-- Use `--continue-recording` to offer the remaining actions from a stopped guided recording. The continuation saves separately and stays in the same dataset split group.
-- Keep live camera preview visible during guidance. Choose automatic or manual step advance, adjust preparation time, move to any step, and resume the last unfinished guide from the recording page.
-- Distinguish an image stream closing between frames from an incomplete header or payload.
-
-### Fixed
-- **PSL1 stock-stream stability & reconnect reliability**: distinguish idle record-boundary waits (`IdleStockTimeout`) from partial-read stalls in PC Studio's `LABELS\n` reader so brief cold-start or idle gaps no longer tear down and reconnect the TCP stream every 3 s; enable TCP keepalive, `TCP_NODELAY`, and cancellable connects on the stock socket. On the headset side, automatically bind `picoet_set_stock_sink` in the camera control loop if `libpicoet_hook.so` attaches after camera startup, reclaim dead single-slot `stock_client` sockets before accepting a new `LABELS`/`EYES` subscriber, and drain queued stock records per loop iteration.
-- **Explicit `off` vs missing-channel `MFR1` semantics**: emit channels explicitly set to `off` as `valid_mask=1, value=0.0` while leaving unsupported model channels or unavailable `PSL1` stock channels at `valid_mask=0`, allowing `UnifiedPicoModule` to preserve Bridge native jaw/lip tracking for partial-channel models and `PSL1` dropouts.
+- **PC-side 90 Hz whole-mouth and tongue tracking**: PC Studio reads the headset's LAN mouth IR camera stream and runs a 50-channel mouth/tongue model locally on your GPU, adding **tongue out, left, right, up, down, roll** and finer lip/cheek blendshapes via `MFR1` to VRCFaceTracking. Both the installer and portable ZIP bundle official ONNX Runtime DirectML (1.24.4) for out-of-the-box GPU acceleration on NVIDIA, AMD, and Intel GPUs (~4.7 ms/frame measured on an RTX 4070 Ti SUPER, comfortably running at 90 Hz).
+- **One-click default model download & local import**: After accepting the `DINOv3 License` in PC Studio, you can download the SHA-256-verified default FP16 model (`v24a`, ~67 MB) directly, use a custom mirror URL, or import a local `.onnx` and matching `.json` pair.
+- **15-second personal tongue calibration**: Because face shape, lip occlusion, and headset fit vary across users, PC Studio includes a guided 7-pose routine (neutral, out, left, right, up, down, roll — about 15 seconds) that adapts tongue range and sensitivity locally in milliseconds. You can reset to defaults at any time.
+- **Three routing presets & per-channel source control**: Choose between **Curated Hybrid (default)**, **Full Hybrid**, and **Model Only**, or assign each of the 46 non-overlapping mouth blendshapes individually (headset native / PC model / off). Changes apply live without restarting tracking or VRCFaceTracking, paired with source-timestamp One-Euro smoothing.
+- **Dedicated expression monitor & connection diagnostics**: A redesigned Diagnostics view groups all 50 mouth channels by anatomy with live native vs. model readouts, source badges, and stream health indicators.
 
 ### Design Rationale
-- Keep channel-routing decisions and live tuning in PC Studio rather than VRCFaceTracking module JSON so users can toggle native/model per channel in real time while direct `Bridge → UnifiedPicoModule` users keep their existing path untouched, and reuse the single `PSL1` TCP slot allowed per headset daemon.
-- Use actual image-sensor intervals and a speed-adaptive cutoff to reduce jitter without a fixed frame queue. Keep model inference stateless and filtering in the runtime.
+- **Auto-pause when unworn**: Built-in physical occlusion detection freezes neutral adaptation and skips GPU inference when your hand blocks the camera or the headset rests on a desk, preventing false tongue triggers and avoiding idle GPU load. Tracking recovers rapidly once you put the headset back on.
+- **Lightweight local personalization**: The 15-second calibration only adapts a tiny local head for the 6 tongue channels without modifying the base model or altering the remaining 44 jaw, lip, and cheek channels.
 
-### Notes & Caveats
-- Routing presets or custom configurations that keep at least one channel on native stock require turning on Mouth under Result sharing in the headset companion app; missing or stale `PSL1` records automatically fall back to valid model channels. When zero targets use native stock (such as `model_only`), `LABELS\n` is skipped unless recording requests it.
-- Zero smoothing is exact passthrough. Session/model changes, invalid results, mask changes and long source gaps reset state. Output permission still comes from independently validated manifest bits; smoothing does not repair sustained model errors.
+### Notes & Getting Started
+- **Quick start**: Install and open PC Studio → accept the `DINOv3 License` and download the default model → connect with your headset on → run the 15-second tongue calibration for the best amplitude and false-positive rejection.
+- **Headset module unchanged from `v2.8.0`**: `versionCode` is 33. Headset native hooks, tracking, and the companion app have no functional changes from `v2.8.0`; headsets already on `v2.8.0` can test immediately by updating PC Studio on Windows (enable LAN camera, and also enable **Mouth** under Result sharing when using Hybrid/Curated modes).
+- **VRCFaceTracking receiver requirement**: Receiving whole-mouth and tongue `MFR1` output requires the paired **`UnifiedPicoModule v0.5.0-beta.1`** pre-release (native eye tracking and Cymple eye relay remain unaffected).
+- **Separate model license**: Application source code is licensed under MIT. The model weights attached to this release (`vft_student_50_fp16.onnx`, `vft_student_50_fp16.json`, `LICENSE-DINOV3.md`, `SHA256SUMS.txt`) are derived from Meta DINOv3 and distributed separately under the `DINOv3 License`.
 
 ## [2.8.0] - 2026-11-29
 
