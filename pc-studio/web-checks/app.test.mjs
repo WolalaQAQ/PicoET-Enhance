@@ -2257,14 +2257,19 @@ test("15s tongue calibration runs inside the Capture guide with reference images
   assert.ok(spoken.length >= 1);
 
   // Advance steps 0..5 through prepare (3s) + hold (15 frames via 3 polls of +5).
-  const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  const waitForHoldTimer = async () => {
+    for (let i = 0; i < 100 && f.app.state.calib.timer == null; i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.notEqual(f.app.state.calib.timer, null);
+  };
   for (let s = 0; s < 6; s++) {
     assert.equal(f.app.state.calib.index, s);
     assert.equal(f.app.state.calib.phase, "prepare");
     clock += 3100;
     const prepTimer = f.app.state.calib.timer;
     intervals.get(prepTimer).fn();
-    await flush();
+    await waitForHoldTimer();
     assert.equal(f.app.state.calib.phase, "hold");
     if (s === 1) {
       // During hold on TongueOut, still front image + side profile are shown.
@@ -2279,12 +2284,13 @@ test("15s tongue calibration runs inside the Capture guide with reference images
       assert.equal(f.el("reference-image").src, "./guide-reference/TongueOut-motion.webp");
       clock += 3100;
       intervals.get(f.app.state.calib.timer).fn();
-      await flush();
+      await waitForHoldTimer();
       assert.equal(f.app.state.calib.phase, "hold");
     }
     for (let p = 0; p < 3; p++) {
       const holdTimer = f.app.state.calib.timer;
-      if (holdTimer != null) await intervals.get(holdTimer).fn();
+      assert.notEqual(holdTimer, null);
+      await intervals.get(holdTimer).fn();
     }
   }
 
