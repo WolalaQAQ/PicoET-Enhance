@@ -2,6 +2,29 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.8.0] - 2026-11-29
+
+### Features
+- **On-headset Module Settings tab**: Added a top-level **Module** tab to the rootless **PicoET-Enhance** companion app (`dev.pico.etenhance`) alongside **LAN Broadcast** and **Post-processing**. It shows live `pxreyetrackingservice` readiness, applied mode, active tracking client count, and lets you change module settings without a reboot.
+- **Independent feature toggles**:
+  - **Real pupil diameter** (`/data/local/tmp/picoet-gate`): Independently enables or disables the service-local `isBusinessDev -> 1` gate while keeping enhancement mode, custom tracking rates, NPU profile, and post-processing active.
+  - **Independent left & right eye expressions** (`/data/local/tmp/picoet-independent-eyes`): Independently enables or disables cross-eye decoupling on blink, eye look, eye wide, and brows. Turning it off runs PICO's stock cross-eye blending while retaining custom rates, NPU profile, real pupil diameter, and post-processing.
+- **Eye/mouth target frequency & SNPE NPU profile controls**:
+  - Adjust eye and mouth target rates (`1–90 Hz`) with quick presets (`24` / `45` / `60` / `72` / `90 Hz`), sliders, `◀` / `▶` fine steps, and tap-to-type exact input (mouth rate automatically capped at eye rate).
+  - Select any of the 9 SNPE 1.61.0.3616 `PerformanceProfile_t` levels (`low_power_saver`, `power_saver`, `high_power_saver`, `low_balanced`, `balanced`, `high_performance`, `sustained_high_performance`, `burst`, `system_settings`), persisted in `/data/local/tmp/picoet-npu-profile`.
+  - Added three quick presets — **Full rate (default)** (`90 / 90 Hz · Low balanced`), **Balanced battery** (`60 / 45 Hz · High power saver`), and **Stock battery** (`24 / 24 Hz · Low power (stock)`) — that preserve your feature toggle states, plus a **Defaults** reset button.
+- **CLI & runtime state schema 4**: Added `picoet-config module-read|module-check|module-write` and `picoet.sh module-status|apply-module`, upgraded the atomic runtime state report to schema 4 (keeping backward compatibility with schema 2 and 3), and isolated mailbox requests into dedicated lanes (`control/`, `control/camera/`, `control/module/`).
+
+### Design Rationale
+- **Default NPU profile changed to `low_balanced` (8)**: Disassembly of PICO OS 5.13.7's `/system/lib64/libSNPE.so` (1.61.0.3616) and live `npu_user_driver` logs show that `low_balanced` (8) and `balanced` (0) both map to HTA `NPU_MODE_4`, while `low_balanced` requests a lighter Hexagon DSP power vote. In 2700-frame dual-90 Hz eye/mouth + native ET replay on PICO 4 Pro, `low_balanced` sustained 90.0 Hz with zero drops, matching `balanced` at steady temperature.
+- **Balanced battery preset uses `high_power_saver` (7)**: Dropping below `NPU_MODE_4` to `high_power_saver` (`NPU_MODE_3`) pushes p95 frame time to ~15.5 ms — too tight for 90 Hz (where it starves native ET), but comfortably inside 60 Hz (16.67 ms), giving a genuine HTA clock reduction alongside lower tracking rates.
+- **Atomic multi-file staging with rollback**: Applying module settings validates all parameters first, stages temporary files in `/data/local/tmp` before atomic rename, and rolls back previous settings if `--save-mode` fails.
+
+### Notes & Caveats
+- `versionCode` is 32. Existing saved mode, post-processing, camera, and custom rate files survive upgrades; installs without `/data/local/tmp/picoet-npu-profile` automatically use the new `low_balanced` default.
+- Stop **PicoFacialBridge** and any other tracking clients before tapping **Apply**; applying settings restarts `pxreyetrackingservice` cleanly without rebooting the headset.
+- PC Studio has no functional changes from `v2.7.0` (version bumped to `2.8.0` to stay aligned with the module release).
+
 ## [2.7.0] - 2026-11-27
 
 ### Changed

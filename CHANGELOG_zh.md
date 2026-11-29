@@ -2,6 +2,29 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## [2.8.0] - 2026-11-29
+
+### 新增功能
+- **头显伴侣应用新增「模块设置」标签页**：在免 Root 的 **PicoET-Enhance** 伴侣应用（`dev.pico.etenhance`）顶栏与「局域网广播」「后处理」同级新增 **模块设置** 页面，实时展示 `pxreyetrackingservice` 运行状态与客户端连接数，无需重启头显即可修改并应用模块参数。
+- **独立增强功能开关**：
+  - **真实瞳孔直径**（`/data/local/tmp/picoet-gate`）：独立控制是否挂接服务内门控（`isBusinessDev -> 1`），关闭后仍可保持增强模式、自定义频率、NPU 挡位与后处理生效。
+  - **左右眼独立表情**（`/data/local/tmp/picoet-independent-eyes`）：独立控制是否解除眨眼、眼动方向、瞪眼与眉部的跨眼耦合；关闭后恢复原厂双眼联动，仍保留自定义频率、NPU 挡位、真实瞳孔与后处理调节。
+- **眼嘴目标频率与 SNPE NPU 性能挡位调节**：
+  - 支持在 `1–90 Hz` 范围内调节眼追与嘴部目标频率（提供 `24` / `45` / `60` / `72` / `90 Hz` 快捷挡位、滑块、`◀` / `▶` 微调与点击精确输入，嘴部频率自动不超过眼追频率）。
+  - 完整开放 PICO OS 5.13.7（SNPE 1.61.0.3616）支持的全部 9 档 `PerformanceProfile_t`（`low_power_saver`、`power_saver`、`high_power_saver`、`low_balanced`、`balanced`、`high_performance`、`sustained_high_performance`、`burst`、`system_settings`），持久化在 `/data/local/tmp/picoet-npu-profile`。
+  - 提供三套快速功耗预设——**满频默认**（`90 / 90 Hz · 低均衡`）、**均衡省电**（`60 / 45 Hz · 较省电`）、**原厂省电**（`24 / 24 Hz · 极低功耗（原厂）`），切换预设保留功能开关状态，并支持一键**恢复默认**。
+- **命令行与运行状态报告 schema 4**：新增 `picoet-config module-read|module-check|module-write` 与 `picoet.sh module-status|apply-module`，将原子状态报告升级为 schema 4（向下兼容 schema 2/3），并将伴侣应用信箱严格拆分为独立通道（`control/`、`control/camera/`、`control/module/`）。
+
+### 设计说明
+- **默认 NPU 挡位调整为 `low_balanced`（8）**：结合 PICO OS 5.13.7 `/system/lib64/libSNPE.so`（1.61.0.3616）分析与实机 `npu_user_driver` 日志，`low_balanced`（8）与 `balanced`（0）在 HTA/NPU 侧均映射到 `NPU_MODE_4`，而 `low_balanced` 在 Hexagon DSP 侧投票更轻量。在 PICO 4 Pro 上 2700 帧双 90 Hz 眼嘴 + 原生 ET 并发回放中，`low_balanced` 实测稳跑 90.0 Hz、0 丢帧，热平衡耗时与 `balanced` 基本持平。
+- **均衡省电预设选用 `high_power_saver`（7）**：降到 `NPU_MODE_3` 后单帧 p95 约 `15.5 ms`，90 Hz 下会挤占原生 ET，但在 `60 / 45 Hz`（`16.67 ms` 预算）下余量充足，能够真正降低一档 HTA/NPU 频率并配合降频达到更明显的省电效果。
+- **多文件原子暂存与失败回滚**：应用模块设置时先完整校验全部参数，在 `/data/local/tmp` 中暂存后原子替换，若 `--save-mode` 失败则自动回滚旧配置。
+
+### 注意事项
+- `versionCode` 为 32。升级保留已有的模式、后处理、相机与自定义频率配置；未手动写入 `/data/local/tmp/picoet-npu-profile` 的设备升级后会自动启用新的 `low_balanced` 默认挡位。
+- 点击 **应用** 前需先停止 **PicoFacialBridge** 及其他眼追 / 面捕客户端；应用时会重启 `pxreyetrackingservice`，无需重启头显。
+- PC Studio 相对 `v2.7.0` 无功能改动（版本号同步升级至 `2.8.0` 以与头显模块保持一致）。
+
 ## [2.7.0] - 2026-11-27
 
 ### 变更
