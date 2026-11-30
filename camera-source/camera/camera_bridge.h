@@ -9,6 +9,7 @@
 using CameraSubmit = int (*)(PTJSource*, const uint8_t*, uint32_t, const PTJMeta*);
 using CameraSubmitStream = int (*)(PTJSource*, uint32_t, const uint8_t*, uint32_t, const PTJMeta*);
 using CameraEpoch = uint64_t (*)(const PTJSource*);
+using CameraAdvanceEpoch = uint64_t (*)(PTJSource*);
 using StockSubmit = int (*)(PTJSource*, const PTJStockRecord*);
 #define CAMERA_COUNTERS(X) \
     X(callbacks) X(disarmed) X(stale_epoch) X(gate_busy) X(other_camera) \
@@ -42,13 +43,18 @@ class CameraBridge {
     CameraSubmit submit = nullptr;
     CameraSubmitStream submit_stream = nullptr;
     CameraEpoch get_capture_epoch = nullptr;
+    CameraAdvanceEpoch advance_capture_epoch = nullptr;
     uint64_t capture_epoch = 0;
+    bool pending_reopen = false;
+    bool saw_bad_length = false;
+    uint64_t pending_identity = 0;
+    uint64_t pending_sensor = 0;
     StockSubmit stock_submit = nullptr;
     StockAssociation association;
 public:
     void arm(PTJSource* owner, uint64_t owner_session, CameraSubmit function, StockSubmit labels = nullptr,
              uint64_t generation = 0, bool audited = false, CameraSubmitStream streams = nullptr,
-             CameraEpoch capture = nullptr);
+             CameraEpoch capture = nullptr, CameraAdvanceEpoch advance_capture = nullptr);
     void set_audited(bool audited);
     void on_stock(const PTJStockRecord&);
     uint64_t ticket() const { return accepting.load(std::memory_order_acquire); }

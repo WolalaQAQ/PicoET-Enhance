@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.8.1] - 2026-11-30
+
+### Fixed
+- **Headset mouth camera recovery across sleep, wake, and mode switches**: Putting the headset on or crossing sleep/wake cycles while PC Studio stays connected no longer leaves the mouth camera black. When the tracking service clears client leases on sleep (`bySleep=1`) or wakes into 2-eye `320000`-byte mode, `ptj_ipc_daemon` detects the stalled 3-camera stream and reasserts the `StartAlgorithm` lease automatically, while preserving `STOP` cleanup if a reassert fails or races with shutdown.
+- **External `camera5` reopen handling without permanent `identity_fault`**: Reopening `camera5` outside a daemon-initiated start resets the vendor HAL frame counter to `1` while the hardware sensor clock continues advancing. `CameraBridge` now confirms genuine reopens across two ascending frames (validated against physical frame-period bounds) and advances the shared `capture_epoch` via `ptj_advance_capture_epoch`, instead of permanently stopping video with `identity_fault`. Each frame also binds its `capture_epoch` into `PTJMeta.reserved` so delayed callbacks from a previous epoch cannot poison any stream's deduplication cursor.
+- **PC Studio in-session camera restart ordering**: `SourceOrder::accept` now accepts confirmed camera counter resets within the same `session_id` when hardware sensor timestamps advance consistently with physical frame intervals, while continuing to reject out-of-order regressions, high-sequence duplicates, and zero sequence numbers.
+
+### Notes & Caveats
+- `versionCode` is 33. The `PTJIPC5` shared-memory layout, `PTJ1` / `PSL1` / `PSE1` wire protocols, eye/mouth hooks, and companion app settings are unchanged; existing preferences survive upgrades.
+- Both the headset Magisk module and PC Studio are updated in `v2.8.1`; update both sides to pick up the paired sleep/wake and camera-reopen recovery fixes.
+
 ## [2.8.0] - 2026-11-29
 
 ### Features

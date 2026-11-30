@@ -76,32 +76,69 @@ TrackingDemand::TrackingDemand(TrackingOperation action) : operation(std::move(a
 void TrackingDemand::want(bool value) {
     { std::lock_guard<std::mutex> lock(mutex);
       if (desired == value) return;
-      desired = value; state.wanted = value; ++revision; }
+      desired = value; state.wanted = value;
+      if (!desired) need_start = false;
+      retry_wait = false;
+      ++revision; }
+    changed.notify_one();
+}
+void TrackingDemand::reassert() {
+    { std::lock_guard<std::mutex> lock(mutex);
+      if (!desired || closing || need_start) return;
+      need_start = true; retry_wait = false; ++revision; }
     changed.notify_one();
 }
 void TrackingDemand::run() {
     std::unique_lock<std::mutex> lock(mutex);
     for (;;) {
-        if (!closing && (bool(state.active) != desired) && revision == observed_revision)
-            changed.wait_for(lock, std::chrono::seconds(2), [&] { return closing || revision != observed_revision; });
-        else
+        const bool want_start = !closing && desired && (!state.active || need_start);
+        const bool want_stop = (!desired || closing) && state.active != 0;
+        if (closing && !want_stop) break;
+        if (!want_start && !want_stop) {
             changed.wait(lock, [&] { return closing || revision != observed_revision; });
-        const bool next = !closing && desired;
-        observed_revision = revision;
-        if (bool(state.active) != next) {
-            state.busy = 1;
-            lock.unlock();
-            const auto result = operation(next);
-            lock.lock();
-            state.result = result; ++state.transitions;
-            if (result.ok()) state.active = next;
-            state.busy = 0;
+            observed_revision = revision;
+            continue;
         }
-        if (closing) break;
+        if (retry_wait && !closing && revision == observed_revision) {
+            changed.wait_for(lock, std::chrono::seconds(2), [&] { return closing || revision != observed_revision; });
+            retry_wait = false;
+            observed_revision = revision;
+            continue;
+        }
+        observed_revision = revision;
+        const bool next = want_start;
+        if (next) need_start = false;
+        state.busy = 1;
+        lock.unlock();
+        const auto result = operation(next);
+        lock.lock();
+        state.result = result; ++state.transitions;
+        if (next) {
+            if (result.ok()) {
+                state.active = 1;
+                retry_wait = false;
+            } else if (!closing && desired) {
+                // Keep state.active unchanged so a previously acquired lease is still stopped on release.
+                need_start = true;
+                retry_wait = true;
+            }
+        } else {
+            if (result.ok()) {
+                state.active = 0;
+                retry_wait = false;
+            } else if (closing) {
+                state.busy = 0;
+                break;
+            } else {
+                retry_wait = true;
+            }
+        }
+        state.busy = 0;
     }
 }
 void TrackingDemand::stop() {
-    { std::lock_guard<std::mutex> lock(mutex); closing = true; desired = false; state.wanted = 0; }
+    { std::lock_guard<std::mutex> lock(mutex);
+      closing = true; desired = false; need_start = false; retry_wait = false; state.wanted = 0; ++revision; }
     changed.notify_one();
     if (worker.joinable()) worker.join();
 }

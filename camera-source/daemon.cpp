@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> epoch_bumped_for_start{false};
     TrackingDemand demand([&c, &epoch_bumped_for_start, native_operation](bool start) {
         if (start && !epoch_bumped_for_start.exchange(true, std::memory_order_acq_rel)) {
-            c.capture_epoch.fetch_add(1, std::memory_order_release);
+            ipc::advance_capture_epoch(c.capture_epoch);
         }
         const auto result = native_operation(start);
         if (result.ok()) epoch_bumped_for_start.store(false, std::memory_order_release);
@@ -216,6 +216,10 @@ int main(int argc, char** argv) {
                 (unsigned long long)c.daemon_birth, sizeof(Channel), unsigned(config.port));
     std::fflush(stdout); status(root, c);
     uint64_t last_status = 0, last_identity_check = 0;
+#if defined(__ANDROID__)
+    StallWatchdog watchdog;
+    uint64_t eye_received = 0;
+#endif
     uint32_t observed_capture_epoch[PTJ_STREAMS]{};
     Request request;
     bool registered = false, validated = false, prev_busy = true;
@@ -254,13 +258,33 @@ int main(int argc, char** argv) {
         c.eye_subscription.store(eye_subscription, std::memory_order_release);
         if (change_results) c.results_applied.store(results_request, std::memory_order_release);
         if (change_eyes) c.eye_applied.store(eye_request, std::memory_order_release);
-        bool wanted = stock_subscription != 0 || eye_subscription != 0;
-        for (const auto& image : c.images) wanted |= image.subscription.load() != 0;
+        bool image_wanted = false;
+#if defined(__ANDROID__)
+        uint64_t camera_calls = 0;
+#endif
+        for (const auto& image : c.images) {
+            if (image.subscription.load() != 0) image_wanted = true;
+#if defined(__ANDROID__)
+            camera_calls += image.producer.submit_calls.load(std::memory_order_relaxed);
+#endif
+        }
+        const bool stock_wanted = stock_subscription != 0;
+        const bool eye_wanted = eye_subscription != 0;
+        const bool wanted = image_wanted || stock_wanted || eye_wanted;
 #if defined(__ANDROID__)
         demand.want(!stopping && wanted);
         if (!wanted && epoch_bumped_for_start.load(std::memory_order_relaxed)) {
             const auto ds = demand.snapshot();
             if (!ds.busy && !ds.active) epoch_bumped_for_start.store(false, std::memory_order_release);
+        }
+        if (!stopping && validated) {
+            const auto ds = demand.snapshot();
+            const uint64_t stock_calls = c.stock_calls.load(std::memory_order_relaxed);
+            if (watchdog.check(now, image_wanted, stock_wanted, eye_wanted,
+                               camera_calls, stock_calls, eye_received,
+                               ds.busy != 0, ds.active != 0)) {
+                demand.reassert();
+            }
         }
 #endif
         if (stopping) break;
@@ -292,8 +316,12 @@ int main(int argc, char** argv) {
             uint32_t pending = Pending;
             if (!slot.state.compare_exchange_strong(pending, Processing, std::memory_order_acq_rel)) continue;
             busy = true;
-            if (eye_subscription && eye_subscription == slot.subscription)
+            if (eye_subscription && eye_subscription == slot.subscription) {
+#if defined(__ANDROID__)
+                ++eye_received;
+#endif
                 core_ptj_submit_eye(eye, &slot.record, eye_subscription);
+            }
             slot.state.store(Free, std::memory_order_release);
         }
         const uint64_t identity_interval = busy ? 100000000ULL : 500000000ULL;

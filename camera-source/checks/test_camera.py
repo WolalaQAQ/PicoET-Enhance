@@ -49,6 +49,7 @@ DLL.camtest_destroy.argtypes = [C.c_void_p]
 DLL.camtest_arm.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, Submit]
 DLL.camtest_arm_streams.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, SubmitStream]
 DLL.camtest_arm_cycles.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, Submit, CaptureEpoch]
+DLL.camtest_arm_cycles_ext.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, Submit, CaptureEpoch, CaptureEpoch]
 DLL.camtest_ticket.argtypes = [C.c_void_p]
 DLL.camtest_ticket.restype = C.c_uint64
 DLL.camtest_frame.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_void_p]
@@ -216,6 +217,149 @@ class CameraTests(unittest.TestCase):
         b.frame(Frame(identity=20, sensor=1000))
         b.frame(Frame(identity=19, sensor=2000))
         self.assertEqual((b.stats()['backwards'], b.stats()['identity_fault']), (1, 1))
+
+    def test_external_camera_reopen_advances_epoch_and_keeps_bridge_armed(self):
+        b = self.bridge()
+        current = [1]
+        query = CaptureEpoch(lambda _: current[0])
+        def advance(_):
+            current[0] += 1
+            return current[0]
+        bump = CaptureEpoch(advance)
+        DLL.camtest_arm_cycles_ext(b.handle, 1234, b.session, b.callback, query, bump)
+        # 500 -> 1 @ +88 ms -> 2 @ +99 ms: first frame quarantined, second confirms reopen.
+        b.frame(Frame(identity=500, sensor=1_000_000_000))
+        b.frame(Frame(identity=1, sensor=1_088_000_000))
+        b.frame(Frame(identity=2, sensor=1_099_000_000))
+        # 2 -> 500 -> 17 @ +300 ms -> 18 @ +311 ms: skips early frames after reopen.
+        b.frame(Frame(identity=500, sensor=2_000_000_000))
+        b.frame(Frame(identity=17, sensor=2_300_000_000))
+        b.frame(Frame(identity=18, sensor=2_311_000_000))
+        self.assertEqual([(row[3].source_seq, row[3].reserved) for row in b.records],
+                         [(500, 1), (2, 2), (500, 2), (18, 3)])
+        self.assertEqual(current[0], 3)
+        st = b.stats()
+        self.assertEqual((st['backwards'], st['identity_fault'], st['duplicate']), (0, 0, 0))
+        self.assertNotEqual(b.ticket(), 0)
+
+        # 1 -> 1 @ +11 ms -> 2 @ +22 ms: fast low-cursor equal-ID reopen advances epoch cleanly.
+        b2 = self.bridge()
+        current2 = [1]
+        query2 = CaptureEpoch(lambda _: current2[0])
+        def advance2(_):
+            current2[0] += 1
+            return current2[0]
+        bump2 = CaptureEpoch(advance2)
+        DLL.camtest_arm_cycles_ext(b2.handle, 1234, b2.session, b2.callback, query2, bump2)
+        b2.frame(Frame(identity=1, sensor=1_000_000_000))
+        b2.frame(Frame(identity=1, sensor=1_011_000_000))
+        b2.frame(Frame(identity=2, sensor=1_022_000_000))
+        self.assertEqual([(row[3].source_seq, row[3].reserved) for row in b2.records], [(1, 1), (2, 2)])
+        self.assertEqual((current2[0], b2.stats()['duplicate'], b2.stats()['identity_fault']), (2, 0, 0))
+
+        # Bogus-timestamp candidate cannot fault a real reopen (500@1s -> 17@2s -> 1@1.3s -> 2@1.311s).
+        b3 = self.bridge()
+        current3 = [1]
+        query3 = CaptureEpoch(lambda _: current3[0])
+        def advance3(_):
+            current3[0] += 1
+            return current3[0]
+        bump3 = CaptureEpoch(advance3)
+        DLL.camtest_arm_cycles_ext(b3.handle, 1234, b3.session, b3.callback, query3, bump3)
+        b3.frame(Frame(identity=500, sensor=1_000_000_000))
+        b3.frame(Frame(identity=17, sensor=2_000_000_000))
+        b3.frame(Frame(identity=1, sensor=1_300_000_000))
+        b3.frame(Frame(identity=2, sensor=1_311_000_000))
+        self.assertEqual([(row[3].source_seq, row[3].reserved) for row in b3.records], [(500, 1), (2, 2)])
+        self.assertEqual((current3[0], b3.stats()['identity_fault']), (2, 0))
+
+    def test_failed_epoch_advance_keeps_pending_reopen_for_retry(self):
+        b = self.bridge()
+        current = [1]
+        fail_once = [True]
+        query = CaptureEpoch(lambda _: current[0])
+        def advance(_):
+            if fail_once[0]:
+                fail_once[0] = False
+                return 0
+            current[0] += 1
+            return current[0]
+        bump = CaptureEpoch(advance)
+        DLL.camtest_arm_cycles_ext(b.handle, 1234, b.session, b.callback, query, bump)
+        b.frame(Frame(identity=500, sensor=1_000_000_000))
+        b.frame(Frame(identity=1, sensor=1_200_000_000))
+        b.frame(Frame(identity=2, sensor=1_211_000_000))
+        self.assertEqual([row[3].source_seq for row in b.records], [500])
+        self.assertEqual((current[0], b.stats()['last_identity'], b.stats()['no_subscriber']), (1, 500, 1))
+        b.frame(Frame(identity=3, sensor=1_222_000_000))
+        self.assertEqual([(row[3].source_seq, row[3].reserved) for row in b.records], [(500, 1), (3, 2)])
+        self.assertEqual((current[0], b.stats()['identity_fault']), (2, 0))
+
+    def test_prestart_epoch_consumed_by_old_frame_still_recovers_fast_reopen(self):
+        b = self.bridge()
+        current = [1]
+        query = CaptureEpoch(lambda _: current[0])
+        def advance(_):
+            current[0] += 1
+            return current[0]
+        bump = CaptureEpoch(advance)
+        DLL.camtest_arm_cycles_ext(b.handle, 1234, b.session, b.callback, query, bump)
+        # 1) Old camera delivers 500 at epoch 1.
+        b.frame(Frame(identity=500, sensor=1_000_000_000))
+        # 2) Daemon publishes epoch 2 before START; old camera still delivers 501.
+        current[0] = 2
+        b.frame(Frame(identity=501, sensor=1_011_111_111))
+        # 3) True reopen delivers 1 just 11 ms later, followed by 2.
+        b.frame(Frame(identity=1, sensor=1_022_222_222))
+        b.frame(Frame(identity=2, sensor=1_033_333_333))
+        self.assertEqual([(row[3].source_seq, row[3].reserved) for row in b.records],
+                         [(500, 1), (501, 2), (2, 3)])
+        self.assertEqual((current[0], b.stats()['identity_fault']), (3, 0))
+        self.assertNotEqual(b.ticket(), 0)
+
+    def test_same_cycle_small_regression_or_short_gap_still_disarms(self):
+        # Consecutive backwards regression disarms without submitting quarantined frame.
+        b1 = self.bridge()
+        query = CaptureEpoch(lambda _: 1)
+        DLL.camtest_arm_cycles(b1.handle, 1234, b1.session, b1.callback, query)
+        b1.frame(Frame(identity=20, sensor=1_000_000_000))
+        b1.frame(Frame(identity=19, sensor=1_500_000_000))
+        self.assertEqual([row[3].source_seq for row in b1.records], [20])
+        b1.frame(Frame(identity=18, sensor=1_511_000_000))
+        self.assertEqual((b1.stats()['backwards'], b1.stats()['identity_fault']), (1, 1))
+
+        # Short-gap (< 20 ms) high-ID regression immediately disarms.
+        b2 = self.bridge()
+        DLL.camtest_arm_cycles(b2.handle, 1234, b2.session, b2.callback, query)
+        b2.frame(Frame(identity=500, sensor=1_000_000_000))
+        b2.frame(Frame(identity=499, sensor=1_011_111_111))
+        self.assertEqual((b2.stats()['backwards'], b2.stats()['identity_fault']), (1, 1))
+
+        # Normal stream resumption discards unconfirmed candidate without epoch bump or sensor fault.
+        b3 = self.bridge()
+        bumps = [0]
+        def advance(_):
+            bumps[0] += 1
+            return 1 + bumps[0]
+        bump = CaptureEpoch(advance)
+        DLL.camtest_arm_cycles_ext(b3.handle, 1234, b3.session, b3.callback, query, bump)
+        b3.frame(Frame(identity=50000, sensor=1_000_000_000))
+        b3.frame(Frame(identity=49999, sensor=1_200_000_000))
+        b3.frame(Frame(identity=50001, sensor=1_211_000_000))
+        # Candidate with bogus future timestamp cannot fault committed stream resumption.
+        b3.frame(Frame(identity=10, sensor=5_000_000_000))
+        b3.frame(Frame(identity=50002, sensor=1_222_000_000))
+        # Implausible jump from low candidate (50002 -> 1 -> 49999) is not confirmed.
+        b3.frame(Frame(identity=1, sensor=1_500_000_000))
+        b3.frame(Frame(identity=49999, sensor=1_511_000_000))
+        # High-ID small regression + duplicate (even after a 320000B 2-eye frame) must not bump epoch.
+        b3.frame(Frame(identity=50001, sensor=1_800_000_000))
+        b3.frame(Frame(identity=50002, sensor=1_811_000_000))
+        b3.frame(Frame(identity=1, sensor=1_900_000_000, length=320000))
+        b3.frame(Frame(identity=50001, sensor=2_000_000_000))
+        b3.frame(Frame(identity=50002, sensor=2_011_000_000))
+        self.assertEqual([row[3].source_seq for row in b3.records], [50000, 50001, 50002])
+        self.assertEqual((bumps[0], b3.stats()['identity_fault'], b3.stats()['duplicate']), (0, 0, 2))
 
     def setUp(self):
         self.bridges = []
@@ -469,9 +613,16 @@ TrackingCall = C.CFUNCTYPE(C.c_int, C.c_uint32)
 DLL.demandtest_create.argtypes = [TrackingCall]
 DLL.demandtest_create.restype = C.c_void_p
 DLL.demandtest_want.argtypes = [C.c_void_p, C.c_uint32]
+DLL.demandtest_reassert.argtypes = [C.c_void_p]
 DLL.demandtest_snapshot.argtypes = [C.c_void_p, C.POINTER(DemandState)]
 DLL.demandtest_stop.argtypes = [C.c_void_p]
 DLL.demandtest_destroy.argtypes = [C.c_void_p]
+DLL.watchdogtest_create.restype = C.c_void_p
+DLL.watchdogtest_check.argtypes = [
+    C.c_void_p, C.c_uint64, C.c_uint32, C.c_uint32, C.c_uint32,
+    C.c_uint64, C.c_uint64, C.c_uint64, C.c_uint32, C.c_uint32]
+DLL.watchdogtest_check.restype = C.c_int
+DLL.watchdogtest_destroy.argtypes = [C.c_void_p]
 
 
 class TrackingDemandTests(unittest.TestCase):
@@ -559,6 +710,125 @@ class TrackingDemandTests(unittest.TestCase):
         DLL.demandtest_stop(handle)
         DLL.demandtest_stop(handle)
         self.assertEqual((state().active, events), (0, [1, 0]))
+
+    def test_reassert_recovers_after_sleep_eviction_and_retries_until_awake(self):
+        events = []
+        sleeping = [False]
+        def operation(start):
+            events.append(start)
+            if start and sleeping[0]:
+                sleeping[0] = False
+                return -7
+            return 0
+        handle, state = self.controller(operation)
+        DLL.demandtest_reassert(handle)  # Ignored while unwanted.
+        DLL.demandtest_want(handle, 1)
+        wait(lambda: state().active == 1 and state().transitions == 1)
+        sleeping[0] = True
+        DLL.demandtest_reassert(handle)
+        wait(lambda: state().transitions == 2)
+        self.assertEqual((state().active, state().transport), (1, -7))
+        wait(lambda: state().active == 1 and state().transitions == 3, seconds=3.5)
+        DLL.demandtest_stop(handle)
+        self.assertEqual((state().active, events), (0, [1, 1, 1, 0]))
+
+    def test_failed_reassert_preserves_lease_for_stop(self):
+        events = []
+        fail_next = [False]
+        def operation(start):
+            events.append(start)
+            if start and fail_next[0]:
+                return -7
+            return 0
+        handle, state = self.controller(operation)
+        DLL.demandtest_want(handle, 1)
+        wait(lambda: state().active == 1 and state().transitions == 1)
+        fail_next[0] = True
+        DLL.demandtest_reassert(handle)
+        wait(lambda: state().transitions == 2)
+        self.assertEqual((state().active, state().transport), (1, -7))
+        DLL.demandtest_want(handle, 0)
+        wait(lambda: state().active == 0 and state().transitions == 3)
+        DLL.demandtest_stop(handle)
+        self.assertEqual((state().active, events), (0, [1, 1, 0]))
+
+    def test_stop_during_inflight_reassert_still_releases_lease(self):
+        entered, release = threading.Event(), threading.Event()
+        events = []
+        calls = [0]
+        def operation(start):
+            events.append(start)
+            if start:
+                calls[0] += 1
+                if calls[0] == 2:
+                    entered.set()
+                    release.wait(3)
+            return 0
+        handle, state = self.controller(operation)
+        self.addCleanup(release.set)
+        DLL.demandtest_want(handle, 1)
+        wait(lambda: state().active == 1 and state().transitions == 1)
+        DLL.demandtest_reassert(handle)
+        self.assertTrue(entered.wait(1))
+        stopper = threading.Thread(target=lambda: DLL.demandtest_stop(handle))
+        stopper.start()
+        time.sleep(0.05)
+        release.set()
+        stopper.join(timeout=3)
+        self.assertFalse(stopper.is_alive())
+        self.assertEqual((state().active, events), (0, [1, 1, 0]))
+
+    def test_fast_resubscribe_during_cold_start_does_not_duplicate_start(self):
+        entered, release = threading.Event(), threading.Event()
+        events = []
+        def operation(start):
+            events.append(start)
+            if start:
+                entered.set()
+                release.wait(3)
+            return 0
+        handle, state = self.controller(operation)
+        self.addCleanup(release.set)
+        DLL.demandtest_want(handle, 1)
+        self.assertTrue(entered.wait(1))
+        DLL.demandtest_want(handle, 0)
+        DLL.demandtest_want(handle, 1)
+        release.set()
+        wait(lambda: state().active == 1 and state().busy == 0)
+        time.sleep(0.05)
+        DLL.demandtest_stop(handle)
+        self.assertEqual((state().active, events), (0, [1, 0]))
+
+    def test_stall_watchdog_modalities(self):
+        SEC = 1_000_000_000
+        def new_dog():
+            w = DLL.watchdogtest_create()
+            self.addCleanup(lambda: DLL.watchdogtest_destroy(w))
+            return w
+
+        # stock-only + enhanced off: camera5 3-cam calls advance, stock_calls=0 -> never reasserts.
+        w = new_dog()
+        for i in range(6):
+            self.assertEqual(DLL.watchdogtest_check(w, (i + 1) * SEC, 0, 1, 0, i + 1, 0, 0, 0, 1), 0)
+
+        # healthy image + silent stock -> never reasserts.
+        w = new_dog()
+        for i in range(6):
+            self.assertEqual(DLL.watchdogtest_check(w, (i + 1) * SEC, 1, 1, 0, i + 1, 0, 0, 0, 1), 0)
+
+        # eye-only with eye producer active (even if 2-eye mode has camera_calls=0) -> never reasserts.
+        w = new_dog()
+        for i in range(6):
+            self.assertEqual(DLL.watchdogtest_check(w, (i + 1) * SEC, 0, 0, 1, 0, 0, i + 1, 0, 1), 0)
+        # eye-only after sleep (both camera_calls and eye_received freeze) -> reasserts after 2s.
+        self.assertEqual(DLL.watchdogtest_check(w, 7 * SEC, 0, 0, 1, 0, 0, 6, 0, 1), 0)
+        self.assertEqual(DLL.watchdogtest_check(w, 8 * SEC, 0, 0, 1, 0, 0, 6, 0, 1), 1)
+
+        # image + eye in 2-eye bad_length mode (eye_received advances, camera_calls flat) -> reasserts after 2s.
+        w = new_dog()
+        self.assertEqual(DLL.watchdogtest_check(w, 1 * SEC, 1, 0, 1, 0, 0, 1, 0, 1), 0)
+        self.assertEqual(DLL.watchdogtest_check(w, 2 * SEC, 1, 0, 1, 0, 0, 2, 0, 1), 0)
+        self.assertEqual(DLL.watchdogtest_check(w, 3 * SEC, 1, 0, 1, 0, 0, 3, 0, 1), 1)
 
 
 if __name__ == '__main__':
