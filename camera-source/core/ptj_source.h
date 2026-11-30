@@ -80,6 +80,7 @@ PTJ_API int ptj_submit(PTJSource* source, const uint8_t* pixels,
 PTJ_API int ptj_submit_stream(PTJSource*, uint32_t stream, const uint8_t*, uint32_t stride, const PTJMeta*);
 PTJ_API int ptj_get_stream_stats(const PTJSource*, uint32_t stream, PTJStats*);
 PTJ_API uint64_t ptj_capture_epoch(const PTJSource*);
+PTJ_API uint64_t ptj_advance_capture_epoch(PTJSource*);
 PTJ_API int ptj_get_stats(const PTJSource* source, PTJStats* stats);
 /* Idempotent, control-thread only. Joins both owned threads before returning.
  * May overlap submit; the handle remains valid until destroy. */

@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0-beta.3] - 2026-11-30
+
+### Fixed
+- **Headset mouth camera recovery across sleep, wake, and mode switches**: Putting the headset on or crossing sleep/wake cycles while PC Studio stays connected no longer leaves the mouth camera black. When the tracking service clears client leases on sleep (`bySleep=1`) or wakes into 2-eye `320000`-byte mode, `ptj_ipc_daemon` detects the stalled 3-camera stream and reasserts the `StartAlgorithm` lease automatically, while preserving `STOP` cleanup if a reassert fails or races with shutdown.
+- **External `camera5` reopen handling without permanent `identity_fault`**: Reopening `camera5` outside a daemon-initiated start resets the vendor HAL frame counter to `1` while the hardware sensor clock continues advancing. `CameraBridge` now confirms genuine reopens across two ascending frames (validated against physical frame-period bounds) and advances the shared `capture_epoch` via `ptj_advance_capture_epoch`, instead of permanently stopping video with `identity_fault`. Each frame also binds its `capture_epoch` into `PTJMeta.reserved` so delayed callbacks from a previous epoch cannot poison any stream's deduplication cursor.
+- **PC Studio in-session camera restart ordering**: `SourceOrder::accept` now accepts confirmed camera counter resets within the same `session_id` when hardware sensor timestamps advance consistently with physical frame intervals, while continuing to reject out-of-order regressions, high-sequence duplicates, and zero sequence numbers.
+
+### Notes
+- `versionCode` is 35. Both the headset Magisk module and PC Studio are updated in `v2.9.0-beta.3` to carry the paired sleep/wake and camera-reopen fixes alongside `v2.9.0-beta.2` whole-mouth/tongue tracking; update both sides for full recovery across sleep and wake.
+- Default `v24a` FP16 model weights are unchanged and continue to download with SHA-256 verification from the `v2.9.0-beta.1` release assets.
+
 ## [2.9.0-beta.2] - 2026-11-29
 
 ### Changes

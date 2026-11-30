@@ -195,6 +195,12 @@ extern "C" uint64_t ptj_capture_epoch(const PTJSource* source) {
     Lease lease(s);
     return lease.valid && peer(s) ? s.channel->capture_epoch.load(std::memory_order_acquire) : 0;
 }
+extern "C" uint64_t ptj_advance_capture_epoch(PTJSource* source) {
+    if (!source) return 0;
+    auto& s = *source;
+    Lease lease(s);
+    return lease.valid && peer(s) ? ipc::advance_capture_epoch(s.channel->capture_epoch) : 0;
+}
 extern "C" int ptj_submit_stock(PTJSource* source, const PTJStockRecord* record) {
     if (!source || !record) return PTJ_INVALID;
     if (record->reserved[0] || record->reserved[1]) return PTJ_INVALID;
@@ -243,6 +249,9 @@ extern "C" int ptj_submit_stream(PTJSource* source, uint32_t stream, const uint8
     if (!image.producer_lock.compare_exchange_strong(unlocked, 1, std::memory_order_acquire)) DROP(drop_busy, PTJ_BUSY);
     struct Unlock { ImageChannel& image; ~Unlock() { image.producer_lock.store(0, std::memory_order_release); } } unlock{image};
     const uint64_t epoch = c.capture_epoch.load(std::memory_order_acquire);
+    // When CameraBridge stamps a frame's capture epoch into meta->reserved, reject stale in-flight
+    // callbacks from earlier epochs before touching per-stream dedup cursors.
+    if (meta->reserved && meta->reserved != uint32_t(epoch)) DROP(drop_duplicate, PTJ_DUPLICATE);
     if (image.capture_epoch != epoch) {
         image.capture_epoch = epoch; image.has_seq = 0;
     }

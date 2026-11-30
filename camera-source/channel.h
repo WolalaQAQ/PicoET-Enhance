@@ -52,6 +52,15 @@ inline void maximum(std::atomic<uint64_t>& value, uint64_t n) {
     uint64_t previous = value.load(std::memory_order_relaxed);
     while (previous < n && !value.compare_exchange_weak(previous, n, std::memory_order_relaxed)) {}
 }
+inline uint64_t advance_capture_epoch(std::atomic<uint64_t>& epoch) {
+    uint64_t current = epoch.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t next = current + 1;
+        if (!uint32_t(next)) ++next;
+        if (epoch.compare_exchange_weak(current, next, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return next;
+    }
+}
 struct alignas(64) Slot {
     std::atomic<uint32_t> state{Free};
     uint32_t reserved = 0;

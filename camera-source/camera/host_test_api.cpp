@@ -13,11 +13,24 @@ EXPORT void camtest_arm_streams(CameraBridge* b, PTJSource* s, uint64_t session,
 EXPORT void camtest_arm_cycles(CameraBridge* b, PTJSource* s, uint64_t session, CameraSubmit fn, CameraEpoch epoch) {
     b->arm(s, session, fn, nullptr, 0, false, nullptr, epoch);
 }
+EXPORT void camtest_arm_cycles_ext(CameraBridge* b, PTJSource* s, uint64_t session, CameraSubmit fn,
+                                   CameraEpoch epoch, CameraAdvanceEpoch advance) {
+    b->arm(s, session, fn, nullptr, 0, false, nullptr, epoch, advance);
+}
 using TestTracking = int (*)(uint32_t);
 EXPORT TrackingDemand* demandtest_create(TestTracking fn) {
     return new TrackingDemand([fn](bool start) { return TrackingResult{fn(start), 0, 0}; });
 }
 EXPORT void demandtest_want(TrackingDemand* d, uint32_t wanted) { d->want(wanted != 0); }
+EXPORT void demandtest_reassert(TrackingDemand* d) { d->reassert(); }
+EXPORT StallWatchdog* watchdogtest_create() { return new StallWatchdog(); }
+EXPORT int watchdogtest_check(StallWatchdog* w, uint64_t now, uint32_t image_wanted, uint32_t stock_wanted,
+                              uint32_t eye_wanted, uint64_t camera_calls, uint64_t stock_calls,
+                              uint64_t eye_received, uint32_t demand_busy, uint32_t demand_active) {
+    return w->check(now, image_wanted != 0, stock_wanted != 0, eye_wanted != 0,
+                    camera_calls, stock_calls, eye_received, demand_busy != 0, demand_active != 0) ? 1 : 0;
+}
+EXPORT void watchdogtest_destroy(StallWatchdog* w) { delete w; }
 EXPORT void demandtest_snapshot(TrackingDemand* d, TrackingSnapshot* s) { *s = d->snapshot(); }
 EXPORT void demandtest_stop(TrackingDemand* d) { d->stop(); }
 EXPORT void demandtest_destroy(TrackingDemand* d) { delete d; }

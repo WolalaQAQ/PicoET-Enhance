@@ -32,6 +32,7 @@ struct API {
     CameraSubmit submit = nullptr;
     CameraSubmitStream submit_stream = nullptr;
     CameraEpoch capture_epoch = nullptr;
+    CameraAdvanceEpoch advance_capture_epoch = nullptr;
     StockSubmit stock = nullptr;
     decltype(&ptj_submit_eye) eye = nullptr;
     int (*stats)(const PTJSource*, PTJStats*) = nullptr;
@@ -285,9 +286,11 @@ bool load_video() {
     RESOLVE(eye, "ptj_submit_eye")
     RESOLVE(submit_stream, "ptj_submit_stream") RESOLVE(stream_stats, "ptj_get_stream_stats")
     RESOLVE(capture_epoch, "ptj_capture_epoch")
+    RESOLVE(advance_capture_epoch, "ptj_advance_capture_epoch")
 #undef RESOLVE
     if (!api.start || !api.session_id || !api.submit || !api.stats || !api.stop || !api.destroy ||
-         !api.stock || !api.eye || !api.submit_stream || !api.stream_stats || !api.capture_epoch) {
+         !api.stock || !api.eye || !api.submit_stream || !api.stream_stats || !api.capture_epoch ||
+         !api.advance_capture_epoch) {
         set_error(-2, "video C ABI exports missing"); dlclose(video_library); video_library = nullptr; return false;
     }
     return true;
@@ -337,7 +340,7 @@ void start_video() {
     ++starts;
     // Existing main payload owns inference; no second inference/camera tool.
     bridge().arm(video, api.session_id(video), api.submit, api.stock, start_ticks,
-                 false, api.submit_stream, api.capture_epoch);
+                 false, api.submit_stream, api.capture_epoch, api.advance_capture_epoch);
     if (!bind_main_payload_sinks())
         log("stock labels unavailable: main payload not loaded or has no stock sink");
     state = "armed";

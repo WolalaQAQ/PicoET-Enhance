@@ -467,6 +467,7 @@ pub struct SourceOrder {
     pub session: Option<u64>,
     pub last_seq: Option<u64>,
     pub last_mouth_ns: Option<u64>,
+    pending_restart: Option<(u64, u64)>,
     retired: HashSet<u64>,
 }
 
@@ -486,6 +487,9 @@ impl SourceOrder {
     }
 
     pub fn accept(&mut self, header: &FrameHeader) -> (bool, AcceptOutcome, u64) {
+        // Camera5 runs at <= 90 Hz (11.1 ms/frame); 5 ms/frame (200 fps) is a strict physical lower bound
+        // for counting frames from 1 after a reopen and for validating continuity between consecutive frames.
+        const MIN_FRAME_PERIOD_NS: u64 = 5_000_000;
         if self.retired.contains(&header.session_id) {
             return (false, AcceptOutcome::RetiredSession, 0);
         }
@@ -497,7 +501,9 @@ impl SourceOrder {
             self.session = Some(header.session_id);
             self.last_seq = None;
             self.last_mouth_ns = None;
+            self.pending_restart = None;
         }
+        let mut restarted = false;
         if let Some(last_seq) = self.last_seq {
             if header.source_seq <= last_seq {
                 let reason = if header.source_seq == last_seq {
@@ -505,7 +511,46 @@ impl SourceOrder {
                 } else {
                     AcceptOutcome::OutOfOrder
                 };
-                return (false, reason, 0);
+                let plausible_from_start = |base_ns: u64| {
+                    header.source_seq > 0
+                        && header.mouth_sensor_ns > base_ns
+                        && header.mouth_sensor_ns - base_ns
+                            >= header.source_seq.saturating_mul(MIN_FRAME_PERIOD_NS)
+                };
+                if let Some((p_seq, p_ns)) = self.pending_restart {
+                    if header.source_seq > p_seq
+                        && header.mouth_sensor_ns > p_ns
+                        && header.mouth_sensor_ns - p_ns
+                            >= (header.source_seq - p_seq).saturating_mul(MIN_FRAME_PERIOD_NS)
+                    {
+                        self.pending_restart = None;
+                        restarted = true;
+                    } else if plausible_from_start(p_ns)
+                        && self.last_mouth_ns.is_some_and(plausible_from_start)
+                    {
+                        self.pending_restart = Some((header.source_seq, header.mouth_sensor_ns));
+                        return (false, reason, 0);
+                    } else {
+                        self.pending_restart = None;
+                        return (false, reason, 0);
+                    }
+                } else {
+                    if self.last_mouth_ns.is_some_and(plausible_from_start) {
+                        self.pending_restart = Some((header.source_seq, header.mouth_sensor_ns));
+                    }
+                    return (false, reason, 0);
+                }
+            } else if let Some((p_seq, p_ns)) = self.pending_restart {
+                let low_eq_reopen = last_seq <= 4
+                    && p_seq == last_seq
+                    && header.source_seq > p_seq
+                    && header.mouth_sensor_ns > p_ns
+                    && header.mouth_sensor_ns - p_ns
+                        >= (header.source_seq - p_seq).saturating_mul(MIN_FRAME_PERIOD_NS);
+                if low_eq_reopen {
+                    restarted = true;
+                }
+                self.pending_restart = None;
             }
         }
         if let Some(last_ns) = self.last_mouth_ns {
@@ -513,9 +558,13 @@ impl SourceOrder {
                 return (false, AcceptOutcome::NonAdvancingTime, 0);
             }
         }
-        let gap = match self.last_seq {
-            None => 0,
-            Some(prev) => header.source_seq.saturating_sub(prev).saturating_sub(1),
+        let gap = if restarted {
+            0
+        } else {
+            match self.last_seq {
+                None => 0,
+                Some(prev) => header.source_seq.saturating_sub(prev).saturating_sub(1),
+            }
         };
         self.last_seq = Some(header.source_seq);
         self.last_mouth_ns = Some(header.mouth_sensor_ns);
@@ -1175,6 +1224,55 @@ mod tests {
             order.accept(&sample_header(20, 1, JPEG, 10)),
             (false, AcceptOutcome::RetiredSession, 0)
         );
+    }
+
+    #[test]
+    fn source_order_accepts_camera_restart_reset_with_advancing_sensor_time() {
+        let mut order = SourceOrder::new();
+        let make = |seq: u64, mouth_ns: u64| {
+            let mut h = sample_header(seq.max(1), 7, JPEG, 10);
+            h.source_seq = seq;
+            h.mouth_sensor_ns = mouth_ns;
+            h
+        };
+
+        assert_eq!(order.accept(&make(500, 5_000_000_000)), (true, AcceptOutcome::NewSession, 0));
+        assert_eq!(order.accept(&make(1, 5_088_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(2, 5_099_000_000)), (true, AcceptOutcome::NewSource, 0));
+        assert_eq!(order.accept(&make(3, 5_110_000_000)), (true, AcceptOutcome::NewSource, 0));
+
+        assert_eq!(order.accept(&make(50_000, 6_000_000_000)), (true, AcceptOutcome::NewSource, 49_996));
+        assert_eq!(order.accept(&make(45, 6_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(60, 6_750_000_000)), (true, AcceptOutcome::NewSource, 0));
+
+        assert_eq!(order.accept(&make(50_000, 7_000_000_000)), (true, AcceptOutcome::NewSource, 49_939));
+        assert_eq!(order.accept(&make(49_999, 7_150_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(50_000, 7_161_000_000)), (false, AcceptOutcome::Duplicate, 0));
+
+        assert_eq!(order.accept(&make(1, 7_200_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(49_999, 7_211_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(50_000, 7_222_000_000)), (false, AcceptOutcome::Duplicate, 0));
+
+        assert_eq!(order.accept(&make(100, 9_999_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(50_001, 7_361_000_000)), (true, AcceptOutcome::NewSource, 0));
+
+        assert_eq!(order.accept(&make(100, 8_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(99, 8_611_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(101, 8_622_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+
+        assert_eq!(order.accept(&make(1, 8_623_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(order.accept(&make(0, 9_000_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+
+        let mut mid = SourceOrder::new();
+        assert_eq!(mid.accept(&make(100, 1_000_000_000)), (true, AcceptOutcome::NewSession, 0));
+        assert_eq!(mid.accept(&make(54, 1_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
+        assert_eq!(mid.accept(&make(55, 1_611_000_000)), (true, AcceptOutcome::NewSource, 0));
+        assert_eq!(mid.accept(&make(56, 1_622_000_000)), (true, AcceptOutcome::NewSource, 0));
+
+        let mut low = SourceOrder::new();
+        assert_eq!(low.accept(&make(1, 1_000_000_000)), (true, AcceptOutcome::NewSession, 0));
+        assert_eq!(low.accept(&make(1, 1_200_000_000)), (false, AcceptOutcome::Duplicate, 0));
+        assert_eq!(low.accept(&make(2, 1_211_000_000)), (true, AcceptOutcome::NewSource, 0));
     }
 
     #[test]
