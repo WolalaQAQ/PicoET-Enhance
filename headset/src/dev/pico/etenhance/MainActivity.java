@@ -1,7 +1,6 @@
 package dev.pico.etenhance;
 
 import android.app.AlertDialog;
-import android.content.res.ColorStateList;
 import android.os.*;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -62,9 +61,7 @@ public final class MainActivity extends ProcessingActivity {
         view.setContentDescription(s(label));
         view.setMinHeight(dp(48));
         view.setTag(tag);
-        int[][] states = {new int[]{android.R.attr.state_checked}, new int[]{}};
-        view.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xffa4b0c3}));
-        view.setTrackTintList(new ColorStateList(states, new int[]{0xff438e78, 0xff4a566b}));
+        tint(view);
         return view;
     }
 
@@ -113,10 +110,15 @@ public final class MainActivity extends ProcessingActivity {
 
     private void buildScreen() {
         LinearLayout root = column();
-        root.setBackgroundColor(BG);
         LinearLayout header = row();
-        header.setPadding(dp(16), dp(6), dp(16), dp(6));
-        TextView title = text("PicoET-Enhance", 20, TEXT, true);
+        header.setPadding(dp(20), dp(12), dp(20), dp(10));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.mipmap.ic_launcher);
+        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(dp(40), dp(40));
+        logoParams.rightMargin = dp(12);
+        header.addView(logo, logoParams);
+        TextView title = serif("PicoET-Enhance", 23);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
@@ -131,7 +133,7 @@ public final class MainActivity extends ProcessingActivity {
         language.setOnClickListener(v -> changeLanguage());
         for (Button control : new Button[]{moduleTab, tuningTab, broadcastTab, language}) {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
-            params.leftMargin = dp(6);
+            params.leftMargin = control == language ? dp(14) : dp(6);
             header.addView(control, params);
         }
         root.addView(header);
@@ -176,7 +178,7 @@ public final class MainActivity extends ProcessingActivity {
     private void styleTab(Button tab, boolean active) {
         tab.setSelected(active);
         if (active) selected(tab);
-        else { surface(tab, CARD, LINE); tab.setTextColor(TEXT); }
+        else { surface(tab, NAV, INSET_LINE); tab.setTextColor(MUTED); }
     }
 
     // ---- Module Settings tab -------------------------------------------------
@@ -197,7 +199,7 @@ public final class MainActivity extends ProcessingActivity {
             if (moduleRendering) return;
             updateModuleDraft(moduleDraft.withEnhanced(checked));
         });
-        moduleRuntimeStatus = text("", 14, ACCENT, true);
+        moduleRuntimeStatus = text("", 14, OK, true);
         moduleRuntimeStatus.setTag("module_runtime_status");
         addSwitchRow(statusCard, "module_enhanced_title", enhancedToggle, moduleRuntimeStatus);
         gap(statusCard, 6);
@@ -213,7 +215,7 @@ public final class MainActivity extends ProcessingActivity {
 
         // Card 1b: Core enhancement feature switches (real pupil diameter + independent eyes)
         featuresCard = card(content);
-        featuresCard.addView(text(s("module_features_heading"), 18, TEXT, true));
+        featuresCard.addView(serif(s("module_features_heading"), 20));
         gap(featuresCard, 6);
         featuresCard.addView(text(s("module_features_hint"), 13, MUTED, false));
         gap(featuresCard, 8);
@@ -224,8 +226,7 @@ public final class MainActivity extends ProcessingActivity {
         });
         modulePupilState = text(s("module_pupil_gate_hint"), 13, MUTED, false);
         addSwitchRow(featuresCard, "module_pupil_gate_title", pupilGateToggle, modulePupilState);
-        View featureDivider = new View(this);
-        featureDivider.setBackgroundColor(LINE);
+        View featureDivider = divider();
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, dp(1));
         divLp.topMargin = dp(8);
         divLp.bottomMargin = dp(8);
@@ -242,7 +243,7 @@ public final class MainActivity extends ProcessingActivity {
 
         // Card 2: Quick power & rate presets
         presetsCard = card(content);
-        presetsCard.addView(text(s("module_presets_heading"), 18, TEXT, true));
+        presetsCard.addView(serif(s("module_presets_heading"), 20));
         gap(presetsCard, 6);
         presetsCard.addView(text(s("module_presets_hint"), 13, MUTED, false));
         gap(presetsCard, 12);
@@ -282,14 +283,13 @@ public final class MainActivity extends ProcessingActivity {
 
         // Card 3: Eye & mouth tracking target rates
         ratesCard = card(content);
-        ratesCard.addView(text(s("module_rates_heading"), 18, TEXT, true));
+        ratesCard.addView(serif(s("module_rates_heading"), 20));
         gap(ratesCard, 6);
         ratesCard.addView(text(s("module_rates_hint"), 13, MUTED, false));
         gap(ratesCard, 14);
         buildRateSection(ratesCard, true);
         gap(ratesCard, 14);
-        View rateDivider = new View(this);
-        rateDivider.setBackgroundColor(LINE);
+        View rateDivider = divider();
         ratesCard.addView(rateDivider, new LinearLayout.LayoutParams(-1, dp(1)));
         gap(ratesCard, 14);
         buildRateSection(ratesCard, false);
@@ -299,7 +299,7 @@ public final class MainActivity extends ProcessingActivity {
 
         // Card 4: NPU performance profile
         npuCard = card(content);
-        npuCard.addView(text(s("module_npu_heading"), 18, TEXT, true));
+        npuCard.addView(serif(s("module_npu_heading"), 20));
         gap(npuCard, 6);
         npuCard.addView(text(s("module_npu_hint"), 13, MUTED, false));
         gap(npuCard, 12);
@@ -333,12 +333,12 @@ public final class MainActivity extends ProcessingActivity {
         npuCard.addView(moduleNpuHint);
         gap(npuCard, 4);
         moduleNpuTech = text("", 12, TECH, false);
+        moduleNpuTech.setTypeface(MONO);
         moduleNpuTech.setTextIsSelectable(true);
         npuCard.addView(moduleNpuTech);
 
         // Fixed bottom action bar
-        View footerLine = new View(this);
-        footerLine.setBackgroundColor(LINE);
+        View footerLine = divider();
         container.addView(footerLine, new LinearLayout.LayoutParams(-1, dp(1)));
         LinearLayout footer = column();
         footer.setBackgroundColor(NAV);
@@ -371,7 +371,7 @@ public final class MainActivity extends ProcessingActivity {
         gap(footer, 4);
         moduleFooterHint = text("", 12, MUTED, false);
         footer.addView(moduleFooterHint);
-        moduleNotice = text("", 13, 0xffffa7a7, false);
+        moduleNotice = text("", 13, ERROR, false);
         moduleNotice.setTextIsSelectable(true);
         moduleNotice.setTag("module_notice");
         moduleNotice.setPadding(0, dp(4), 0, 0);
@@ -390,6 +390,7 @@ public final class MainActivity extends ProcessingActivity {
         Button valueBtn = button("", false);
         valueBtn.setTag("module_" + prefix + "_hz_value");
         valueBtn.setTextSize(14);
+        valueBtn.setTypeface(MONO);
         valueBtn.setOnClickListener(v -> editRateExact(isEye));
         header.addView(valueBtn);
         parent.addView(header);
@@ -402,6 +403,7 @@ public final class MainActivity extends ProcessingActivity {
             Button chip = button(fmt("module_hz_value", rate), false);
             chip.setTag("module_" + prefix + "_quick_" + rate);
             chip.setTextSize(13);
+            chip.setTypeface(MONO);
             chip.setPadding(dp(8), dp(6), dp(8), dp(6));
             chip.setOnClickListener(v -> updateModuleDraft(isEye
                 ? moduleDraft.withEyeHz(rate)
@@ -428,8 +430,7 @@ public final class MainActivity extends ProcessingActivity {
         SeekBar slider = new SeekBar(this);
         slider.setTag("module_" + prefix + "_hz_slider");
         slider.setMax(ModuleState.MAX_HZ - ModuleState.MIN_HZ);
-        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
-        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        tint(slider);
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 if (!fromUser || moduleRendering) return;
@@ -487,13 +488,14 @@ public final class MainActivity extends ProcessingActivity {
         EditText input = new EditText(this);
         input.setSingleLine(true);
         input.setTextColor(TEXT);
+        input.setTypeface(MONO);
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
         input.setText(String.valueOf(current));
         input.selectAll();
         content.addView(input);
         content.addView(text(fmt("module_hz_range", ModuleState.MIN_HZ, maxAllowed, initial), 12, MUTED, false));
         AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle(s(isEye ? "module_eye_hz_title" : "module_mouth_hz_title"))
+            .setCustomTitle(dialogTitle(s(isEye ? "module_eye_hz_title" : "module_mouth_hz_title")))
             .setView(content)
             .setNegativeButton(s("cancel"), null)
             .setNeutralButton(s("reset_value"), null)
@@ -542,7 +544,7 @@ public final class MainActivity extends ProcessingActivity {
             : s("module_apply_summary_off");
         moduleApplyDialogOpen = true;
         AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle(s("apply_confirm"))
+            .setCustomTitle(dialogTitle(s("apply_confirm")))
             .setMessage(summary + "\n\n" + s("apply_warning"))
             .setNegativeButton(s("cancel"), null)
             .setPositiveButton(s("apply"), (d, w) -> enqueueModuleApply(snapshot))
@@ -619,7 +621,7 @@ public final class MainActivity extends ProcessingActivity {
                     : moduleState.runtimeNpuProfile;
                 moduleRuntimeStatus.setText(fmt("module_runtime_ready",
                     moduleState.runtimeEyeHz, moduleState.runtimeMouthHz, npuLabel));
-                moduleRuntimeStatus.setTextColor(ACCENT);
+                moduleRuntimeStatus.setTextColor(OK);
             } else if ("ready".equals(moduleState.runtimePhase)) {
                 moduleRuntimeStatus.setText(s("module_runtime_ready_other"));
                 moduleRuntimeStatus.setTextColor(AMBER);
@@ -630,7 +632,7 @@ public final class MainActivity extends ProcessingActivity {
                 int keyId = id("module_runtime_" + moduleState.runtimePhase);
                 moduleRuntimeStatus.setText(keyId != 0 ? s("module_runtime_" + moduleState.runtimePhase) : moduleState.runtimePhase);
                 moduleRuntimeStatus.setTextColor("failed".equals(moduleState.runtimePhase) || "unsafe".equals(moduleState.runtimePhase)
-                    ? 0xffffa7a7 : AMBER);
+                    ? ERROR : AMBER);
             }
             if (moduleState.isBusy()) {
                 moduleClientStatus.setText(moduleState.runtimeClients > 0
@@ -663,8 +665,8 @@ public final class MainActivity extends ProcessingActivity {
         for (String presetId : ModuleState.PRESETS) {
             boolean active = presetId.equals(matchedPreset);
             LinearLayout tile = presetTiles.get(presetId);
-            surface(tile, active ? 0xff203f37 : CARD, active ? ACCENT : LINE);
-            presetTitles.get(presetId).setTextColor(active ? ACCENT : TEXT);
+            surface(tile, active ? SELECTED : RAISED, active ? ACCENT : RAISED_LINE);
+            presetTitles.get(presetId).setTextColor(active ? ACCENT_SOFT : TEXT);
             presetChecks.get(presetId).setVisibility(active ? View.VISIBLE : View.GONE);
         }
 
@@ -716,7 +718,7 @@ public final class MainActivity extends ProcessingActivity {
             moduleFooterHint.setText(s("module_runtime_loading"));
         } else if (synced) {
             moduleStateChip.setText(s("module_state_synced"));
-            moduleStateChip.setTextColor(ACCENT);
+            moduleStateChip.setTextColor(OK);
             moduleFooterHint.setText(s("module_hint_synced"));
         } else if (moduleDraft.equals(moduleState.saved)) {
             moduleStateChip.setText(s("module_state_pending_apply"));
@@ -739,10 +741,10 @@ public final class MainActivity extends ProcessingActivity {
         String noticeText;
         if (!shownError.isEmpty()) {
             noticeText = formatModuleError(shownError);
-            moduleNotice.setTextColor(0xffffa7a7);
+            moduleNotice.setTextColor(ERROR);
         } else {
             noticeText = moduleFeedback;
-            moduleNotice.setTextColor(ACCENT);
+            moduleNotice.setTextColor(OK);
         }
         moduleNotice.setText(noticeText);
         moduleNotice.setVisibility(noticeText.isEmpty() ? View.GONE : View.VISIBLE);
@@ -774,7 +776,7 @@ public final class MainActivity extends ProcessingActivity {
         addSwitchRow(transport, "camera_title", toggle, status);
         gap(transport, 8);
         transport.addView(text(s("camera_privacy"), 13, AMBER, false));
-        error = text("", 13, 0xffffa7a7, false);
+        error = text("", 13, ERROR, false);
         error.setTextIsSelectable(true);
         error.setTag("camera_error");
         transport.addView(error);
@@ -785,15 +787,14 @@ public final class MainActivity extends ProcessingActivity {
 
         resultsCard = card(content);
         resultsCard.setTag("camera_results_group");
-        resultsCard.addView(text(s("camera_results_heading"), 18, TEXT, true));
+        resultsCard.addView(serif(s("camera_results_heading"), 20));
         gap(resultsCard, 6);
         resultsCard.addView(text(s("camera_results_hint"), 14, MUTED, false));
         resultsToggle = cameraSwitch("camera_results_title", "camera_results_toggle");
         resultsToggle.setOnCheckedChangeListener((view, checked) -> { if (!rendering) request(checked ? "camera-results-on" : "camera-results-off"); });
         resultsStatus = text("", 13, MUTED, false);
         mouthRow = addSwitchRow(resultsCard, "camera_results_title", resultsToggle, resultsStatus);
-        resultDivider = new View(this);
-        resultDivider.setBackgroundColor(LINE);
+        resultDivider = divider();
         resultsCard.addView(resultDivider, new LinearLayout.LayoutParams(-1, dp(1)));
         eyesToggle = cameraSwitch("camera_eyes_title", "camera_eyes_toggle");
         eyesToggle.setOnCheckedChangeListener((view, checked) -> { if (!rendering) request(checked ? "camera-eyes-on" : "camera-eyes-off"); });
@@ -801,7 +802,7 @@ public final class MainActivity extends ProcessingActivity {
         eyeRow = addSwitchRow(resultsCard, "camera_eyes_title", eyesToggle, eyesStatus);
 
         LinearLayout cameras = card(content);
-        cameras.addView(text(s("camera_images_heading"), 18, TEXT, true));
+        cameras.addView(serif(s("camera_images_heading"), 20));
         gap(cameras, 10);
         boolean wide = widthDp() >= 760;
         LinearLayout streams = wide ? row() : column();
@@ -816,6 +817,7 @@ public final class MainActivity extends ProcessingActivity {
             clients[i].setTag("camera_clients_" + name);
             lane.addView(clients[i]);
             addresses[i] = text("", 13, TECH, false);
+            addresses[i].setTypeface(MONO);
             addresses[i].setTextIsSelectable(true);
             addresses[i].setTag("camera_url_" + name);
             lane.addView(addresses[i]);
@@ -828,9 +830,12 @@ public final class MainActivity extends ProcessingActivity {
 
     private LinearLayout addSwitchRow(LinearLayout parent, String label, Switch control, TextView state) {
         LinearLayout item = row();
-        item.setPadding(0, dp(4), 0, dp(4));
+        item.setPadding(0, dp(6), 0, dp(6));
+        item.setMinimumHeight(dp(64));
         LinearLayout copy = column();
-        copy.addView(text(s(label), 16, TEXT, true));
+        TextView name = text(s(label), 16, TEXT, false);
+        name.setTypeface(MEDIUM);
+        copy.addView(name);
         gap(copy, 4);
         copy.addView(state);
         item.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));

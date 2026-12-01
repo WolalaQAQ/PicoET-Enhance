@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Tracking ring: four terracotta arcs with gaps at the cardinal points -->
+    <path
+        android:strokeColor="#FFD97757"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M81.28,60.3 A28,28 0 0,1 60.3,81.28 M47.7,81.28 A28,28 0 0,1 26.72,60.3 M26.72,47.7 A28,28 0 0,1 47.7,26.72 M60.3,26.72 A28,28 0 0,1 81.28,47.7" />
+    <!-- Calibration ticks in the ring gaps (warm stone) -->
+    <path
+        android:strokeColor="#FFA69F93"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M79.5,54 L85,54 M54,79.5 L54,85 M28.5,54 L23,54 M54,28.5 L54,23" />
+    <!-- Gaze marker riding the ring -->
+    <path
+        android:fillColor="#33D97757"
+        android:pathData="M73.8,34.2 m-4.6,0 a4.6,4.6 0 1,0 9.2,0 a4.6,4.6 0 1,0 -9.2,0" />
+    <path
+        android:fillColor="#FFD97757"
+        android:pathData="M73.8,34.2 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Eye contour: warm cream almond with a whisper of paper fill -->
+    <path
+        android:fillColor="#14F0ECE4"
+        android:strokeColor="#FFF0ECE4"
+        android:strokeWidth="3.2"
+        android:strokeLineJoin="round"
+        android:pathData="M33,54 C38.5,44.4 45.5,40 54,40 C62.5,40 69.5,44.4 75,54 C69.5,63.6 62.5,68 54,68 C45.5,68 38.5,63.6 33,54 Z" />
+    <!-- Iris (terracotta), pupil (charcoal) and glint (cream) -->
+    <path
+        android:fillColor="#FFD97757"
+        android:pathData="M54,54 m-8.6,0 a8.6,8.6 0 1,0 17.2,0 a8.6,8.6 0 1,0 -17.2,0" />
+    <path
+        android:fillColor="#FF1A1917"
+        android:pathData="M54,54 m-3.7,0 a3.7,3.7 0 1,0 7.4,0 a3.7,3.7 0 1,0 -7.4,0" />
+    <path
+        android:fillColor="#FFF0ECE4"
+        android:pathData="M56.9,51.2 m-1.45,0 a1.45,1.45 0 1,0 2.9,0 a1.45,1.45 0 1,0 -2.9,0" />
+</vector>

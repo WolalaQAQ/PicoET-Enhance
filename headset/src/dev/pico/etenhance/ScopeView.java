@@ -11,8 +11,8 @@ import android.view.View;
 final class ScopeView extends View {
     interface Text { String label(String key); }
 
-    static final int DRAFT = 0xff79e1c2, SAVED = 0xffd7e3f5, INPUT = 0xff6f8098, CONTEXT = 0xff8fb8ff, MARK = 0xffffcf80;
-    private static final int GRID = 0xff26354a, AXIS = 0xff52637a, LABEL = 0xffa9b8ce, PANEL = 0xff131b27;
+    static final int DRAFT = 0xffd97757, SAVED = 0xfff0ece4, INPUT = 0xff8a8378, CONTEXT = 0xff6fa07a, MARK = 0xffd9a05b;
+    private static final int GRID = 0xff2e2c28, AXIS = 0xff45423c, LABEL = 0xff787268, PANEL = 0xff1e1d1b, BORDER = 0xff2f2d29;
     private static final float HEIGHT = 230, TOP = 16, LEFT = 46, RIGHT = 14, BOTTOM = 30;
 
     private final Scope.Scenario scenario;
@@ -68,9 +68,12 @@ final class ScopeView extends View {
     @Override protected void onDraw(Canvas canvas) {
         if (draft == null) return;
         fill.setColor(PANEL);
-        canvas.drawRoundRect(0, 0, getWidth(), getHeight(), 10 * dp, 10 * dp, fill);
+        canvas.drawRoundRect(0, 0, getWidth(), getHeight(), 14 * dp, 14 * dp, fill);
+        stroke.setPathEffect(null); stroke.setStrokeWidth(Math.max(1, dp)); stroke.setColor(BORDER);
+        canvas.drawRoundRect(dp / 2, dp / 2, getWidth() - dp / 2, getHeight() - dp / 2, 14 * dp, 14 * dp, stroke);
         area.set(LEFT * dp, TOP * dp, getWidth() - RIGHT * dp, (HEIGHT - BOTTOM) * dp);
         stroke.setPathEffect(null); stroke.setStrokeWidth(dp);
+        words.setTypeface(Typeface.MONOSPACE);
         for (int i = 0; i <= 4; ++i) {
             double value = top * i / 4;
             stroke.setColor(i == 0 ? AXIS : GRID);
@@ -95,6 +98,8 @@ final class ScopeView extends View {
         for (String metric : scenario.metrics) {
             int at = Scope.frame(metric, scenario, draft.input, draft.output);
             if (at < 0 || Scope.timed(metric) && metric.equals("lag")) continue;
+            fill.setColor(0x33d9a05b);
+            canvas.drawCircle(x(at), y(draft.output[at]), 8 * dp, fill);
             fill.setColor(MARK);
             canvas.drawCircle(x(at), y(draft.output[at]), 4.5f * dp, fill);
         }
