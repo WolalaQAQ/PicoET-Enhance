@@ -13,7 +13,7 @@
 
 **End-to-end mouth tracking development:** `feat/tongue-pc` follows [MouthLink](https://github.com/UndefinedSignal/MouthLink)-style whole-mouth regression: the headset streams LAN camera frames, the PC workbench handles recording, training, 50-channel inference, and native blending, and the matching [UnifiedPicoModule](https://github.com/WolalaQAQ/UnifiedPicoModule/tree/feat/tongue-pc) branch feeds VRCFT. Images, labels, and personal weights stay on your PC. See the [PC whole-mouth tracking guide](TONGUE.md) (this branch includes optional LAN cameras and no bundled mouth weights).
 
-PC Studio offers the v24a FP16 model as a separate, verified download while keeping your current routing preset (Curated hybrid by default) and filter settings, with guided 15-second personal tongue calibration in the Capture view. See the [whole-mouth guide](TONGUE.md).
+PC Studio offers the lightweight default mouth model (`pico_mouth50_lite_v2.onnx`, 22 MB FP32, works on DirectML GPU and CPU) as a separate, verified download, defaults to 45 fps model inference while keeping native headset channels at 90 Hz (Curated hybrid by default, preserving your routing and filter settings), and includes guided 24-channel personal calibration in the Capture view. See the [whole-mouth guide](TONGUE.md).
 
 [Features](#what-it-improves) · [Quick Install](#quick-install) · [Companion App](#using-the-companion-app) · [PC Studio](#pc-studio) · [FAQ](#troubleshooting--faq) · [Developer Guide](#cli--advanced-controls) · [Community](#feedback--community)
 

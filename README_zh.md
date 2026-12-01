@@ -13,7 +13,7 @@
 
 **端到端嘴追开发：**`feat/tongue-pc` 采用 [MouthLink](https://github.com/UndefinedSignal/MouthLink) 式整嘴回归：头显端传输局域网相机画面，PC 工作台完成录制、训练、50 通道推理与原厂合流，配套 [UnifiedPicoModule](https://github.com/WolalaQAQ/UnifiedPicoModule/tree/feat/tongue-pc) 同名分支输出给 VRCFT。所有图像、标注与个人权重留在用户本机。详见 [PC 端到端整嘴追踪使用指南](TONGUE_zh.md)（本分支包含可选局域网相机，不附带通用整嘴权重）。
 
-PC Studio 可单独下载并校验 v24a FP16 整嘴模型，保持当前通道分流与滤波设置（默认精选混合），并可通过采集引导界面在约 15 秒内完成个人舌部校准，详见[整嘴追踪指南](TONGUE_zh.md)。
+PC Studio 可单独下载并校验轻量默认整嘴模型（`pico_mouth50_lite_v2.onnx`，22 MB FP32，兼容 DirectML 显卡与纯 CPU），默认采用 45 fps 模型推理并保持原厂通道 90 Hz 实时合流（保持当前通道分流与滤波设置，默认精选混合），并可通过采集引导界面完成 24 通道个人表情校准，详见[整嘴追踪指南](TONGUE_zh.md)。
 
 [主要改进](#它带来什么改进) · [快速安装](#快速安装) · [配套应用](#使用配套应用) · [PC Studio](#pc-studio) · [常见问题](#常见问题) · [进阶与开发](#命令行与进阶配置) · [社区](#反馈与社区)
 

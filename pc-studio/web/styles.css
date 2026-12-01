@@ -513,3 +513,8 @@ output.expr-cell-val { font-family:Consolas, monospace; font-size:14px; font-wei
 .update-links { margin-top: 10px; }
 .update-links a { font-size: 11px; padding: 6px 12px; border-radius: 7px; text-decoration: none; background: #fff; color: #2b4440; border: 1px solid #cce0d5; font-weight: 600; }
 .update-links a.primary-link { background: var(--accent); color: #fff; border-color: var(--accent); }
+.model-upgrade-notice { margin: 8px 0 0; padding: 8px 11px; border-radius: 8px; background: #fff7e6; border: 1px solid #edd29b; color: #6e4b10; font-size: 12px; line-height: 1.45; }
+.fps-slider-row { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
+.fps-slider-row input[type="range"] { flex: 1 1 auto; min-width: 110px; accent-color: var(--accent); cursor: pointer; }
+.fps-slider-row input[type="number"] { width: 72px; flex: 0 0 auto; text-align: right; font-variant-numeric: tabular-nums; }
+.fps-unit { font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 34px; }

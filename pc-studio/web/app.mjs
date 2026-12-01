@@ -2,7 +2,7 @@ import {DIAGNOSTIC_GROUPS, errorMessage, initialLanguage, LANGUAGE_KEY, messages
 
 const TEXT_FIELDS = ["headset_host", "model_path", "device", "replay_path"];
 const FILTER_NUMBER_FIELDS = ["filter_min_cutoff", "filter_beta", "filter_d_cutoff"];
-const NUMBER_FIELDS = ["headset_port", "stale_ms", "preview_fps", "output_port", ...FILTER_NUMBER_FIELDS];
+const NUMBER_FIELDS = ["headset_port", "stale_ms", "preview_fps", "inference_fps", "gpu_device_id", "cpu_threads", "output_port", ...FILTER_NUMBER_FIELDS];
 const CHECK_FIELDS = ["output_enabled", "filter_enabled"];
 const RELAY_OPTION_IDS = ["cymple-host", "cymple-port", "cymple-left-port", "cymple-right-port", "cymple-left-rotate", "cymple-left-hflip", "cymple-left-vflip", "cymple-right-rotate", "cymple-right-hflip", "cymple-right-vflip"];
 export const PRIMARY_CHANNELS = ["JawOpen", "MouthClose", "MouthPucker", "LipFunnelLower", "MouthSmileL", "MouthSmileR", "MouthRollLower", "TongueOut"];
@@ -58,32 +58,113 @@ export function resolveChannelSources(mouthMode = "curated", hybridChannels = nu
   }
   return resolved;
 }
+export const CURATED_CALIB_PRESET_ID = "curated_calib";
 export const TONGUE_CALIB_PRESET_ID = "tongue_calib";
+export const CHEEK_CALIB_PRESET_ID = "cheek_calib";
+export const LIPS_CALIB_PRESET_ID = "lips_calib";
+export const EXPR_CALIB_PRESET_ID = "expr_calib";
 export const TONGUE_CALIB_FRAMES = 15;
 const TONGUE_CALIB_STALL_MS = 10000;
-const TONGUE_CALIB_STEPS = [
-  {id: "neutral", demo_id: "neutral", title: {zh: "放松", en: "Relax"},
+const CALIB_STEP_META = {
+  neutral: {title: {zh: "放松", en: "Relax"},
     instruction: {zh: "自然放松嘴部，舌头收在口内", en: "Relax your mouth naturally with your tongue inside"}},
-  {id: "TongueOut", demo_id: "TongueOut", title: {zh: "伸舌", en: "Tongue out"},
+  JawOpen: {skippable: true, title: {zh: "自然张嘴", en: "Jaw open"},
+    instruction: {zh: "自然张开下颌，舌头留在口内", en: "Open your jaw naturally, tongue inside your mouth"}},
+  TongueOut: {skippable: true, title: {zh: "伸舌", en: "Tongue out"},
     instruction: {zh: "舌头直向前伸到舒适长度", en: "Extend your tongue straight forward to a comfortable length"}},
-  {id: "TongueLeft", demo_id: "TongueLeft", title: {zh: "舌向左", en: "Tongue left"},
+  TongueLeft: {skippable: true, title: {zh: "舌向左", en: "Tongue left"},
     instruction: {zh: "舌头向自身左侧伸出", en: "Extend your tongue to your own left"}},
-  {id: "TongueRight", demo_id: "TongueRight", title: {zh: "舌向右", en: "Tongue right"},
+  TongueRight: {skippable: true, title: {zh: "舌向右", en: "Tongue right"},
     instruction: {zh: "舌头向自身右侧伸出", en: "Extend your tongue to your own right"}},
-  {id: "TongueUp", demo_id: "TongueUp", title: {zh: "舌向上", en: "Tongue up"},
+  TongueUp: {skippable: true, title: {zh: "舌向上", en: "Tongue up"},
     instruction: {zh: "整条舌头朝上伸出，不只是弯起舌尖", en: "Extend your whole tongue upward, not just the tip"}},
-  {id: "TongueDown", demo_id: "TongueDown", title: {zh: "舌向下", en: "Tongue down"},
+  TongueDown: {skippable: true, title: {zh: "舌向下", en: "Tongue down"},
     instruction: {zh: "舌头朝下伸出", en: "Extend your tongue downward"}},
-  {id: "TongueRoll", demo_id: "TongueRoll", skippable: true, title: {zh: "卷舌", en: "Tongue roll"},
+  TongueRoll: {skippable: true, title: {zh: "卷舌", en: "Tongue roll"},
     instruction: {zh: "舌头两侧向上卷成筒形，不只是舌尖上弯；做不到可以跳过", en: "Roll the sides of your tongue into a tube, not just the tip; skip if you cannot"}},
+  CheekPuffLeft: {skippable: true, title: {zh: "左鼓腮", en: "Left cheek puff"},
+    instruction: {zh: "只鼓起左侧面颊，右侧保持放松", en: "Puff only your left cheek while keeping the right side relaxed"}},
+  CheekPuffRight: {skippable: true, title: {zh: "右鼓腮", en: "Right cheek puff"},
+    instruction: {zh: "只鼓起右侧面颊，左侧保持放松", en: "Puff only your right cheek while keeping the left side relaxed"}},
+  CheekSuckLeft: {skippable: true, title: {zh: "左吸腮", en: "Left cheek suck"},
+    instruction: {zh: "只向内吸左侧面颊，右侧保持放松", en: "Suck only your left cheek inward while keeping the right side relaxed"}},
+  CheekSuckRight: {skippable: true, title: {zh: "右吸腮", en: "Right cheek suck"},
+    instruction: {zh: "只向内吸右侧面颊，左侧保持放松", en: "Suck only your right cheek inward while keeping the left side relaxed"}},
+  MouthTightenerLeft: {skippable: true, title: {zh: "左嘴角拉紧", en: "Left mouth tightener"},
+    instruction: {zh: "左嘴角水平收紧，区别于压唇或微笑", en: "Tighten your left mouth corner horizontally, distinct from pressing or smiling"}},
+  MouthTightenerRight: {skippable: true, title: {zh: "右嘴角拉紧", en: "Right mouth tightener"},
+    instruction: {zh: "右嘴角水平收紧，区别于压唇或微笑", en: "Tighten your right mouth corner horizontally, distinct from pressing or smiling"}},
+  MouthUpperLeft: {skippable: true, title: {zh: "上唇左移", en: "Upper lip left"},
+    instruction: {zh: "只让上唇向自身左侧横移，下唇放松", en: "Move only your upper lip to your own left; relax the lower lip"}},
+  MouthUpperRight: {skippable: true, title: {zh: "上唇右移", en: "Upper lip right"},
+    instruction: {zh: "只让上唇向自身右侧横移，下唇放松", en: "Move only your upper lip to your own right; relax the lower lip"}},
+  MouthLowerLeft: {skippable: true, title: {zh: "下唇左移", en: "Lower lip left"},
+    instruction: {zh: "只让下唇向自身左侧横移，尽量不移动下颌", en: "Move only your lower lip to your own left without moving your jaw"}},
+  MouthLowerRight: {skippable: true, title: {zh: "下唇右移", en: "Lower lip right"},
+    instruction: {zh: "只让下唇向自身右侧横移，尽量不移动下颌", en: "Move only your lower lip to your own right without moving your jaw"}},
+  LipFunnelUpper: {skippable: true, title: {zh: "上唇漏斗", en: "Upper lip funnel"},
+    instruction: {zh: "只把上唇向外翻成漏斗，下唇放松", en: "Turn only your upper lip outward into a funnel, lower lip relaxed"}},
+  LipFunnelLower: {skippable: true, title: {zh: "下唇漏斗", en: "Lower lip funnel"},
+    instruction: {zh: "只把下唇向外翻成漏斗，上唇放松", en: "Turn only your lower lip outward into a funnel, upper lip relaxed"}},
+  MouthSmileL: {skippable: true, title: {zh: "左微笑", en: "Left smile"},
+    instruction: {zh: "只向上拉起左嘴角微笑，右侧保持放松", en: "Raise only your left mouth corner into a smile"}},
+  MouthSmileR: {skippable: true, title: {zh: "右微笑", en: "Right smile"},
+    instruction: {zh: "只向上拉起右嘴角微笑，左侧保持放松", en: "Raise only your right mouth corner into a smile"}},
+  MouthFrownL: {skippable: true, title: {zh: "左撇嘴", en: "Left frown"},
+    instruction: {zh: "只把左嘴角向下压", en: "Lower only your left mouth corner"}},
+  MouthFrownR: {skippable: true, title: {zh: "右撇嘴", en: "Right frown"},
+    instruction: {zh: "只把右嘴角向下压", en: "Lower only your right mouth corner"}},
+  MouthUpperUpL: {skippable: true, title: {zh: "左上唇上抬", en: "Left upper lip up"},
+    instruction: {zh: "只向上抬起左半上唇，露出左侧上齿", en: "Raise only the left half of your upper lip"}},
+  MouthUpperUpR: {skippable: true, title: {zh: "右上唇上抬", en: "Right upper lip up"},
+    instruction: {zh: "只向上抬起右半上唇，露出右侧上齿", en: "Raise only the right half of your upper lip"}},
+};
+const CALIB_PRESET_DEFS = [
+  {
+    id: CURATED_CALIB_PRESET_ID, planId: "curated_all", groupId: null,
+    nameKey: "calibCuratedPresetName", descKey: "calibCuratedPresetDesc",
+    stepIds: [
+      "neutral", "JawOpen",
+      "TongueOut", "TongueLeft", "TongueRight", "TongueUp", "TongueDown", "TongueRoll",
+      "CheekPuffLeft", "CheekPuffRight", "CheekSuckLeft", "CheekSuckRight", "MouthTightenerLeft", "MouthTightenerRight",
+      "MouthUpperLeft", "MouthUpperRight", "MouthLowerLeft", "MouthLowerRight", "LipFunnelUpper", "LipFunnelLower",
+      "MouthSmileL", "MouthSmileR", "MouthFrownL", "MouthFrownR", "MouthUpperUpL", "MouthUpperUpR",
+    ],
+  },
+  {
+    id: TONGUE_CALIB_PRESET_ID, planId: "tongue", groupId: "tongue",
+    nameKey: "calibPresetName", descKey: "calibPresetDesc",
+    stepIds: ["neutral", "JawOpen", "TongueOut", "TongueLeft", "TongueRight", "TongueUp", "TongueDown", "TongueRoll"],
+  },
+  {
+    id: CHEEK_CALIB_PRESET_ID, planId: "cheek_corner", groupId: "cheek_corner",
+    nameKey: "calibCheekPresetName", descKey: "calibCheekPresetDesc",
+    stepIds: ["neutral", "JawOpen", "CheekPuffLeft", "CheekPuffRight", "CheekSuckLeft", "CheekSuckRight", "MouthTightenerLeft", "MouthTightenerRight"],
+  },
+  {
+    id: LIPS_CALIB_PRESET_ID, planId: "lips_split", groupId: "lips_split",
+    nameKey: "calibLipsPresetName", descKey: "calibLipsPresetDesc",
+    stepIds: ["neutral", "JawOpen", "MouthUpperLeft", "MouthUpperRight", "MouthLowerLeft", "MouthLowerRight", "LipFunnelUpper", "LipFunnelLower"],
+  },
+  {
+    id: EXPR_CALIB_PRESET_ID, planId: "mouth_expr", groupId: "mouth_expr",
+    nameKey: "calibExprPresetName", descKey: "calibExprPresetDesc",
+    stepIds: ["neutral", "JawOpen", "MouthSmileL", "MouthSmileR", "MouthFrownL", "MouthFrownR", "MouthUpperUpL", "MouthUpperUpR"],
+  },
 ];
-function tongueCalibPreset() {
+const CALIB_PRESET_MAP = new Map(CALIB_PRESET_DEFS.map(def => [def.id, def]));
+function buildCalibPreset(def) {
   return {
-    id: TONGUE_CALIB_PRESET_ID,
-    name: {zh: messages["zh-CN"].calibPresetName, en: messages.en.calibPresetName},
-    description: {zh: messages["zh-CN"].calibPresetDesc, en: messages.en.calibPresetDesc},
-    steps: TONGUE_CALIB_STEPS,
+    id: def.id,
+    planId: def.planId,
+    groupId: def.groupId,
+    name: {zh: messages["zh-CN"][def.nameKey], en: messages.en[def.nameKey]},
+    description: {zh: messages["zh-CN"][def.descKey], en: messages.en[def.descKey]},
+    steps: def.stepIds.map(id => ({id, demo_id: id, ...CALIB_STEP_META[id]})),
   };
+}
+function allCalibPresets() {
+  return CALIB_PRESET_DEFS.map(buildCalibPreset);
 }
 export const PAGES = ["tracking", "recording", "training", "diagnostics", "preferences"];
 const PAGE_NAV = {tracking: "workspace", recording: "recording", training: "training", diagnostics: "diagnostics", preferences: "advanced"};
@@ -95,6 +176,9 @@ const LABELS = {title: "title", "host-label": "host", "model-label": "model", "m
   "filter-beta-label": "filterBeta", "filter-beta-help": "filterBetaHelp",
   "filter-d-cutoff-label": "filterDCutoff", "filter-d-cutoff-help": "filterDCutoffHelp",
   "inference-settings-title": "inferenceSettingsTitle", "inference-settings-help": "inferenceSettingsHelp", "connection-settings-help": "connectionSettingsHelp",
+  "inference-fps-label": "inferenceFpsLabel", "inference-fps-help": "inferenceFpsHelp",
+  "gpu-device-label": "gpuDeviceLabel", "gpu-device-help": "gpuDeviceHelp",
+  "cpu-threads-label": "cpuThreadsLabel", "cpu-threads-help": "cpuThreadsHelp", "cpu-threads-auto": "cpuThreadsAuto",
   "udp-label": "udp", "output-port-label": "outputPort", "settings-help": "settingsHelp", save: "save", replay: "replay", "replay-path-label": "replayPath",
   "preview-label": "preview", "all-channels-title": "allChannels", "unknown-help": "unknownHelp", migration: "migration",
   "recording-title": "recordingTitle", "record-help": "recordHelp", "person-label": "person", "guided-label": "guided", "voice-label": "voice", "consent-label": "consent",
@@ -142,7 +226,7 @@ const LABELS = {title: "title", "host-label": "host", "model-label": "model", "m
   "preset-model-title": "presetModelTitle", "preset-model-desc": "presetModelDesc",
   "hybrid-channels-title": "hybridChannelsTitle", "hybrid-channels-help": "hybridChannelsHelp",
   "filter-all": "filterAll", "filter-stock": "filterStock", "filter-model": "filterModel", "filter-limited": "filterLimited",
-  "model-mirror-summary": "modelMirrorSummary", "calib-reset": "headReset",
+  "model-mirror-summary": "modelMirrorSummary", "calib-reset": "headReset", "calib-reset-group": "headResetGroup",
   "quit-service": "quitService", "update-dismiss": "updateDismiss"};
 const MOVING_STEPS = new Set(["tongue_sweep", "negative_pucker_release", "negative_speech"]);
 const display = x => x == null || x === "" ? "—" : String(x);
@@ -242,6 +326,7 @@ export function createTauriFetcher(tauriCore, fallbackFetch = null) {
     if (method === "GET" && pathname === "/api/status") return run("get_status");
     if (method === "GET" && pathname === "/api/expressions") return run("get_expressions");
     if (method === "GET" && pathname === "/api/config") return run("get_config");
+    if (method === "GET" && pathname === "/api/gpu-adapters") return run("list_gpu_adapters");
     if (method === "GET" && pathname === "/api/presets") return run("get_presets");
     if (method === "GET" && pathname === "/api/discovery") {
       const rawHost = params.get("host");
@@ -274,6 +359,7 @@ export function createTauriFetcher(tauriCore, fallbackFetch = null) {
     }
     if (method === "POST" && pathname === "/api/model/default") return run("download_default",parseBody());
     if (method === "POST" && pathname === "/api/model/head") return run("feature_head",parseBody());
+    if (method === "POST" && pathname === "/api/model/head-v2") return run("feature_head_v2",parseBody());
     if (method === "POST" && pathname === "/api/model/select") {
       const body = parseBody();
       return run("select_model", {initial: typeof body.initial === "string" ? body.initial : ""});
@@ -419,14 +505,20 @@ export function createApp(doc, options = {}) {
     pinnedChannels: initialPinnedChannels(storage), exprPolling: false, exprEndpointMissing: false,
     calib: {
       active: false, starting: false, paused: false, phase: "idle",
+      presetId: CURATED_CALIB_PRESET_ID,
       index: 0, maxIndex: 0, collected: 0, prepareTotalMs: 3000, prepareRemainingMs: 0,
-      automatic: true, error: "", messageKey: "", runId: 0,
-      timer: null, pollInFlight: false, lastFrameAt: 0, lastCount: 0,
+      automatic: true, error: "", errorKey: "", messageKey: "", runId: 0,
+      timer: null, pollInFlight: false, actionInFlight: false, lastFrameAt: 0, lastCount: 0,
     },
+    gpuAdaptersKey: "",
     calibPrepareSeconds: 3, recordPrepareSeconds: 7, headMessageKey: "", downloadingDefault: false, defaultModelPath: "",
     updateInfo: null, checkingUpdate: false, updateManual: false, updateDismissed: false, updateKey: ""};
-  const isCalibPreset = () => state.selectedPreset === TONGUE_CALIB_PRESET_ID;
-  const headRequest = (action, step = 0) => requestJson(fetcher, "/api/model/head", {action, step});
+  const isCalibPreset = (id = state.selectedPreset) => CALIB_PRESET_MAP.has(id);
+  const currentCalibPreset = (id = state.calib.active || state.calib.starting ? state.calib.presetId : state.selectedPreset) => {
+    const def = CALIB_PRESET_MAP.get(id) ?? CALIB_PRESET_DEFS[0];
+    return buildCalibPreset(def);
+  };
+  const headV2Request = (action, target = null) => requestJson(fetcher, "/api/model/head-v2", target == null ? {action} : {action, target});
   const t = key => messages[state.language][key] ?? key, view = () => deriveView(state.status, state.online, now()-state.at);
   const choiceLabel = value => messages[state.language][`choice-${value}`] ?? value;
   const fieldLabel = name => t(name === "device" ? "trainDevice" : name === "split" ? "splitPath" : name);
@@ -676,8 +768,8 @@ export function createApp(doc, options = {}) {
     const external = state.status?.external_guide;
     if (!external) {
       if (state.status?.capture_control?.sealed_c) return state.presets;
-      return state.presets.length || state.selectedPreset === TONGUE_CALIB_PRESET_ID
-        ? [tongueCalibPreset(), ...state.presets]
+      return state.presets.length || isCalibPreset()
+        ? [...allCalibPresets(), ...state.presets]
         : [];
     }
     const name = {zh:`本轮研究采集（${external.role}）`,en:`Research round ${external.role}`};
@@ -694,23 +786,34 @@ export function createApp(doc, options = {}) {
     if (external && (state.externalCase !== external.case || active)) {
       state.selectedPreset=external.case; state.externalCase=external.case; state.presetPreview=false;
     } else if (calibActive) {
-      state.selectedPreset=TONGUE_CALIB_PRESET_ID; state.presetPreview=false;
+      state.selectedPreset=state.calib.presetId; state.presetPreview=false;
     } else if (active && record?.guide?.preset_id) { state.selectedPreset=record.guide.preset_id; state.presetPreview=false; }
     if (!state.selectedPreset && presets.length) state.selectedPreset=presets.some(p=>p.id==="complete")?"complete":presets[0].id;
     const language=state.language==="en"?"en":"zh", selector=get("capture-preset");
-    const key=JSON.stringify([state.language,presets.map(p=>[p.id,p.name,p.steps.length])]);
+    const personalInfo = state.status?.model?.personal_head ?? null;
+    const calibSummary = preset => {
+      if (!personalInfo || !CALIB_PRESET_MAP.has(preset.id)) return "";
+      if (preset.groupId) {
+        const g = personalInfo.groups?.find(x => x.id === preset.groupId);
+        return g && g.calibrated_count > 0 ? ` · ${t("headBadgeActive")} ${g.calibrated_count}/${g.total_count}` : "";
+      }
+      const n = personalInfo.calibrated_channels?.length ?? 0;
+      return n > 0 ? ` · ${t("headBadgeActive")} ${n}/24` : "";
+    };
+    const key=JSON.stringify([state.language,presets.map(p=>[p.id,p.name,p.steps.length,calibSummary(p)])]);
     if (key!==state.presetOptionsKey) {
       state.presetOptionsKey=key; selector.replaceChildren();
       for(const preset of presets) {const option=doc.createElement("option");option.value=preset.id;
-        option.textContent=`${preset.name[language]} · ${preset.steps.length} ${t("captureSteps")}`;selector.append(option);}
+        option.textContent=`${preset.name[language]} · ${preset.steps.length} ${t("captureSteps")}${calibSummary(preset)}`;selector.append(option);}
     }
     selector.value=state.selectedPreset ?? ""; selector.disabled=active ||
       state.status?.capture_control?.sealed_c || ["starting","stopping"].includes(state.status?.capture_control?.state) || Boolean(state.busy) || !presets.length;
     const preset=selectedPreset();
+    const calibSteps = isCalibPreset() ? currentCalibPreset().steps : [];
     const progress = isCalibPreset() && (state.calib.active || state.calib.phase === "done")
       ? {
-          total: TONGUE_CALIB_STEPS.length,
-          current: state.calib.phase === "done" ? TONGUE_CALIB_STEPS.length : Math.min(state.calib.index + 1, TONGUE_CALIB_STEPS.length),
+          total: calibSteps.length,
+          current: state.calib.phase === "done" ? calibSteps.length : Math.min(state.calib.index + 1, calibSteps.length),
           active: state.calib.active,
           phaseKey: state.calib.paused ? "capturePaused"
             : state.calib.phase === "prepare" ? "capturePrepare"
@@ -741,8 +844,11 @@ export function createApp(doc, options = {}) {
     const guide=record?.guide, total=preset?.steps.length ?? 0;
     const index=state.calib.active ? state.calib.index : active ? guide?.index ?? 0 : state.startStep;
     const show=total>0 && !external && !state.status?.read_only && !state.status?.capture_control?.sealed_c &&
-      (state.calib.active ? true : active ? Boolean(guide?.step) && !record.evaluation_only : (isCalibPreset() || get("guide-enabled").checked));
+      (state.calib.active ? true : active ? Boolean(guide?.step) && !record.evaluation_only : (!isCalibPreset() && get("guide-enabled").checked));
     get("capture-step-nav").hidden=!show;
+    for (const [optIdx, opt] of [...get("guide-select").children].entries()) {
+      opt.disabled = state.calib.active && optIdx > state.calib.maxIndex;
+    }
     get("guide-select").value=String(index);
     get("guide-select").disabled=!show || !current.current || Boolean(state.busy) || state.calib.starting ||
       ["starting","stopping"].includes(state.status?.capture_control?.state);
@@ -758,8 +864,8 @@ export function createApp(doc, options = {}) {
     render();
   }
   function previewPreset(id) {
-    const wasCalib = state.selectedPreset === TONGUE_CALIB_PRESET_ID;
-    const nowCalib = id === TONGUE_CALIB_PRESET_ID;
+    const wasCalib = isCalibPreset(state.selectedPreset);
+    const nowCalib = isCalibPreset(id);
     const curPrep = Number(get("guide-prepare").value);
     if (wasCalib && !nowCalib) {
       if (Number.isFinite(curPrep) && curPrep >= 2 && curPrep <= 30) state.calibPrepareSeconds = curPrep;
@@ -767,10 +873,15 @@ export function createApp(doc, options = {}) {
     } else if (!wasCalib && nowCalib) {
       if (Number.isFinite(curPrep) && curPrep >= 3 && curPrep <= 30) state.recordPrepareSeconds = curPrep;
       get("guide-prepare").value = String(state.calibPrepareSeconds);
+    }
+    if (nowCalib && !state.calib.active) {
+      state.calib.phase = "idle";
+      state.calib.messageKey = "";
       state.calib.error = "";
+      state.calib.errorKey = "";
     }
     state.selectedPreset=id; state.presetPreview=true; state.startStep=0;
-    const first=(id===TONGUE_CALIB_PRESET_ID ? tongueCalibPreset() : selectedPreset()).steps[0];
+    const first=(nowCalib ? currentCalibPreset(id) : selectedPreset()).steps[0];
     state.referenceSelected=first.demo_id ?? first.id;
     state.referenceAnimated=false;
     if (id==="continuation" && state.continuation) {
@@ -799,6 +910,7 @@ export function createApp(doc, options = {}) {
     if (get("guide-select").disabled || !step) return;
     if (state.calib.active) {
       if (index >= 0 && index <= state.calib.maxIndex) return jumpCalibStep(index);
+      render();
       return;
     }
     if (state.status?.recording?.state==="recording") return record("select_step",index);
@@ -808,14 +920,20 @@ export function createApp(doc, options = {}) {
   function renderCalibControls(current) {
     const calib = state.calib, active = calib.active, starting = calib.starting;
     const language = state.language === "en" ? "en" : "zh";
-    const step = TONGUE_CALIB_STEPS[calib.index];
+    const calibPreset = currentCalibPreset();
+    const steps = calibPreset.steps;
+    const step = steps[calib.index];
     const automatic = get("guide-mode").value !== "manual";
     const prepare = Number(get("guide-prepare").value || state.calibPrepareSeconds || 3);
     const hasHeadset = Boolean(get("headset_host").value.trim());
     const hasModel = Boolean(get("model_path").value.trim());
     const liveWithFonc = current.running && !state.status?.capture_only && state.status?.model?.fonc_enabled === true;
     const wrongLiveModel = current.running && !state.status?.capture_only && state.status?.model?.fonc_enabled === false;
-    const personalActive = state.status?.model?.personal_head_active === true;
+    const personalInfo = state.status?.model?.personal_head ?? null;
+    const personalActive = state.status?.model?.personal_head_active === true || personalInfo?.active === true;
+    const calibratedCount = Array.isArray(personalInfo?.calibrated_channels) ? personalInfo.calibrated_channels.length : (personalActive ? 6 : 0);
+    const groupInfo = calibPreset.groupId ? personalInfo?.groups?.find(g => g.id === calibPreset.groupId) : null;
+    const groupCalibrated = Boolean(groupInfo && groupInfo.calibrated_count > 0);
 
     get("record-consent-row").hidden = true;
     get("record-options").hidden = true;
@@ -831,6 +949,8 @@ export function createApp(doc, options = {}) {
     get("record-cancel").textContent = t("calibCancel");
     get("record-cancel").hidden = !(active || starting);
     get("record-cancel").disabled = !current.current || state.stoppedByUser || !(active || starting);
+    get("calib-reset-group").hidden = active || starting || !state.status?.model?.fonc_enabled || !calibPreset.groupId || !groupCalibrated;
+    get("calib-reset-group").disabled = !current.current || state.stoppedByUser || active || starting || Boolean(state.busy) || !state.status?.model?.fonc_enabled || !groupCalibrated;
     get("calib-reset").hidden = active || starting || !state.status?.model?.fonc_enabled;
     get("calib-reset").disabled = !current.current || state.stoppedByUser || active || starting || Boolean(state.busy) || !state.status?.model?.fonc_enabled;
     get("capture-stop").disabled = get("stop").disabled;
@@ -838,7 +958,7 @@ export function createApp(doc, options = {}) {
     get("record-state").textContent = !current.current ? t("offline")
       : starting ? t("calibStarting")
       : active ? t("calibStateActive")
-      : personalActive ? t("calibStateDone") : "";
+      : personalActive ? `${t("calibStateDone")} (${calibratedCount}/24)` : "";
 
     let nextKey = "calibReadyAutoStart";
     if (!hasHeadset) nextKey = "recordNeedHeadset";
@@ -848,27 +968,34 @@ export function createApp(doc, options = {}) {
     else if (liveWithFonc) nextKey = "calibReadyLive";
     get("record-next").textContent = active || starting ? "" : t(nextKey);
 
-    get("record-error").hidden = !calib.error;
-    get("record-error").textContent = calib.error ? errorMessage(state.language, calib.error) : "";
+    get("record-error").hidden = !calib.error && !calib.errorKey;
+    get("record-error").textContent = calib.errorKey ? t(calib.errorKey) : calib.error ? errorMessage(state.language, calib.error) : "";
     get("receive-results-warning").hidden = true;
 
-    const isRoll = calib.index === TONGUE_CALIB_STEPS.length - 1;
+    const isSkippable = Boolean(step?.skippable);
+    const isLastStep = calib.index === steps.length - 1;
+    const isFinishing = calib.phase === "finishing";
     const stepTitle = step ? (step.title[language] ?? step.id) : "";
     const stepInstruction = step ? (step.instruction[language] ?? "") : "";
     const prompt = active && step
-      ? `${t(calib.paused ? "autoPaused" : calib.phase === "hold" ? "autoHold" : "autoPrepare")} ${stepTitle}`
+      ? isFinishing
+        ? t("calibFinishing")
+        : `${t(calib.paused ? "autoPaused" : calib.phase === "hold" ? "autoHold" : "autoPrepare")} ${stepTitle}`
       : "";
     get("guide").hidden = !active || !current.current || !prompt;
     get("guide-step").textContent = prompt;
     if (active) {
-      const hintKey = calib.paused ? "calibPausedHelp"
-        : calib.phase === "hold" ? (isRoll ? "calibRollHoldHelp" : "calibHoldHelp")
-        : calib.automatic ? (isRoll ? "calibRollPrepareHelp" : "calibAutoPrepareHelp")
-        : (isRoll ? "calibRollPrepareHelp" : "calibManualPrepareHelp");
+      const hintKey = isFinishing ? "calibFinishingHelp"
+        : calib.paused ? "calibPausedHelp"
+        : calib.phase === "hold" ? (isLastStep ? "calibFinalHoldHelp" : "calibHoldHelp")
+        : calib.automatic ? "calibAutoPrepareHelp"
+        : "calibManualPrepareHelp";
       get("guide-hint").textContent = t(hintKey);
-      const showCountdown = !calib.paused && (calib.phase === "hold" || calib.automatic);
+      const showCountdown = !isFinishing && !calib.paused && (calib.phase === "hold" || calib.automatic);
       get("guide-countdown").hidden = !showCountdown;
-      if (calib.phase === "hold") {
+      if (isFinishing) {
+        get("guide-progress").value = 1;
+      } else if (calib.phase === "hold") {
         get("guide-countdown").textContent = `${calib.collected} / ${TONGUE_CALIB_FRAMES}`;
         get("guide-progress").value = calib.collected / TONGUE_CALIB_FRAMES;
       } else {
@@ -878,30 +1005,31 @@ export function createApp(doc, options = {}) {
       }
     }
     get("guide-pause").hidden = !active;
-    get("guide-pause").disabled = !active || !current.current || calib.phase === "finishing";
+    get("guide-pause").disabled = !active || !current.current || isFinishing;
     get("guide-pause").textContent = t(calib.paused ? "guideResume" : "guidePause");
 
-    const canReady = active && !calib.paused && !calib.automatic && calib.phase === "prepare";
+    const canReady = active && !isFinishing && !calib.paused && !calib.automatic && calib.phase === "prepare";
     get("guide-ready").hidden = !canReady;
     get("guide-ready").disabled = !canReady || !current.current;
     get("guide-finish").hidden = true;
     get("guide-finish").disabled = true;
     get("guide-confirm").hidden = true;
     get("guide-confirm").disabled = true;
-    const canSkipRoll = active && isRoll && calib.phase !== "finishing";
-    get("guide-skip").textContent = t("calibSkipRoll");
-    get("guide-skip").hidden = !canSkipRoll;
-    get("guide-skip").disabled = !canSkipRoll || !current.current;
+    const canSkip = active && isSkippable && !isFinishing;
+    get("guide-skip").textContent = t("calibSkipPose");
+    get("guide-skip").hidden = !canSkip;
+    get("guide-skip").disabled = !canSkip || !current.current || calib.actionInFlight;
 
     const available = Boolean(speech && Utterance);
     get("voice-enabled").disabled = !available;
     get("voice-info").textContent = t(!available ? "voiceUnavailable" : get("voice-enabled").checked ? "voiceReady" : "voiceOff");
-    const voiceKey = active && !calib.paused && current.current && available && get("voice-enabled").checked && prompt
+    const voiceKey = active && !isFinishing && !calib.paused && current.current && available && get("voice-enabled").checked && prompt
       ? `calib/${calib.runId}/${calib.index}/${calib.phase}/${state.language}` : null;
     if (voiceKey !== state.spoken) {
       speech?.cancel(); state.spoken = voiceKey;
       if (voiceKey) {
-        const spokenText = calib.phase === "prepare" && stepInstruction ? `${prompt}。${stepInstruction}` : prompt;
+        const sep = state.language === "en" ? ". " : "。";
+        const spokenText = calib.phase === "prepare" && stepInstruction ? `${prompt}${sep}${stepInstruction}` : prompt;
         const utterance = new Utterance(spokenText);
         utterance.lang = state.language === "en" ? "en-US" : "zh-CN";
         speech.speak(utterance);
@@ -915,6 +1043,7 @@ export function createApp(doc, options = {}) {
     }
     get("record-consent-row").hidden = false;
     get("record-options").hidden = false;
+    get("calib-reset-group").hidden = true;
     get("calib-reset").hidden = true;
     const record = state.status?.recording, active = record?.state === "recording" || record?.state === "collecting";
     const managed = state.status?.managed_capture, control = state.status?.capture_control;
@@ -986,7 +1115,7 @@ export function createApp(doc, options = {}) {
         id: external.running ? step.visual.demo_prompt_ids[0] : state.referenceSelected};
     }
     if (state.calib.active) {
-      const step = TONGUE_CALIB_STEPS[state.calib.index];
+      const step = currentCalibPreset().steps[state.calib.index];
       return {following: true, calib: true, step, id: step.demo_id,
         automatic: state.calib.automatic, phase: state.calib.phase, frame: `calib-${state.calib.index}-${state.calib.phase}`};
     }
@@ -1290,21 +1419,28 @@ export function createApp(doc, options = {}) {
     get("camera-panel").setAttribute("data-live", String(current.video));
     get("service-state").textContent = t(current.current && !state.stoppedByUser ? "serviceOnline" : "serviceOffline");
     get("service-state").setAttribute("data-online", String(current.current && !state.stoppedByUser));
-    get("start").disabled = !state.config || !current.current || Boolean(state.busy) || current.running || state.stoppedByUser;
+    const dlBusy = state.downloadingDefault;
+    get("start").disabled = !state.config || !current.current || Boolean(state.busy) || dlBusy || current.running || state.stoppedByUser;
     get("capture").disabled = get("start").disabled;
     get("stop").disabled = Boolean(state.busy) || !current.running || state.stoppedByUser; get("replay").disabled = get("start").disabled;
     get("start").hidden = current.running; get("stop").hidden = !current.running;
     get("capture").hidden = current.running; get("capture-stop").hidden = !current.running;
-    get("save").disabled = !state.config || Boolean(state.busy) || !state.dirty || state.stoppedByUser;
+    get("save").disabled = !state.config || Boolean(state.busy) || dlBusy || !state.dirty || state.stoppedByUser;
     for (const id of [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS]) get(id).disabled = Boolean(state.busy) || !state.config || state.stoppedByUser;
+    get("inference_fps_slider").disabled = get("inference_fps").disabled;
     if (!get("filter_enabled").checked) for (const id of FILTER_NUMBER_FIELDS) get(id).disabled = true;
+    const devChoice = get("device").value;
+    if (devChoice !== "auto" && devChoice !== "dml") get("gpu_device_id").disabled = true;
+    if (devChoice !== "auto" && devChoice !== "cpu") get("cpu_threads").disabled = true;
+    syncInferenceFpsSlider();
     get("quit-service").disabled = Boolean(state.busy) || state.stoppedByUser;
     get("config-state").textContent = state.config ? t(state.dirty ? "unsaved" : "saved") : "";
+    renderGpuAdapters();
     renderConnection(current); renderPages(); renderUpdateBanner();
     const error = state.error || state.pollError || state.status?.last_error;
     get("error").hidden = state.stoppedByUser || (!error && !state.errorKey); get("error").textContent = state.errorKey ? t(state.errorKey) : error ? errorMessage(state.language, error) : "";
     const relayEyeErrors = ["eye_left", "eye_right"].map(k => state.status?.cymple_relay?.eyes?.[k]?.error).filter(Boolean);
-    const technicalParts = [...new Set([error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error].filter(Boolean))];
+    const technicalParts = [...new Set([error, state.calib.error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error].filter(Boolean))];
     get("technical-error").textContent = technicalParts.join("\n\n") || "—";
     get("migration").hidden = !state.status?.legacy_configuration_available;
     const owner = `${state.status?.source?.session_id}/${state.status?.output_session_id}`;
@@ -1340,6 +1476,9 @@ export function createApp(doc, options = {}) {
         "record-start", "record-stop", "record-cancel", "train-start", "train-cancel", "voice-enabled"]) get(id).disabled = true;
     }
     renderRouting(current);
+    if (isExpressionMonitorLive() && state.exprTimer == null && !state.exprPromise) {
+      scheduleExpressions(EXPRESSION_POLL_MS);
+    }
   }
   function channelOrigin(snap, snapValid, name, activeSources) {
     let route = "model";
@@ -1537,12 +1676,25 @@ export function createApp(doc, options = {}) {
     get("result-info").textContent = `${identity(result.session_id)} / ${identity(result.source_seq)}`;
     get("raw-identity").textContent = identity(source.raw_identity);
     get("time-mouth").textContent = identity(source.mouth_sensor_ns);
-    get("engine-info").textContent = `${display(state.status?.engine)} / ${display(state.status?.device)}`;
+    const devName = display(state.status?.device);
+    const activeGpuId = state.status?.active_gpu_device_id;
+    const activeGpu = (state.status?.gpu_adapters ?? []).find(a => a.id === activeGpuId);
+    const activeThreads = state.status?.active_cpu_threads;
+    const hwSuffix = state.status?.device === "dml" && activeGpu
+      ? ` · #${activeGpu.id} ${activeGpu.name}`
+      : state.status?.device === "dml" && activeGpuId != null
+      ? ` · GPU #${activeGpuId}`
+      : state.status?.device === "cpu" && activeThreads > 0
+      ? ` · ${activeThreads}T`
+      : "";
+    get("engine-info").textContent = `${display(state.status?.engine)} / ${devName}${hwSuffix}`;
     get("provider-info").textContent = state.status?.model?.providers?.join(" → ") || "—";
     get("fallback-info").textContent = state.status?.model?.fallbacks?.map(x => `${x.engine}/${x.device}: ${x.error}`).join("\n") || t("noFallback");
     get("source-age").textContent = `${fixed(m.source_age_ms)} ms`;
     get("receive-age").textContent = `${fixed(m.receive_age_ms)} ms`;
-    get("rates").textContent = `${fixed(m.received_hz)} / ${fixed(m.inference_hz)} Hz`;
+    const inferHz = m.inferred_fps ?? m.inference_hz;
+    const outHz = m.output_fps ?? m.inference_hz;
+    get("rates").textContent = `${fixed(m.received_hz)} / ${fixed(inferHz)} / ${fixed(outHz)} Hz`;
     get("drops").textContent = `${display(m.source_gaps)} / ${display(m.pending_dropped)}`;
     get("queue").textContent = `${display(m.queue_depth)} / ${fixed(m.queue_ms)} ms`;
     get("inference-time").textContent = percentile(m.latency_ms?.predict_ms);
@@ -1559,7 +1711,7 @@ export function createApp(doc, options = {}) {
     get("diag-conn-badge").setAttribute("data-alert", String(technicalParts.length > 0));
     get("diag-conn-badge").setAttribute("data-live", String(technicalParts.length === 0 && current.current && current.running && current.video));
     get("diag-conn-badge").textContent = technicalParts.length > 0 ? `${t("connStatusAlert")} (${technicalParts.length})` :
-      current.current && current.running && current.video ? `${fixed(m.inference_hz)} Hz` :
+      current.current && current.running && current.video ? `${fixed(outHz)} Hz` :
       t(current.current ? "connStatusIdle" : "offline");
   }
   function renderRouting(current) {
@@ -1635,17 +1787,72 @@ export function createApp(doc, options = {}) {
     get("hybrid-live-hint").hidden = !showLiveHint;
     if (showLiveHint) get("hybrid-live-hint").textContent = t(state.status?.live_stock?.fresh ? "hybridStockFresh" : "hybridStockWaiting");
   }
+  function renderGpuAdapters() {
+    const selector = get("gpu_device_id");
+    if (!selector) return;
+    const adapters = Array.isArray(state.status?.gpu_adapters) ? state.status.gpu_adapters : [];
+    const currentValue = selector.value !== "" ? String(selector.value) : String(state.config?.gpu_device_id ?? -1);
+    const key = JSON.stringify([state.language, adapters, currentValue]);
+    if (key === state.gpuAdaptersKey) return;
+    state.gpuAdaptersKey = key;
+    selector.replaceChildren();
+    const add = (value, text) => {
+      const option = doc.createElement("option");
+      option.value = String(value);
+      option.textContent = text;
+      selector.append(option);
+    };
+    add(-1, t("gpuDeviceAuto"));
+    for (const adapter of adapters) {
+      const tag = adapter.is_software ? "Software" : adapter.is_integrated ? t("gpuIntegratedTag") : t("gpuDiscreteTag");
+      const vram = adapter.vram_mb > 0 ? `, ${(adapter.vram_mb / 1024).toFixed(1)} GB` : "";
+      add(adapter.id, `#${adapter.id} · ${adapter.name} (${tag}${vram})`);
+    }
+    const known = new Set(["-1", ...adapters.map(a => String(a.id))]);
+    if (currentValue !== "" && !known.has(currentValue)) {
+      add(currentValue, `GPU #${currentValue}`);
+    }
+    selector.value = currentValue;
+  }
+  function syncInferenceFpsSlider() {
+    const raw = get("inference_fps").value;
+    const n = Number(raw);
+    const slider = get("inference_fps_slider");
+    const unit = get("inference-fps-unit");
+    if (raw !== "" && n === 0) {
+      slider.value = "90";
+      unit.textContent = t("inferFpsUncappedTag");
+    } else if (Number.isFinite(n) && n > 0) {
+      slider.value = String(Math.min(90, Math.max(15, Math.round(n))));
+      unit.textContent = "fps";
+    } else {
+      unit.textContent = "fps";
+    }
+  }
   function applyConfig(config) {
     state.config = config;
     if (!state.dirty) {
       makeMorphControls();
       const legacySmoothing = Number(config.smoothing_ms ?? 20);
       const fallbackCutoff = legacySmoothing > 0 ? Number((1000 / (2 * Math.PI * legacySmoothing)).toFixed(2)) : 8;
-      const defaults = {filter_min_cutoff: fallbackCutoff, filter_beta: 4, filter_d_cutoff: 1};
+      const defaults = {
+        filter_min_cutoff: fallbackCutoff, filter_beta: 4, filter_d_cutoff: 1,
+        inference_fps: 45, gpu_device_id: -1, cpu_threads: 0,
+      };
       for (const key of [...TEXT_FIELDS, ...NUMBER_FIELDS]) {
         const value = config[key] ?? defaults[key];
-        get(key).value = value == null ? "" : String(value);
+        const strVal = value == null ? "" : String(value);
+        const el = get(key);
+        if (key === "cpu_threads" && strVal !== "" && ![...el.children].some(opt => opt.value === strVal)) {
+          const opt = doc.createElement("option");
+          opt.value = strVal;
+          opt.textContent = strVal;
+          el.append(opt);
+        }
+        el.value = strVal;
       }
+      syncInferenceFpsSlider();
+      renderGpuAdapters();
       get("output_enabled").checked = config.output_enabled === true;
       get("filter_enabled").checked = config.filter_enabled !== undefined ? config.filter_enabled === true : legacySmoothing > 0;
       state.channelSources = resolveChannelSources(config.mouth_mode, config.hybrid_channels, config.channel_sources);
@@ -1748,6 +1955,9 @@ export function createApp(doc, options = {}) {
     const prevPage = state.page;
     state.page = page;
     if (prevPage === "recording" && page !== "recording") {
+      if (state.calib.active && !state.calib.paused) {
+        void pauseCalibration();
+      }
       const hadReviewBlobs = state.reviewThumbUrls.size > 0 || Boolean(state.reviewFocusUrl);
       revokeReviewUrls();
       if (tauriCore || hadReviewBlobs) {
@@ -1784,28 +1994,46 @@ export function createApp(doc, options = {}) {
       t(state.discovering ? "discoverySearching" : state.discovered.length ? "discoveryFound" : state.discoveryDone ? "discoveryEmpty" : "discoveryHelp");
     const path = get("model_path").value.trim();
     const foncEnabled = state.status?.model?.fonc_enabled === true;
-    const personalActive = state.status?.model?.personal_head_active === true;
+    const personalInfo = state.status?.model?.personal_head ?? null;
+    const personalActive = state.status?.model?.personal_head_active === true || personalInfo?.active === true;
+    const calibratedCount = Array.isArray(personalInfo?.calibrated_channels) ? personalInfo.calibrated_channels.length : 0;
     const calibBusy = state.calib.active || state.calib.starting;
-    const isV24aReady = Boolean(path) && (
+    const defaultId = state.status?.default_model_id;
+    const loadedId = state.status?.model?.model_id;
+    const isDefaultReady = Boolean(path) && (
       path === state.defaultModelPath ||
-      foncEnabled ||
-      /(?:^|[\\/])vft_student_50_fp16\.onnx$/i.test(path)
+      (Boolean(defaultId) && loadedId === defaultId) ||
+      /(?:^|[\\/])(?:mouth50-lite-v2[\\/])?pico_mouth50_lite_v2\.onnx$/i.test(path)
     );
-    get("model-name").textContent = path ? path.split(/[\\/]/).pop() : t("noModel");
-    get("default-download").textContent = t(state.downloadingDefault ? "downloadingV24a" : "downloadV24a");
-    get("default-download").hidden = isV24aReady;
-    get("model-mirror-box").hidden = isV24aReady;
+    const isLegacyModel = Boolean(path) && !isDefaultReady && (
+      /(?:^|[\\/])(?:v24a-fp16[\\/])?vft_student_50(?:_fp16)?\.onnx$/i.test(path) ||
+      loadedId === "76a786a8-b6de-4f18-aaa4-073dd1549277"
+    );
+    const fileName = path ? path.split(/[\\/]/).pop() : "";
+    get("model-name").textContent = !path ? t("noModel")
+      : isDefaultReady ? `${fileName} · ${t("modelTagLight")}`
+      : isLegacyModel ? `${fileName} · ${t("modelTagLegacy")}`
+      : fileName;
+    get("model-upgrade-notice").hidden = !isLegacyModel;
+    get("model-upgrade-notice").textContent = isLegacyModel ? t("modelUpgradeNotice") : "";
+    get("default-download").textContent = t(
+      state.downloadingDefault ? "downloadingV24a" : isLegacyModel ? "upgradeToC2a" : "downloadV24a"
+    );
+    get("default-download").hidden = isDefaultReady;
+    get("model-mirror-box").hidden = isDefaultReady;
     get("default-mirror").placeholder = t("modelMirror");
     get("head-guide").textContent = t("headGuide");
     get("head-guide").hidden = !path;
     get("head-reset").textContent = t("headReset");
     get("head-status-badge").hidden = !foncEnabled;
-    get("head-status-badge").textContent = t(personalActive ? "headBadgeActive" : "headBadgeDefault");
+    get("head-status-badge").textContent = personalActive
+      ? (calibratedCount > 0 ? `${t("headBadgeActive")} (${calibratedCount}/24)` : t("headBadgeActive"))
+      : t("headBadgeDefault");
     get("head-status-badge").setAttribute("data-active", String(personalActive));
     get("default-download").disabled = state.downloadingDefault || state.pickingModel || current.running || calibBusy || Boolean(state.status?.read_only);
-    get("head-guide").disabled = Boolean(state.status?.read_only) || Boolean(state.status?.capture_control?.sealed_c) || state.stoppedByUser;
+    get("head-guide").disabled = state.downloadingDefault || Boolean(state.status?.read_only) || Boolean(state.status?.capture_control?.sealed_c) || state.stoppedByUser;
     get("head-reset").hidden = !foncEnabled || (!personalActive && state.headMessageKey !== "headRestored");
-    get("head-reset").disabled = !foncEnabled || calibBusy || Boolean(state.busy) || state.stoppedByUser;
+    get("head-reset").disabled = state.downloadingDefault || !foncEnabled || calibBusy || Boolean(state.busy) || state.stoppedByUser;
     get("head-progress").hidden = !state.headMessageKey;
     get("head-progress").textContent = state.headMessageKey ? t(state.headMessageKey) : "";
     get("model-location").textContent = path || t("modelOptional");
@@ -1831,6 +2059,7 @@ export function createApp(doc, options = {}) {
     finally { state.discovering = false; if (!state.destroyed) render(); }
   }
   function useDefaultModel(path) {
+    state.defaultModelPath = path;
     get("model_path").value = path;
     state.dirty = true;
   }
@@ -1853,6 +2082,14 @@ export function createApp(doc, options = {}) {
       if (generation !== state.generation || state.destroyed) return;
       state.status = status; applyConfig(status.config ?? await requestJson(fetcher, "/api/config")); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.pollError = "";
       if (!wasOnline || (status.running && status.connected && !status.last_error)) state.error = "";
+      if (state.calib.active && !status.running) {
+        clearCalibTimer();
+        state.calib.active = false;
+        state.calib.paused = false;
+        state.calib.phase = "idle";
+        state.calib.error = "";
+        state.calib.errorKey = "calibStopped";
+      }
       const record=status.recording;
       const saved=status.managed_capture && record?.state==="stopped" && record.session_id &&
         ["completed","error"].includes(status.capture_control?.state);
@@ -1890,8 +2127,10 @@ export function createApp(doc, options = {}) {
   }
   async function persistConfig() { const saved = await requestJson(fetcher, "/api/config", readForm(), 20000); state.dirty = false; applyConfig(saved); }
   function validate(mode, modelRequired = true) {
+    const fps = Number(get("inference_fps").value);
+    const validFps = Number.isInteger(fps) && (fps === 0 || (fps >= 15 && fps <= 90));
     if (modelRequired && !get("model_path").value.trim() || mode === "live" && !get("headset_host").value.trim()) state.errorKey = "required";
-    else if (!get("settings").checkValidity()) state.errorKey = "invalidSettings";
+    else if (!get("settings").checkValidity() || !validFps) state.errorKey = "invalidSettings";
     else return true; render(); return false;
   }
   async function save() { if (!get("save").disabled && validate("save", false)) await control("saving", persistConfig); }
@@ -1900,7 +2139,13 @@ export function createApp(doc, options = {}) {
     state.previewError = false;
     await control("starting", async () => { await persistConfig(); await requestJson(fetcher, "/api/start", {mode}, 60000); });
   }
-  async function stop() { if (!get("stop").disabled) { state.previewError = false; await control("stopping", () => requestJson(fetcher, "/api/stop", {}, 20000)); } }
+  async function stop() {
+    if (!get("stop").disabled) {
+      if (state.calib.active || state.calib.starting) await cancelCalibration();
+      state.previewError = false;
+      await control("stopping", () => requestJson(fetcher, "/api/stop", {}, 20000));
+    }
+  }
   async function cympleRelay(action) {
     if (state.status?.read_only || state.status?.capture_control?.sealed_c) return;
     const btn = get(action === "start" ? "cymple-relay-start" : "cymple-relay-stop");
@@ -2049,12 +2294,10 @@ export function createApp(doc, options = {}) {
   }
   async function expressionLoop() {
     state.exprTimer = null;
-    if (state.destroyed || doc.hidden) return;
-    if (isExpressionMonitorLive()) {
-      await pollExpressions();
+    if (state.destroyed || doc.hidden || !isExpressionMonitorLive()) return;
+    await pollExpressions();
+    if (!state.destroyed && !doc.hidden && isExpressionMonitorLive()) {
       scheduleExpressions(EXPRESSION_POLL_MS);
-    } else {
-      scheduleExpressions(250);
     }
   }
   function schedulePreview() {
@@ -2099,6 +2342,9 @@ export function createApp(doc, options = {}) {
   const onVisibilityChange = () => {
     if (state.destroyed) return;
     if (doc.hidden) {
+      if (state.calib.active && !state.calib.paused) {
+        void pauseCalibration("", "calibHiddenPaused");
+      }
       pauseBackgroundLoops();
       void reportVisual().catch(() => {});
       return;
@@ -2108,7 +2354,7 @@ export function createApp(doc, options = {}) {
       if (!state.destroyed && !doc.hidden) {
         startStatusInterval();
         startPreviewLoop();
-        scheduleExpressions(isExpressionMonitorLive() ? EXPRESSION_POLL_MS : 250);
+        if (isExpressionMonitorLive()) scheduleExpressions(EXPRESSION_POLL_MS);
       }
     });
   };
@@ -2119,6 +2365,10 @@ export function createApp(doc, options = {}) {
     const changed = () => { state.dirty = true; state.errorKey = ""; render(); };
     get("settings").addEventListener(event, e => { if (!e?.target || [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS].includes(e.target.id)) changed(); });
     get("page-preferences").addEventListener(event, e => { if (!e?.target || [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS].includes(e.target.id)) changed(); });
+    get("inference_fps_slider").addEventListener(event, () => {
+      get("inference_fps").value = get("inference_fps_slider").value;
+      changed();
+    });
   }
   for (const [id, mode] of [["preset-curated", "curated"], ["preset-hybrid", "hybrid"], ["preset-model-only", "model_only"]]) {
     get(id).addEventListener("click", () => {
@@ -2141,10 +2391,12 @@ export function createApp(doc, options = {}) {
     }
     state.calib.pollInFlight = false;
   }
-  function openCalibGuide() {
+  function openCalibGuide(presetId) {
     if (state.status?.read_only || state.status?.capture_control?.sealed_c) return;
     state.calib.error = "";
-    previewPreset(TONGUE_CALIB_PRESET_ID);
+    state.calib.errorKey = "";
+    const targetPreset = typeof presetId === "string" && CALIB_PRESET_MAP.has(presetId) ? presetId : CURATED_CALIB_PRESET_ID;
+    previewPreset(targetPreset);
     navigate("recording");
   }
   async function waitForCalibLiveReady(runId) {
@@ -2154,20 +2406,23 @@ export function createApp(doc, options = {}) {
       if (state.destroyed || !state.calib.starting || state.calib.runId !== runId) return false;
       if (state.status?.last_error) throw Error(state.status.last_error);
       if (state.status?.running && !state.status?.capture_only) {
-        if (state.status?.model?.fonc_enabled === false) throw Error(t("calibWrongModel"));
+        if (state.status?.model?.fonc_enabled === false) throw Object.assign(Error(t("calibWrongModel")), {errorKey: "calibWrongModel"});
         if (state.status?.model?.fonc_enabled === true && state.status?.metrics?.video_fresh) return true;
       }
       await new Promise(resolve => timers.setTimeout(resolve, 150));
     }
     if (state.destroyed || !state.calib.starting || state.calib.runId !== runId) return false;
     if (state.status?.running && state.status?.model?.fonc_enabled === true) return true;
-    throw Error(t("noGuideFrames"));
+    throw Object.assign(Error(t("noGuideFrames")), {errorKey: "noGuideFrames"});
   }
   async function startCalibration() {
     if (state.calib.active || state.calib.starting || state.busy || state.stoppedByUser || get("record-start").disabled) return;
+    const preset = currentCalibPreset(state.selectedPreset);
     const runId = ++state.calib.runId;
     state.calib.starting = true;
+    state.calib.presetId = preset.id;
     state.calib.error = "";
+    state.calib.errorKey = "";
     state.calib.messageKey = "";
     render();
     try {
@@ -2182,19 +2437,20 @@ export function createApp(doc, options = {}) {
         const ready = await waitForCalibLiveReady(runId);
         if (!ready) return;
       } else if (!state.status?.model?.fonc_enabled) {
-        throw Error(t("calibWrongModel"));
+        throw Object.assign(Error(t("calibWrongModel")), {errorKey: "calibWrongModel"});
       }
       if (state.destroyed || !state.calib.starting || state.calib.runId !== runId) return;
-      await headRequest("start");
+      await headV2Request("start_plan", preset.planId);
       if (state.destroyed || !state.calib.starting || state.calib.runId !== runId) return;
       const prepSec = Math.min(30, Math.max(2, Number(get("guide-prepare").value || state.calibPrepareSeconds || 3)));
       state.calibPrepareSeconds = prepSec;
       Object.assign(state.calib, {
         active: true, starting: false, paused: false, phase: "prepare",
+        presetId: preset.id,
         index: 0, maxIndex: 0, collected: 0,
         prepareTotalMs: prepSec * 1000, prepareRemainingMs: prepSec * 1000,
         automatic: get("guide-mode").value !== "manual",
-        error: "", messageKey: "",
+        error: "", errorKey: "", messageKey: "",
       });
       beginCalibStep(0);
     } catch (e) {
@@ -2203,7 +2459,8 @@ export function createApp(doc, options = {}) {
         state.calib.active = false;
         state.calib.starting = false;
         state.calib.phase = "idle";
-        state.calib.error = e.message;
+        state.calib.errorKey = e.errorKey || "";
+        state.calib.error = e.errorKey ? "" : e.message;
         render();
       }
     }
@@ -2217,7 +2474,9 @@ export function createApp(doc, options = {}) {
     state.calib.paused = false;
     state.calib.collected = 0;
     state.calib.error = "";
+    state.calib.errorKey = "";
     state.calib.prepareRemainingMs = state.calib.prepareTotalMs;
+    state.spoken = null;
     render();
     if (!state.calib.automatic) return;
     const startedAt = now();
@@ -2240,15 +2499,19 @@ export function createApp(doc, options = {}) {
     if (state.destroyed || !state.calib.active || state.calib.paused) return;
     clearCalibTimer();
     const runId = state.calib.runId;
+    const steps = currentCalibPreset().steps;
     const stepIdx = state.calib.index;
+    const step = steps[stepIdx];
+    if (!step) return;
     state.calib.phase = "hold";
     state.calib.collected = 0;
     state.calib.lastCount = 0;
     state.calib.lastFrameAt = now();
     state.calib.error = "";
+    state.calib.errorKey = "";
     render();
     try {
-      await headRequest("step", stepIdx);
+      await headV2Request("step", step.id);
     } catch (e) {
       if (!state.destroyed && state.calib.active && state.calib.runId === runId) {
         await pauseCalibration(e.message);
@@ -2260,7 +2523,8 @@ export function createApp(doc, options = {}) {
       if (state.destroyed || !state.calib.active || state.calib.runId !== runId || state.calib.paused || state.calib.phase !== "hold" || state.calib.pollInFlight) return;
       state.calib.pollInFlight = true;
       try {
-        const count = Number(await headRequest("step_status", stepIdx));
+        const res = await headV2Request("step_status", step.id);
+        const count = Number(typeof res === "number" ? res : res?.frames ?? 0);
         if (state.destroyed || !state.calib.active || state.calib.runId !== runId || state.calib.paused || state.calib.index !== stepIdx) return;
         state.calib.collected = Math.min(TONGUE_CALIB_FRAMES, Math.max(0, count));
         if (count > state.calib.lastCount) {
@@ -2269,16 +2533,23 @@ export function createApp(doc, options = {}) {
         }
         if (count >= TONGUE_CALIB_FRAMES) {
           clearCalibTimer();
-          if (stepIdx + 1 < TONGUE_CALIB_STEPS.length) {
+          if (stepIdx < state.calib.maxIndex) {
+            beginCalibStep(state.calib.maxIndex);
+          } else if (stepIdx + 1 < steps.length) {
             beginCalibStep(stepIdx + 1);
           } else {
             void finishCalibration();
           }
           return;
         }
+        if (typeof res === "object" && res !== null && res.collecting === false) {
+          clearCalibTimer();
+          void pauseCalibration("", "calibInterrupted");
+          return;
+        }
         if (now() - state.calib.lastFrameAt >= TONGUE_CALIB_STALL_MS) {
           clearCalibTimer();
-          void pauseCalibration(t("calibStalled"));
+          void pauseCalibration("", "calibStalled");
           return;
         }
         render();
@@ -2292,64 +2563,94 @@ export function createApp(doc, options = {}) {
       }
     }, 100);
   }
-  async function pauseCalibration(reason = "") {
+  async function pauseCalibration(reason = "", errorKey = "") {
     if (!state.calib.active) return;
     clearCalibTimer();
     state.calib.paused = true;
-    if (reason) state.calib.error = reason;
+    if (errorKey) {
+      state.calib.errorKey = errorKey;
+      state.calib.error = "";
+    } else if (reason) {
+      state.calib.errorKey = "";
+      state.calib.error = reason;
+    }
     render();
-    try { await headRequest("pause"); } catch {}
+    try { await headV2Request("pause"); } catch {}
   }
   function resumeCalibration() {
     if (!state.calib.active || !state.calib.paused) return;
     state.calib.error = "";
+    state.calib.errorKey = "";
     beginCalibStep(state.calib.index);
   }
   async function jumpCalibStep(index) {
-    if (!state.calib.active || index < 0 || index > state.calib.maxIndex || index >= TONGUE_CALIB_STEPS.length) return;
-    clearCalibTimer();
-    try { await headRequest("pause"); } catch {}
-    if (!state.destroyed && state.calib.active) beginCalibStep(index);
-  }
-  async function skipCalibRoll() {
-    if (!state.calib.active || state.calib.index !== TONGUE_CALIB_STEPS.length - 1 || state.calib.phase === "finishing") return;
+    const steps = currentCalibPreset().steps;
+    if (!state.calib.active || state.calib.actionInFlight || state.calib.phase === "finishing" || index < 0 || index > state.calib.maxIndex || index >= steps.length) return;
+    const runId = state.calib.runId;
+    state.calib.actionInFlight = true;
     clearCalibTimer();
     try {
-      await headRequest("skip", TONGUE_CALIB_STEPS.length - 1);
-      await finishCalibration();
-    } catch (e) {
-      if (!state.destroyed && state.calib.active) await pauseCalibration(e.message);
+      try { await headV2Request("pause"); } catch {}
+      if (!state.destroyed && state.calib.active && state.calib.runId === runId) beginCalibStep(index);
+    } finally {
+      state.calib.actionInFlight = false;
     }
   }
+  async function skipCalibStep() {
+    const steps = currentCalibPreset().steps;
+    const stepIdx = state.calib.index;
+    const step = steps[stepIdx];
+    if (!state.calib.active || state.calib.actionInFlight || !step?.skippable || state.calib.phase === "finishing") return;
+    const runId = state.calib.runId;
+    state.calib.actionInFlight = true;
+    clearCalibTimer();
+    render();
+    try {
+      await headV2Request("skip", step.id);
+      if (state.destroyed || !state.calib.active || state.calib.runId !== runId) return;
+      if (stepIdx < state.calib.maxIndex) {
+        beginCalibStep(state.calib.maxIndex);
+      } else if (stepIdx + 1 < steps.length) {
+        beginCalibStep(stepIdx + 1);
+      } else {
+        await finishCalibration();
+      }
+    } catch (e) {
+      if (!state.destroyed && state.calib.active && state.calib.runId === runId) await pauseCalibration(e.message);
+    } finally {
+      state.calib.actionInFlight = false;
+      if (!state.destroyed) render();
+    }
+  }
+  const skipCalibRoll = skipCalibStep;
   async function finishCalibration() {
     const runId = state.calib.runId;
     clearCalibTimer();
     state.calib.phase = "finishing";
     render();
     try {
-      await headRequest("finish");
+      await headV2Request("finish_plan");
       if (state.destroyed || state.calib.runId !== runId) return;
       state.calib.active = false;
       state.calib.paused = false;
       state.calib.phase = "done";
       state.calib.error = "";
+      state.calib.errorKey = "";
       state.calib.messageKey = "calibComplete";
       state.headMessageKey = "headSaved";
+      state.spoken = null;
+      render();
       if (get("voice-enabled").checked && speech && Utterance) {
         speech.cancel();
         const utterance = new Utterance(t("headSaved"));
         utterance.lang = state.language === "en" ? "en-US" : "zh-CN";
         speech.speak(utterance);
       }
-      render();
       await pollStatus();
     } catch (e) {
       if (!state.destroyed && state.calib.runId === runId) {
-        state.calib.active = false;
-        state.calib.paused = false;
-        state.calib.phase = "idle";
-        state.calib.error = e.message;
-        render();
+        state.calib.phase = "prepare";
+        await pauseCalibration(e.message);
       }
     }
   }
@@ -2362,17 +2663,35 @@ export function createApp(doc, options = {}) {
     state.calib.paused = false;
     state.calib.phase = "idle";
     state.calib.error = "";
+    state.calib.errorKey = "";
     render();
     if (wasActive && state.status?.model?.fonc_enabled) {
-      try { await headRequest("cancel"); } catch {}
+      try { await headV2Request("cancel"); } catch {}
     }
   }
   async function resetPersonalHead() {
     if (state.calib.active || state.calib.starting || state.busy) return;
     try {
-      await headRequest("reset");
+      await headV2Request("reset");
       state.headMessageKey = "headRestored";
       state.calib.messageKey = "headRestored";
+      state.calib.phase = "idle";
+      state.calib.error = "";
+      render();
+      await pollStatus();
+    } catch (e) {
+      state.error = e.message;
+      render();
+    }
+  }
+  async function resetPersonalHeadGroup() {
+    if (state.calib.active || state.calib.starting || state.busy) return;
+    const groupId = currentCalibPreset().groupId;
+    if (!groupId) return;
+    try {
+      await headV2Request("reset_group", groupId);
+      state.headMessageKey = "headGroupRestored";
+      state.calib.messageKey = "headGroupRestored";
       state.calib.phase = "idle";
       state.calib.error = "";
       render();
@@ -2391,12 +2710,11 @@ export function createApp(doc, options = {}) {
     try {
       const path = await requestJson(fetcher, "/api/model/default", {accepted: true, mirror: get("default-mirror").value.trim()}, 300000);
       if (state.destroyed) return;
-      state.defaultModelPath = path;
       useDefaultModel(path);
-      state.headMessageKey = "v24aReady";
       if (view().current && !state.status?.read_only) {
-        try { await persistConfig(); } catch {}
+        await persistConfig();
       }
+      if (!state.destroyed) state.headMessageKey = "v24aReady";
     } catch (e) {
       if (!state.destroyed) state.error = e.message;
     } finally {
@@ -2405,8 +2723,9 @@ export function createApp(doc, options = {}) {
       if (!state.destroyed) render();
     }
   });
-  get("head-guide").addEventListener("click", openCalibGuide);
+  get("head-guide").addEventListener("click", () => openCalibGuide());
   get("head-reset").addEventListener("click", resetPersonalHead);
+  get("calib-reset-group").addEventListener("click", resetPersonalHeadGroup);
   get("calib-reset").addEventListener("click", resetPersonalHead);
   get("model-browse").addEventListener("click", chooseModel);
   get("headset-select").addEventListener("change", () => {
@@ -2466,7 +2785,7 @@ export function createApp(doc, options = {}) {
     ["guide-ready", () => state.calib.active ? beginCalibHold() : record("ready")],
     ["guide-finish", () => record("finish")],
     ["guide-confirm", () => record("confirm")],
-    ["guide-skip", () => state.calib.active ? skipCalibRoll() : record("skip")],
+    ["guide-skip", () => state.calib.active ? skipCalibStep() : record("skip")],
   ]) get(id).addEventListener("click", fn);
   const licenseLink = get("reference-license");
   wireExternalLink(licenseLink, licenseLink.getAttribute?.("href") || "https://developers.meta.com/horizon/licenses/oculussdk/");
@@ -2497,6 +2816,16 @@ export function createApp(doc, options = {}) {
   });
   get("reference-play").addEventListener("click", () => { if (!get("reference-play").disabled && !get("reference-play").hidden) { state.referenceAnimated = !state.referenceAnimated; render(); } });
   for (const id of ["reference-image", "reference-neutral-image", "reference-profile-image"]) get(id).addEventListener("error", () => { state.referenceImageError = true; render(); });
+  get("settings-inference").addEventListener("toggle", () => {
+    if (!get("settings-inference").open || state.destroyed || state.stoppedByUser) return;
+    void requestJson(fetcher, "/api/gpu-adapters", undefined, 4000).then(adapters => {
+      if (!state.destroyed && Array.isArray(adapters) && state.status) {
+        state.status.gpu_adapters = adapters;
+        state.gpuAdaptersKey = "";
+        renderGpuAdapters();
+      }
+    }).catch(() => {});
+  });
   async function init() {
     syncTrayLanguage(state.language);
     render();
@@ -2525,7 +2854,7 @@ export function createApp(doc, options = {}) {
     clearPreview();
     revokeReviewUrls();
   }
-  return {init, destroy, start, stop, save, record, train, cympleRelay, loadReviews, applyReview, checkUpdates, quitService, readForm, pollStatus, pollExpressions, togglePin, clearPins, resetPins, refreshPreview, reportVisual, setLanguage, selectReference, selectPreset, discover, chooseModel, navigate, openCalibGuide, startCalibration, pauseCalibration, resumeCalibration, jumpCalibStep, skipCalibRoll, cancelCalibration, resetPersonalHead, state, rows, trainInputs, morphControls, morphGroups, exprGroups};
+  return {init, destroy, start, stop, save, record, train, cympleRelay, loadReviews, applyReview, checkUpdates, quitService, readForm, pollStatus, pollExpressions, togglePin, clearPins, resetPins, refreshPreview, reportVisual, setLanguage, selectReference, selectPreset, discover, chooseModel, navigate, openCalibGuide, startCalibration, pauseCalibration, resumeCalibration, jumpCalibStep, skipCalibStep, skipCalibRoll, cancelCalibration, resetPersonalHead, resetPersonalHeadGroup, state, rows, trainInputs, morphControls, morphGroups, exprGroups};
 }
 if (typeof document !== "undefined") {
   let storage; try { storage = window.localStorage; } catch {}

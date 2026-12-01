@@ -175,6 +175,318 @@ pub fn available_ort_providers() -> Result<Vec<String>, String> {
 }
 
 // ---------------------------------------------------------------------------
+// DirectML / DXGI GPU adapter enumeration & ORT session tuning options
+// ---------------------------------------------------------------------------
+
+/// Metadata for a DirectML-compatible Windows DXGI GPU adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuAdapterInfo {
+    pub id: i32,
+    pub name: String,
+    pub vendor_id: u32,
+    pub vram_mb: u64,
+    pub is_integrated: bool,
+    pub is_software: bool,
+}
+
+/// Optional ORT execution tuning passed when loading a model session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLoadOptions {
+    /// DirectML DXGI adapter index (`0` = primary adapter, `-1` = auto-select first hardware adapter).
+    pub gpu_device_id: i32,
+    /// Configured CPU intra-op thread count (`0` = auto when running on CPUExecutionProvider).
+    pub cpu_threads: u32,
+    /// Optional data directory for personal calibration profiles (defaults to `config::resolve_data_dir()`).
+    pub data_dir: Option<PathBuf>,
+}
+
+impl Default for SessionLoadOptions {
+    fn default() -> Self {
+        Self {
+            gpu_device_id: -1,
+            cpu_threads: 0,
+            data_dir: None,
+        }
+    }
+}
+
+/// Resolve ORT intra-op thread count for a given execution target.
+///
+/// - For `cpu`: uses explicit `configured_cpu_threads` when > 0, otherwise
+///   `min(4, max(2, logical_cpus / 2))` so CPU inference scales without saturating VRChat.
+/// - For GPU providers (`dml`/`cuda`/`openvino`): keeps `1` intra-op thread so CPU helper ops
+///   do not spawn extra worker threads.
+pub fn resolve_intra_threads(
+    target_device: &str,
+    configured_cpu_threads: u32,
+    logical_cpus: usize,
+) -> usize {
+    if target_device == "cpu" {
+        if configured_cpu_threads > 0 {
+            configured_cpu_threads as usize
+        } else {
+            (logical_cpus / 2).clamp(2, 4)
+        }
+    } else {
+        1
+    }
+}
+
+/// Resolve the effective DirectML `device_id` (`-1` selects the first non-software DXGI adapter).
+pub fn resolve_dml_device_id(configured: i32, adapters: &[GpuAdapterInfo]) -> i32 {
+    if configured >= 0 {
+        return configured;
+    }
+    adapters
+        .iter()
+        .find(|a| !a.is_software)
+        .or_else(|| adapters.first())
+        .map(|a| a.id)
+        .unwrap_or(0)
+}
+
+/// Classify a DXGI adapter entry into `GpuAdapterInfo`.
+pub fn classify_gpu_adapter(
+    id: i32,
+    name: String,
+    vendor_id: u32,
+    dedicated_video_memory_bytes: u64,
+    flags: u32,
+) -> GpuAdapterInfo {
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const VENDOR_MICROSOFT: u32 = 0x1414;
+    const VENDOR_NVIDIA: u32 = 0x10DE;
+    const VENDOR_AMD: u32 = 0x1002;
+    const VENDOR_INTEL: u32 = 0x8086;
+    const VENDOR_QUALCOMM_A: u32 = 0x4D4F;
+    const VENDOR_QUALCOMM_B: u32 = 0x5143;
+
+    let vram_mb = dedicated_video_memory_bytes / (1024 * 1024);
+    let known_hw_vendor = matches!(
+        vendor_id,
+        VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL | VENDOR_QUALCOMM_A | VENDOR_QUALCOMM_B
+    );
+    let is_software = (flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+        || vendor_id == VENDOR_MICROSOFT
+        || (!known_hw_vendor && vram_mb == 0);
+    let is_integrated = if is_software {
+        false
+    } else {
+        let lower = name.to_ascii_lowercase();
+        match vendor_id {
+            VENDOR_NVIDIA => false,
+            VENDOR_INTEL => {
+                vram_mb <= 1024
+                    || (vram_mb <= 4096
+                        && (lower.contains("uhd")
+                            || lower.contains("iris")
+                            || lower.contains("hd graphics")))
+            }
+            VENDOR_AMD => {
+                vram_mb <= 1024
+                    || (vram_mb <= 4096
+                        && (lower.contains("radeon(tm) graphics")
+                            || lower.contains("radeon graphics")
+                            || lower.contains("610m")
+                            || lower.contains("660m")
+                            || lower.contains("680m")
+                            || lower.contains("740m")
+                            || lower.contains("760m")
+                            || lower.contains("780m")
+                            || lower.contains("880m")
+                            || lower.contains("890m")
+                            || (lower.contains("vega")
+                                && !lower.contains("rx vega")
+                                && !lower.contains("frontier"))))
+            }
+            VENDOR_QUALCOMM_A | VENDOR_QUALCOMM_B => true,
+            _ => false,
+        }
+    };
+
+    GpuAdapterInfo {
+        id,
+        name,
+        vendor_id,
+        vram_mb,
+        is_integrated,
+        is_software,
+    }
+}
+
+/// Filter raw DXGI adapters so software WARP adapters are omitted unless no hardware GPU exists,
+/// while preserving each adapter's original DXGI index (`id`) for DirectML `with_device_id`.
+pub fn filter_gpu_adapters(raw: Vec<GpuAdapterInfo>) -> Vec<GpuAdapterInfo> {
+    let hardware: Vec<GpuAdapterInfo> = raw.iter().filter(|a| !a.is_software).cloned().collect();
+    if !hardware.is_empty() {
+        hardware
+    } else {
+        raw
+    }
+}
+
+/// Enumerate raw DXGI adapters (including software/virtual adapters) with original DXGI indices.
+#[cfg(windows)]
+fn enumerate_raw_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid_low: u32,
+        adapter_luid_high: i32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct IdxgiFactory1Vtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        set_private_data: *const c_void,
+        set_private_data_interface: *const c_void,
+        get_private_data: *const c_void,
+        get_parent: *const c_void,
+        enum_adapters: *const c_void,
+        make_window_association: *const c_void,
+        get_window_association: *const c_void,
+        create_swap_chain: *const c_void,
+        create_software_adapter: *const c_void,
+        enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IdxgiAdapter1Vtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        set_private_data: *const c_void,
+        set_private_data_interface: *const c_void,
+        get_private_data: *const c_void,
+        get_parent: *const c_void,
+        enum_outputs: *const c_void,
+        get_desc: *const c_void,
+        check_interface_support: *const c_void,
+        get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32,
+    }
+
+    type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+
+    struct ModuleGuard(HMODULE);
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+    const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
+
+    let dll_w: [u16; 9] = [
+        b'd' as u16,
+        b'x' as u16,
+        b'g' as u16,
+        b'i' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let module = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+    if module.is_null() {
+        return Vec::new();
+    }
+    let _guard = ModuleGuard(module);
+
+    let proc = unsafe { GetProcAddress(module, b"CreateDXGIFactory1\0".as_ptr()) };
+    let Some(proc_fn) = proc else {
+        return Vec::new();
+    };
+    let create_factory: CreateDxgiFactory1Fn = unsafe { core::mem::transmute(proc_fn) };
+
+    let mut factory: *mut c_void = core::ptr::null_mut();
+    let hr = unsafe { create_factory(&IID_IDXGI_FACTORY1, &mut factory) };
+    if hr < 0 || factory.is_null() {
+        return Vec::new();
+    }
+
+    let mut raw_adapters = Vec::new();
+    unsafe {
+        let factory_vtbl = *(factory as *const *const IdxgiFactory1Vtbl);
+        for index in 0..64u32 {
+            let mut adapter: *mut c_void = core::ptr::null_mut();
+            let ehr = ((*factory_vtbl).enum_adapters1)(factory, index, &mut adapter);
+            if ehr == DXGI_ERROR_NOT_FOUND || ehr < 0 || adapter.is_null() {
+                break;
+            }
+            let adapter_vtbl = *(adapter as *const *const IdxgiAdapter1Vtbl);
+            let mut desc = core::mem::MaybeUninit::<DxgiAdapterDesc1>::zeroed();
+            let dhr = ((*adapter_vtbl).get_desc1)(adapter, desc.as_mut_ptr());
+            if dhr >= 0 {
+                let desc = desc.assume_init();
+                let nul_pos = desc
+                    .description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.description.len());
+                let name = String::from_utf16_lossy(&desc.description[..nul_pos])
+                    .trim()
+                    .to_string();
+                raw_adapters.push(classify_gpu_adapter(
+                    index as i32,
+                    name,
+                    desc.vendor_id,
+                    desc.dedicated_video_memory as u64,
+                    desc.flags,
+                ));
+            }
+            ((*adapter_vtbl).release)(adapter);
+        }
+        ((*factory_vtbl).release)(factory);
+    }
+
+    raw_adapters
+}
+
+#[cfg(not(windows))]
+fn enumerate_raw_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    Vec::new()
+}
+
+/// Enumerate DirectML-compatible hardware GPU adapters using Windows DXGI.
+pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    filter_gpu_adapters(enumerate_raw_gpu_adapters())
+}
+
+// ---------------------------------------------------------------------------
 // Exact Pillow BILINEAR GRAY8 resampling & Segmentation preprocessing/geometry
 // ---------------------------------------------------------------------------
 
@@ -301,18 +613,40 @@ pub fn resize_pillow_bilinear_gray8(
 }
 
 /// Exact Pillow `BILINEAR` GRAY8 resize from 400x400 followed by `/ 255.0` to `f32`.
-pub fn prepare_input(gray400: &[u8], width: usize, height: usize) -> Result<Vec<f32>, String> {
+/// Fill a pre-allocated float buffer with normalized `[0, 1]` grayscale input (`height * width`),
+/// avoiding per-frame heap allocation when `out` already has capacity.
+pub fn prepare_input_into(
+    gray400: &[u8],
+    width: usize,
+    height: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), String> {
     if gray400.len() != 400 * 400 {
         return Err("image must be a 400x400 uint8 grayscale array".to_string());
     }
     if !(1..=400).contains(&width) || !(1..=400).contains(&height) {
         return Err("Input dimensions must be between 1 and 400".to_string());
     }
-    let resized = resize_pillow_bilinear_gray8(gray400, 400, 400, width, height)?;
-    let mut out = Vec::with_capacity(resized.len());
-    for px in resized {
-        out.push((px as f32) / 255.0);
+    let expected = width * height;
+    if out.len() != expected {
+        out.resize(expected, 0.0);
     }
+    if width == 400 && height == 400 {
+        for (dst, &px) in out.iter_mut().zip(gray400.iter()) {
+            *dst = (px as f32) / 255.0;
+        }
+    } else {
+        let resized = resize_pillow_bilinear_gray8(gray400, 400, 400, width, height)?;
+        for (dst, &px) in out.iter_mut().zip(resized.iter()) {
+            *dst = (px as f32) / 255.0;
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_input(gray400: &[u8], width: usize, height: usize) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    prepare_input_into(gray400, width, height, &mut out)?;
     Ok(out)
 }
 
@@ -631,7 +965,13 @@ impl Default for PredictContext {
 /// Trait implemented by all real models and mock test models for `Runtime`.
 pub trait MouthModel: Send {
     fn head_command(&mut self, _action: &str, _step: usize) -> Result<usize, String> {
-        Err("Start a v24a whole-mouth model first".into())
+        Err("Start a FONC-enabled whole-mouth model first".into())
+    }
+    fn head_command_v2(&mut self, _action: &str, _target: Option<&str>) -> Result<Value, String> {
+        Err("Start a FONC-enabled whole-mouth model first".into())
+    }
+    fn is_personal_collecting(&self) -> bool {
+        false
     }
     fn model_kind(&self) -> &'static str;
     fn describe(&self) -> Value;
@@ -654,6 +994,8 @@ struct OrtSessionMeta {
     providers: Vec<String>,
     available_providers: Vec<String>,
     fallbacks: Vec<Value>,
+    gpu_device_id: i32,
+    intra_threads: usize,
     load_ms: f64,
     session: Session,
 }
@@ -795,18 +1137,29 @@ fn build_session_for_provider(
     target_device: &str,
     available_providers: &[String],
     spec: &mut IoSpec,
-) -> Result<(Session, String, Vec<String>), String> {
+    options: &SessionLoadOptions,
+    dml_device_id: i32,
+) -> Result<(Session, String, Vec<String>, usize), String> {
     let provider = provider_name(target_device)
         .ok_or_else(|| format!("Unsupported target device: {target_device}"))?;
     if !available_providers.iter().any(|p| p == provider) {
         return Err(format!("{provider} is not installed in this runtime"));
     }
 
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let intra_threads = resolve_intra_threads(target_device, options.cpu_threads, logical_cpus);
+
     let mut builder = Session::builder(env)
         .map_err(|e| e.to_string())?
-        .with_intra_threads(1)
+        .with_intra_threads(intra_threads)
         .map_err(|e| e.to_string())?
         .with_inter_threads(1)
+        .map_err(|e| e.to_string())?
+        .with_intra_op_spinning(false)
+        .map_err(|e| e.to_string())?
+        .with_inter_op_spinning(false)
         .map_err(|e| e.to_string())?;
 
     let mut ep_list: Vec<ExecutionProviderDispatch> = Vec::new();
@@ -828,7 +1181,12 @@ fn build_session_for_provider(
                 .map_err(|e| e.to_string())?
                 .with_parallel_execution(false)
                 .map_err(|e| e.to_string())?;
-            ep_list.push(ep::DirectML::default().with_device_id(0).build().error_on_failure());
+            ep_list.push(
+                ep::DirectML::default()
+                    .with_device_id(dml_device_id)
+                    .build()
+                    .error_on_failure(),
+            );
             ep_list.push(ep::CPU::default().with_arena_allocator(true).build());
             active_providers.push(provider.to_string());
             active_providers.push("CPUExecutionProvider".to_string());
@@ -896,7 +1254,7 @@ fn build_session_for_provider(
             .map_err(|e| format!("Warmup inference failed on {provider}: {e}"))?;
     }
 
-    Ok((session, provider.to_string(), active_providers))
+    Ok((session, provider.to_string(), active_providers, intra_threads))
 }
 
 fn load_ort_session(
@@ -904,6 +1262,7 @@ fn load_ort_session(
     artifact: &Path,
     requested_device: &str,
     spec: &mut IoSpec,
+    options: &SessionLoadOptions,
 ) -> Result<OrtSessionMeta, String> {
     let start = Instant::now();
     let _ = parse_device_spec(requested_device)?;
@@ -914,43 +1273,97 @@ fn load_ort_session(
     let env = ensure_ort_environment()?;
     let available_providers = available_ort_providers()?;
     let (choices, is_auto) = plan_provider_choices(requested_device, &available_providers)?;
+    let raw_adapters = if choices.iter().any(|(_, t)| t == "dml") {
+        enumerate_raw_gpu_adapters()
+    } else {
+        Vec::new()
+    };
 
     let mut fallbacks = Vec::new();
     for (eng, target) in choices {
-        let mut trial_spec = spec.clone();
-        match build_session_for_provider(
-            &env,
-            artifact,
-            &target,
-            &available_providers,
-            &mut trial_spec,
-        ) {
-            Ok((session, provider, providers)) => {
-                *spec = trial_spec;
-                return Ok(OrtSessionMeta {
-                    checkpoint: canonical_path_string(checkpoint),
-                    artifact: canonical_path_string(artifact),
-                    requested_device: requested_device.to_string(),
-                    engine: eng,
-                    device: target,
-                    provider,
-                    providers,
-                    available_providers,
-                    fallbacks,
-                    load_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    session,
-                });
-            }
-            Err(err) => {
-                if !is_auto {
-                    return Err(err);
+        let dml_candidates: Vec<i32> = if target == "dml" {
+            if options.gpu_device_id >= 0 {
+                if let Some(a) = raw_adapters.iter().find(|a| a.id == options.gpu_device_id) {
+                    if a.is_software {
+                        let err = format!(
+                            "DirectML GPU adapter #{} ({}) is a software/virtual renderer",
+                            a.id, a.name
+                        );
+                        if !is_auto {
+                            return Err(err);
+                        }
+                        fallbacks.push(json!({
+                            "engine": eng,
+                            "device": target,
+                            "error": err,
+                        }));
+                        continue;
+                    }
                 }
-                fallbacks.push(json!({
-                    "engine": eng,
-                    "device": target,
-                    "error": err,
-                }));
+                vec![options.gpu_device_id]
+            } else {
+                let hw: Vec<i32> = raw_adapters
+                    .iter()
+                    .filter(|a| !a.is_software)
+                    .map(|a| a.id)
+                    .collect();
+                if hw.is_empty() {
+                    vec![resolve_dml_device_id(options.gpu_device_id, &raw_adapters)]
+                } else {
+                    hw
+                }
             }
+        } else {
+            vec![0]
+        };
+
+        for dml_device_id in dml_candidates {
+            let mut trial_spec = spec.clone();
+            match build_session_for_provider(
+                &env,
+                artifact,
+                &target,
+                &available_providers,
+                &mut trial_spec,
+                options,
+                dml_device_id,
+            ) {
+                Ok((session, provider, providers, intra_threads)) => {
+                    *spec = trial_spec;
+                    return Ok(OrtSessionMeta {
+                        checkpoint: canonical_path_string(checkpoint),
+                        artifact: canonical_path_string(artifact),
+                        requested_device: requested_device.to_string(),
+                        engine: eng,
+                        device: target.clone(),
+                        provider,
+                        providers,
+                        available_providers,
+                        fallbacks,
+                        gpu_device_id: if target == "dml" { dml_device_id } else { 0 },
+                        intra_threads,
+                        load_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        session,
+                    });
+                }
+                Err(err) => {
+                    if !is_auto && options.gpu_device_id >= 0 {
+                        return Err(err);
+                    }
+                    fallbacks.push(json!({
+                        "engine": eng,
+                        "device": if target == "dml" { format!("dml:{dml_device_id}") } else { target.clone() },
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        if !is_auto {
+            let last_err = fallbacks
+                .last()
+                .and_then(|v| v["error"].as_str())
+                .unwrap_or("DirectML initialization failed");
+            return Err(last_err.to_string());
         }
     }
 
@@ -1248,6 +1661,7 @@ fn parse_temporal_meta(
 }
 
 pub struct FaceModel {
+    model_id: Option<String>,
     personal: Option<crate::feature_head::FeatureHead>,
     last_fonc_prediction: Option<FacePrediction>,
     fonc: Option<crate::fonc_online::OnlineFoncState>,
@@ -1262,6 +1676,8 @@ pub struct FaceModel {
     width: usize,
     height: usize,
     input_shape: [usize; 4],
+    /// Pre-allocated normalized input tensor buffer (`height * width` floats) reused across frames.
+    input_buf: Vec<f32>,
     temporal_kind: String,
     state_input_name: Option<String>,
     state_output_name: Option<String>,
@@ -1276,6 +1692,14 @@ impl FaceModel {
     pub const OUTPUT_NAME: &'static str = "blendshapes";
 
     pub fn load(checkpoint: impl AsRef<Path>, device: &str) -> Result<Self, String> {
+        Self::load_with_options(checkpoint, device, SessionLoadOptions::default())
+    }
+
+    pub fn load_with_options(
+        checkpoint: impl AsRef<Path>,
+        device: &str,
+        options: SessionLoadOptions,
+    ) -> Result<Self, String> {
         let path = checkpoint.as_ref();
         let ext = path
             .extension()
@@ -1330,7 +1754,7 @@ impl FaceModel {
             return Err("Invalid FONC channel or input layout".into());
         }
         io_spec.fonc_dim = fonc.as_ref().map(|f| f.dim);
-        let ort_meta = load_ort_session(path, path, device, &mut io_spec)?;
+        let ort_meta = load_ort_session(path, path, device, &mut io_spec, &options)?;
 
         let state_input_name = io_spec.state_input_name;
         let state_output_name = io_spec.state_output_name;
@@ -1377,12 +1801,14 @@ impl FaceModel {
             );
         }
 
+        let model_id = manifest_json["model_id"].as_str().map(String::from);
         let personal = if fonc.is_some() {
-            let id = manifest_json["model_id"]
-                .as_str()
-                .ok_or("Missing FONC model_id")?;
+            let id = model_id.as_deref().ok_or("Missing FONC model_id")?;
+            let data_dir = options
+                .data_dir
+                .unwrap_or_else(crate::config::resolve_data_dir);
             Some(crate::feature_head::FeatureHead::load(
-                crate::config::resolve_data_dir(),
+                data_dir,
                 id.into(),
                 crate::default_model::file_hash(path)?,
             )?)
@@ -1390,6 +1816,7 @@ impl FaceModel {
             None
         };
         let mut model = Self {
+            model_id,
             personal,
             fonc,
             last_fonc_prediction: None,
@@ -1403,6 +1830,7 @@ impl FaceModel {
             width: manifest.width,
             height: manifest.height,
             input_shape,
+            input_buf: vec![0.0f32; manifest.width * manifest.height],
             temporal_kind,
             state_input_name,
             state_output_name,
@@ -1435,6 +1863,9 @@ impl FaceModel {
         if let Some(f) = &mut self.fonc {
             f.reset_all();
         }
+        if let Some(p) = &mut self.personal {
+            p.pause();
+        }
         self.state = self.state_shape.map(|[r, c]| vec![0.0f32; r * c]);
         self.state_session_id = None;
         self.state_source_ns = None;
@@ -1457,8 +1888,10 @@ impl FaceModel {
             "available_providers": self.meta.available_providers,
             "fallbacks": self.meta.fallbacks,
             "model_kind": "face50",
+            "model_id": self.model_id,
             "fonc_enabled": self.fonc.is_some(),
             "personal_head_active": self.personal.as_ref().is_some_and(|p| p.active()),
+            "personal_head": self.personal.as_ref().map(|p| p.describe()).unwrap_or(Value::Null),
             "schema": SCHEMA,
             "channels": FACE_CHANNELS.as_slice(),
             "trained_channels": self.trained_channels,
@@ -1473,7 +1906,8 @@ impl FaceModel {
             "temporal_kind": self.temporal_kind,
             "runtime_filter": "One-Euro; smoothing_ms=0 bypasses",
             "geometry": false,
-            "cpu_threads": 1,
+            "gpu_device_id": self.meta.gpu_device_id,
+            "cpu_threads": self.meta.intra_threads,
             "load_ms": self.meta.load_ms,
         });
         if let (true, Some(shape)) = (self.is_temporal(), self.state_shape) {
@@ -1514,11 +1948,9 @@ impl FaceModel {
         if gray400.len() != 160000 {
             return Err("Expected 400x400 gray frame".into());
         }
-        let x = if self.fonc.is_some() {
-            Vec::new()
-        } else {
-            prepare_input(gray400, self.width, self.height)?
-        };
+        if self.fonc.is_none() {
+            prepare_input_into(gray400, self.width, self.height, &mut self.input_buf)?;
+        }
         let pre = Instant::now();
 
         let raw_output: Vec<f32>;
@@ -1548,9 +1980,15 @@ impl FaceModel {
             raw_output = if gate.is_occluded {
                 fonc.occluded_output(gate.occluded_s).to_vec()
             } else {
-                let x: Vec<_> = gray400.iter().map(|&p| p as f32 * (1.0 / 255.0)).collect();
-                let frame = TensorRef::from_array_view((self.input_shape, x.as_slice()))
-                    .map_err(|e| e.to_string())?;
+                if self.input_buf.len() != gray400.len() {
+                    self.input_buf.resize(gray400.len(), 0.0);
+                }
+                for (dst, &p) in self.input_buf.iter_mut().zip(gray400.iter()) {
+                    *dst = (p as f32) * (1.0 / 255.0);
+                }
+                let frame =
+                    TensorRef::from_array_view((self.input_shape, self.input_buf.as_slice()))
+                        .map_err(|e| e.to_string())?;
                 let delta =
                     TensorRef::from_array_view(([1, fonc.dim], fonc.cached_fonc_delta.as_slice()))
                         .map_err(|e| e.to_string())?;
@@ -1606,8 +2044,9 @@ impl FaceModel {
             let s_out_name = self.state_output_name.as_deref().unwrap();
 
             let (out_vec, next_state_vec) = {
-                let x_ref = TensorRef::from_array_view((self.input_shape, x.as_slice()))
-                    .map_err(|e| e.to_string())?;
+                let x_ref =
+                    TensorRef::from_array_view((self.input_shape, self.input_buf.as_slice()))
+                        .map_err(|e| e.to_string())?;
                 let s_ref = TensorRef::from_array_view((state_shape, state_buf.as_slice()))
                     .map_err(|e| e.to_string())?;
                 let run_res: Result<(Vec<f32>, Vec<f32>), String> = (|| {
@@ -1657,7 +2096,7 @@ impl FaceModel {
             }
             raw_output = out_vec;
         } else {
-            let x_ref = TensorRef::from_array_view((self.input_shape, x.as_slice()))
+            let x_ref = TensorRef::from_array_view((self.input_shape, self.input_buf.as_slice()))
                 .map_err(|e| e.to_string())?;
             let outputs = self
                 .meta
@@ -1708,13 +2147,31 @@ impl FaceModel {
 
 impl MouthModel for FaceModel {
     fn head_command(&mut self, action: &str, step: usize) -> Result<usize, String> {
-        let fonc = self.fonc.as_mut().ok_or("Select a v24a model first")?;
+        let fonc = self
+            .fonc
+            .as_mut()
+            .ok_or("Select a FONC-enabled whole-mouth model first")?;
         let personal = self.personal.as_mut().ok_or("Personal head unavailable")?;
         let count = personal.command(action, step, fonc.head.as_ref().unwrap())?;
         if matches!(action, "finish" | "reset") {
             fonc.recompute_reservoir_caches(Some(personal));
         }
         Ok(count)
+    }
+    fn head_command_v2(&mut self, action: &str, target: Option<&str>) -> Result<Value, String> {
+        let fonc = self
+            .fonc
+            .as_mut()
+            .ok_or("Select a FONC-enabled whole-mouth model first")?;
+        let personal = self.personal.as_mut().ok_or("Personal head unavailable")?;
+        let result = personal.command_v2(action, target, fonc.head.as_ref().unwrap())?;
+        if matches!(action, "finish" | "finish_plan" | "reset" | "reset_group") {
+            fonc.recompute_reservoir_caches(Some(personal));
+        }
+        Ok(result)
+    }
+    fn is_personal_collecting(&self) -> bool {
+        self.personal.as_ref().is_some_and(|p| p.collecting())
     }
     fn model_kind(&self) -> &'static str {
         "face50"
@@ -1754,6 +2211,14 @@ impl MouthLinkModel {
     pub const OUTPUT_NAME: &'static str = "blendshapes";
 
     pub fn load(checkpoint: impl AsRef<Path>, device: &str) -> Result<Self, String> {
+        Self::load_with_options(checkpoint, device, SessionLoadOptions::default())
+    }
+
+    pub fn load_with_options(
+        checkpoint: impl AsRef<Path>,
+        device: &str,
+        options: SessionLoadOptions,
+    ) -> Result<Self, String> {
         let path = checkpoint.as_ref();
         let ext = path
             .extension()
@@ -1818,7 +2283,7 @@ impl MouthLinkModel {
             allow_auto_detect_state: false,
         };
 
-        let ort_meta = load_ort_session(path, path, device, &mut io_spec)?;
+        let ort_meta = load_ort_session(path, path, device, &mut io_spec, &options)?;
 
         let inputs = ort_meta.session.inputs();
         let outputs = ort_meta.session.outputs();
@@ -1868,7 +2333,8 @@ impl MouthLinkModel {
             "out_hysteresis": [0.5, 0.3],
             "personalization": false,
             "temporal_smoothing": false,
-            "cpu_threads": 1,
+            "gpu_device_id": self.meta.gpu_device_id,
+            "cpu_threads": self.meta.intra_threads,
             "load_ms": self.meta.load_ms,
         })
     }
@@ -1962,6 +2428,14 @@ impl SegmentationModel {
     pub const INPUT_SHAPE: [usize; 4] = [1, 1, 224, 224];
 
     pub fn load(checkpoint: impl AsRef<Path>, device: &str) -> Result<Self, String> {
+        Self::load_with_options(checkpoint, device, SessionLoadOptions::default())
+    }
+
+    pub fn load_with_options(
+        checkpoint: impl AsRef<Path>,
+        device: &str,
+        options: SessionLoadOptions,
+    ) -> Result<Self, String> {
         let path = checkpoint.as_ref();
         let artifact = path.with_extension("onnx");
         let mut io_spec = IoSpec {
@@ -1973,7 +2447,7 @@ impl SegmentationModel {
             state_shape: None,
             allow_auto_detect_state: false,
         };
-        let ort_meta = load_ort_session(path, &artifact, device, &mut io_spec)?;
+        let ort_meta = load_ort_session(path, &artifact, device, &mut io_spec, &options)?;
 
         let inputs = ort_meta.session.inputs();
         let outputs = ort_meta.session.outputs();
@@ -2026,7 +2500,8 @@ impl SegmentationModel {
             "mask_shape": [56, 56],
             "coordinate_space": "centroid/nose [x,y] in original 400x400 image pixels",
             "temporal_smoothing": false,
-            "cpu_threads": 1,
+            "gpu_device_id": self.meta.gpu_device_id,
+            "cpu_threads": self.meta.intra_threads,
             "precision": "float32; CUDA TF32 disabled",
             "load_ms": self.meta.load_ms,
         })
@@ -2112,11 +2587,24 @@ pub enum LoadedModel {
 
 impl LoadedModel {
     pub fn load(model_kind: &str, checkpoint: &str, device: &str) -> Result<Self, String> {
+        Self::load_with_options(model_kind, checkpoint, device, SessionLoadOptions::default())
+    }
+
+    pub fn load_with_options(
+        model_kind: &str,
+        checkpoint: &str,
+        device: &str,
+        options: SessionLoadOptions,
+    ) -> Result<Self, String> {
         match model_kind {
-            "face50" => Ok(Self::Face50(FaceModel::load(checkpoint, device)?)),
-            "mouthlink" => Ok(Self::MouthLink(MouthLinkModel::load(checkpoint, device)?)),
-            "segmentation" => Ok(Self::Segmentation(SegmentationModel::load(
-                checkpoint, device,
+            "face50" => Ok(Self::Face50(FaceModel::load_with_options(
+                checkpoint, device, options,
+            )?)),
+            "mouthlink" => Ok(Self::MouthLink(MouthLinkModel::load_with_options(
+                checkpoint, device, options,
+            )?)),
+            "segmentation" => Ok(Self::Segmentation(SegmentationModel::load_with_options(
+                checkpoint, device, options,
             )?)),
             other => Err(format!("Unknown model kind: {other}")),
         }
@@ -2127,7 +2615,19 @@ impl MouthModel for LoadedModel {
     fn head_command(&mut self, action: &str, step: usize) -> Result<usize, String> {
         match self {
             Self::Face50(m) => m.head_command(action, step),
-            _ => Err("Select a v24a model first".into()),
+            _ => Err("Select a FONC-enabled whole-mouth model first".into()),
+        }
+    }
+    fn head_command_v2(&mut self, action: &str, target: Option<&str>) -> Result<Value, String> {
+        match self {
+            Self::Face50(m) => m.head_command_v2(action, target),
+            _ => Err("Select a FONC-enabled whole-mouth model first".into()),
+        }
+    }
+    fn is_personal_collecting(&self) -> bool {
+        match self {
+            Self::Face50(m) => m.is_personal_collecting(),
+            _ => false,
         }
     }
     fn model_kind(&self) -> &'static str {
@@ -2764,5 +3264,152 @@ for sz in (384, 224, 160, 400):
             .predict(&vec![0u8; 400 * 400], PredictContext::default())
             .unwrap();
         assert!(matches!(out, ModelOutput::Face50(_)));
+    }
+
+    #[test]
+    fn resolve_intra_threads_uses_auto_formula_for_cpu_and_one_for_gpu() {
+        // CPU auto: min(4, max(2, logical_cpus / 2))
+        assert_eq!(resolve_intra_threads("cpu", 0, 2), 2);
+        assert_eq!(resolve_intra_threads("cpu", 0, 4), 2);
+        assert_eq!(resolve_intra_threads("cpu", 0, 6), 3);
+        assert_eq!(resolve_intra_threads("cpu", 0, 8), 4);
+        assert_eq!(resolve_intra_threads("cpu", 0, 16), 4);
+        assert_eq!(resolve_intra_threads("cpu", 0, 32), 4);
+        // Explicit CPU override
+        assert_eq!(resolve_intra_threads("cpu", 1, 16), 1);
+        assert_eq!(resolve_intra_threads("cpu", 6, 16), 6);
+        // GPU providers always stay 1 intra-op thread so CPU helper ops don't spawn extra threads
+        assert_eq!(resolve_intra_threads("dml", 0, 16), 1);
+        assert_eq!(resolve_intra_threads("dml", 8, 16), 1);
+        assert_eq!(resolve_intra_threads("cuda", 0, 16), 1);
+        assert_eq!(resolve_intra_threads("cuda", 8, 16), 1);
+        assert_eq!(resolve_intra_threads("openvino", 0, 16), 1);
+    }
+
+    #[test]
+    fn gpu_adapter_classification_filtering_and_dml_selection() {
+        let rtx = classify_gpu_adapter(
+            0,
+            "NVIDIA GeForce RTX 4090".into(),
+            0x10DE,
+            24 * 1024 * 1024 * 1024,
+            0,
+        );
+        assert!(!rtx.is_integrated);
+        assert!(!rtx.is_software);
+        assert_eq!(rtx.vram_mb, 24576);
+
+        let intel_igpu = classify_gpu_adapter(
+            1,
+            "Intel(R) UHD Graphics 770".into(),
+            0x8086,
+            128 * 1024 * 1024,
+            0,
+        );
+        assert!(intel_igpu.is_integrated);
+        assert!(!intel_igpu.is_software);
+
+        let amd_igpu = classify_gpu_adapter(
+            2,
+            "AMD Radeon(TM) Graphics".into(),
+            0x1002,
+            512 * 1024 * 1024,
+            0,
+        );
+        assert!(amd_igpu.is_integrated);
+        assert!(!amd_igpu.is_software);
+
+        let warp = classify_gpu_adapter(
+            3,
+            "Microsoft Basic Render Driver".into(),
+            0x1414,
+            0,
+            2,
+        );
+        assert!(warp.is_software);
+        assert!(!warp.is_integrated);
+
+        let amd_780m = classify_gpu_adapter(
+            4,
+            "AMD Radeon 780M Graphics".into(),
+            0x1002,
+            4096 * 1024 * 1024,
+            0,
+        );
+        assert!(amd_780m.is_integrated);
+        assert!(!amd_780m.is_software);
+
+        let virtual_disp = classify_gpu_adapter(
+            5,
+            "Virtual Desktop Monitor".into(),
+            0x0000,
+            0,
+            0,
+        );
+        assert!(virtual_disp.is_software);
+        assert!(!virtual_disp.is_integrated);
+
+        // Filtering removes software WARP & virtual display drivers when hardware adapters exist, preserving original DXGI ids.
+        let filtered = filter_gpu_adapters(vec![
+            virtual_disp.clone(),
+            warp.clone(),
+            rtx.clone(),
+            intel_igpu.clone(),
+        ]);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, 0);
+        assert_eq!(filtered[1].id, 1);
+
+        // If only software adapters exist (e.g. headless VM), keep software fallback.
+        let sw_only = filter_gpu_adapters(vec![warp.clone()]);
+        assert_eq!(sw_only.len(), 1);
+        assert!(sw_only[0].is_software);
+
+        // DirectML device id resolution
+        assert_eq!(resolve_dml_device_id(1, &filtered), 1);
+        assert_eq!(resolve_dml_device_id(0, &filtered), 0);
+        assert_eq!(resolve_dml_device_id(-1, &filtered), 0);
+        assert_eq!(resolve_dml_device_id(-1, &[intel_igpu.clone()]), 1);
+        assert_eq!(resolve_dml_device_id(-1, &[]), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_enumerate_gpu_adapters_succeeds_on_windows() {
+        let t0 = Instant::now();
+        let adapters = enumerate_gpu_adapters();
+        let elapsed_us = t0.elapsed().as_micros();
+        println!("DXGI adapters ({elapsed_us} us): {adapters:?}");
+        assert!(
+            !adapters.is_empty(),
+            "Expected at least one DXGI adapter on Windows"
+        );
+        for a in &adapters {
+            assert!(a.id >= 0);
+            assert!(!a.name.is_empty());
+        }
+        // If any hardware GPU is present, WARP software adapters must be filtered out.
+        if adapters.iter().any(|a| !a.is_software) {
+            assert!(adapters.iter().all(|a| !a.is_software));
+        }
+    }
+
+    #[test]
+    fn prepare_input_into_reuses_buffer_without_reallocation() {
+        let img1 = deterministic_gray400();
+        let img2 = vec![128u8; 400 * 400];
+        let mut buf = vec![0.0f32; 400 * 400];
+        let orig_ptr = buf.as_ptr();
+        let orig_cap = buf.capacity();
+
+        prepare_input_into(&img1, 400, 400, &mut buf).unwrap();
+        assert_eq!(buf.as_ptr(), orig_ptr);
+        assert_eq!(buf.capacity(), orig_cap);
+        assert_eq!(buf, prepare_input(&img1, 400, 400).unwrap());
+
+        prepare_input_into(&img2, 400, 400, &mut buf).unwrap();
+        assert_eq!(buf.as_ptr(), orig_ptr);
+        assert_eq!(buf.capacity(), orig_cap);
+        assert!((buf[0] - 128.0 / 255.0).abs() < 1e-6);
     }
 }

@@ -2,6 +2,23 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0-beta.4] - 2026-12-01
+
+### Features
+- **Lightweight default mouth model (Lite v2, 22 MB FP32)**: Replaced the legacy 67 MB default model with a zero-BatchNorm `ConvNeXt-Femto @ 256` FONC-Ortho model (`pico_mouth50_lite_v2.onnx`, 22.04 MB, 384-d embeddings). On an RTX 4070 Ti SUPER, DirectML inference drops from ~4.1 ms to ~1.2 ms (3.5× faster), and pure 4-thread CPU inference runs at ~8.1 ms (>100 fps), making CPU offloading viable with zero gaming-GPU load while maintaining zero false tongue triggers on resting and jaw-open guard sets.
+- **45 fps inference pacing, VRCFT default-on & GPU/CPU offloading**: PC Studio now caps model inference at **45 fps** by default via a continuous slider + free numeric input (`15–90 fps`, or `0` uncapped; applies live) and enables **Send expressions to VRCFaceTracking** by default. On skipped frames, model channels hold the latest real inference value without artificial extrapolation, while headset native channels and recording continue at full 90 Hz. Added a DirectML GPU adapter selector (highlighting integrated GPUs for offloading), CPU thread control (with busy-spinning disabled), reusable input buffers, window-visibility preview JPEG gating, opt-in run logging, and `BELOW_NORMAL` worker thread priority. Diagnostics now display separate receive, inference, and output rates along with the active GPU adapter or CPU thread count.
+- **24-channel curated personal calibration (v2 feature head)**: Extended guided personal calibration from the 6 tongue channels to all **24 curated model targets** across 4 groups (Tongue, Cheeks & corners, Split lips, and Smile/frown/upper lip). Users can calibrate all 24 poses in one ~2-minute pass or run/reset individual 6-pose groups (~35 s) incrementally, skip any non-neutral pose without disturbing default weights, and keep existing v1 tongue profiles compatible.
+
+### Design Rationale
+- **FP32 single-package default for both GPU and CPU**: Shipping the 22 MB FP32 Lite v2 model keeps DirectML latency near FP16 (~1.18 ms vs 0.91 ms) while avoiding x86 CPU software-FP16 overhead (~8.1 ms vs 40.7 ms), so one download serves both GPU and zero-GPU-load CPU users without doubling package variants.
+- **Independent Hugging Face model hosting**: Default model weights are now hosted in a dedicated versioned Hugging Face repository (`Wolala/picoet-mouth-models`, pinned tag `mouth50-lite-v2`) with automatic `hf-mirror.com` fallback and SHA-256 verification, decoupling model versions from GitHub software releases.
+- **Reducing VRChat frame-time contention**: Combining the 3.5× faster model with 45 fps inference pacing, iGPU/CPU offloading options, and hidden-window preview gating cuts GPU submission overhead significantly while preserving responsive 90 Hz output to VRCFaceTracking.
+
+### Notes & Caveats
+- `versionCode` is 36. Headset native hooks and the companion app have no functional changes from `v2.9.0-beta.3`; headsets already on `v2.9.0-beta.3` only need to update PC Studio on Windows.
+- Because the Lite v2 model uses 384-d embeddings (the legacy 67 MB model used 512-d), upgrading requires downloading the new model pack (`pico_mouth50_lite_v2.onnx` + `pico_mouth50_lite_v2.json`, ~22 MB) and re-running personal calibration. PC Studio automatically detects the legacy model and displays an upgrade prompt.
+- The Lite v2 backbone (`ConvNeXt-Femto`) is open-source (Apache-2.0 / MIT), and weights were distilled from DINOv3-based teachers; `LICENSE-DINOV3.md` remains bundled with the release model pack.
+
 ## [2.9.0-beta.3] - 2026-11-30
 
 ### Fixed

@@ -1003,6 +1003,9 @@ fn setup_instance_sync(app: &AppHandle, state: &Arc<AppState>) {
 fn setup_instance_sync(_app: &AppHandle, _state: &Arc<AppState>) {}
 
 fn show_main_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.runtime.set_window_visible(true);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -1160,6 +1163,11 @@ fn get_config(state: State<'_, Arc<AppState>>) -> RuntimeConfig {
 }
 
 #[tauri::command]
+fn list_gpu_adapters(state: State<'_, Arc<AppState>>) -> Vec<face_model::GpuAdapterInfo> {
+    state.runtime.refresh_gpu_adapters()
+}
+
+#[tauri::command]
 async fn get_presets(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || state.capture.presets())
@@ -1263,14 +1271,32 @@ impl Drop for ModelDialogGuard {
 }
 
 #[tauri::command]
-fn feature_head(
+async fn feature_head(
     action: String,
     step: usize,
     state: State<'_, Arc<AppState>>,
 ) -> Result<usize, String> {
     state.check_not_exiting()?;
     state.check_not_sealed_c("Unavailable during sealed capture")?;
-    state.runtime.head_command(&action, step)
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || state.runtime.head_command(&action, step))
+        .await
+        .map_err(|e| format!("Feature head task failed: {e}"))?
+}
+#[tauri::command]
+async fn feature_head_v2(
+    action: String,
+    target: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+    state.check_not_exiting()?;
+    state.check_not_sealed_c("Unavailable during sealed capture")?;
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.runtime.head_command_v2(&action, target.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Feature head v2 task failed: {e}"))?
 }
 #[tauri::command]
 async fn download_default(
@@ -1570,6 +1596,7 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
                 if let Some(state) = window.try_state::<Arc<AppState>>() {
                     if !state.allow_exit.load(Ordering::SeqCst) {
                         api.prevent_close();
+                        state.runtime.set_window_visible(false);
                         let _ = window.hide();
                     }
                 }
@@ -1577,10 +1604,12 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
         })
         .invoke_handler(tauri::generate_handler![
             feature_head,
+            feature_head_v2,
             download_default,
             get_status,
             get_expressions,
             get_config,
+            list_gpu_adapters,
             get_presets,
             discover_sources,
             check_updates,

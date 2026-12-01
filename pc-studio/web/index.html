@@ -45,6 +45,7 @@
         <section id="model-setup" class="setup-card">
           <div class="card-kicker"><h2 id="model-label">Whole-mouth model</h2><span id="head-status-badge" class="small-badge" hidden></span></div>
           <div class="model-choice"><div class="model-file"><span class="file-icon" aria-hidden="true">◇</span><div><strong id="model-name"></strong><span id="model-location"></span></div></div><button id="model-browse" type="button">Choose file</button></div>
+          <p id="model-upgrade-notice" class="model-upgrade-notice" role="status" hidden></p>
           <div class="model-actions actions">
             <button id="default-download" type="button"></button>
             <button id="head-guide" type="button"></button>
@@ -148,7 +149,7 @@
           <label class="check"><input id="voice-enabled" type="checkbox"><span id="voice-label">Spoken instructions</span></label><p id="voice-info" class="hint"></p>
           <label id="record-consent-row" class="check"><input id="record-consent" type="checkbox"><span id="consent-label">I agree to save mouth images on this PC, and I am ready to follow the guide.</span></label>
           <button id="record-continue" type="button" hidden>Continue last recording</button>
-          <div class="actions"><button id="record-start" type="button" disabled>Start recording</button><button id="record-stop" type="button" disabled>Finish recording</button><button id="record-cancel" type="button" disabled>Cancel</button><button id="calib-reset" type="button" hidden>Restore default head</button><span id="record-state" role="status"></span></div>
+          <div class="actions"><button id="record-start" type="button" disabled>Start recording</button><button id="record-stop" type="button" disabled>Finish recording</button><button id="record-cancel" type="button" disabled>Cancel</button><button id="calib-reset-group" type="button" hidden>Reset this group</button><button id="calib-reset" type="button" hidden>Restore default head</button><span id="record-state" role="status"></span></div>
           <p id="record-next" class="hint"></p>
           <div id="guide" hidden><h2 id="guide-step"></h2><output id="guide-countdown" hidden></output><p id="guide-hint"></p><progress id="guide-progress" max="1" value="0"></progress><div class="actions"><button id="guide-pause" type="button" hidden>Pause</button><button id="guide-ready" type="button">Start holding</button><button id="guide-finish" type="button">Finish holding</button><button id="guide-confirm" type="button">Confirm action done</button><button id="guide-skip" type="button">Skip</button></div></div>
           <p id="record-error" role="alert" hidden></p>
@@ -342,10 +343,13 @@
         </div>
       </section>
       <details id="settings-inference" class="panel disclosure-panel"><summary id="inference-settings-title">Model &amp; inference</summary>
-        <p id="inference-settings-help" class="hint settings-group-help">Changing the model path or inference device stops the current run when saved.</p>
+        <p id="inference-settings-help" class="hint settings-group-help">Inference rate and preview rate apply live; changing model path, device, GPU adapter, or CPU threads stops the current run when saved.</p>
         <label><span id="model-path-label">Model path</span><input id="model_path" form="settings" autocomplete="off" spellcheck="false"></label>
         <div class="fields">
-          <label><span id="device-label">Inference device</span><select id="device" form="settings"><option value="auto">Auto</option><option value="cuda">CUDA</option><option value="dml">DirectML</option><option value="openvino">OpenVINO GPU</option><option value="cpu">CPU</option></select></label>
+          <label><span id="inference-fps-label">Inference rate (fps)</span><div class="fps-slider-row"><input id="inference_fps_slider" type="range" min="15" max="90" step="1" value="45" aria-label="Inference rate slider"><input id="inference_fps" form="settings" type="number" min="0" max="90" step="1" required><span id="inference-fps-unit" class="fps-unit">fps</span></div><span id="inference-fps-help" class="field-hint"></span></label>
+          <label><span id="device-label">Inference device</span><select id="device" form="settings"><option value="auto">Auto</option><option value="dml">DirectML (GPU / iGPU)</option><option value="cuda">CUDA</option><option value="openvino">OpenVINO GPU</option><option value="cpu">CPU (0% GPU load)</option></select></label>
+          <label><span id="gpu-device-label">DirectML GPU adapter</span><select id="gpu_device_id" form="settings"><option value="-1">Auto (first hardware GPU)</option></select><span id="gpu-device-help" class="field-hint"></span></label>
+          <label><span id="cpu-threads-label">CPU inference threads</span><select id="cpu_threads" form="settings"><option id="cpu-threads-auto" value="0">Auto (2–4 threads)</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="6">6</option><option value="8">8</option></select><span id="cpu-threads-help" class="field-hint"></span></label>
           <label><span id="fps-label">Preview rate (fps)</span><input id="preview_fps" form="settings" type="number" min="1" max="30" required></label>
         </div>
       </details>

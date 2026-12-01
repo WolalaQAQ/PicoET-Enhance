@@ -2,7 +2,10 @@ use crate::config::write_text_atomic;
 use crate::face_capture::{BeginOptions, WholeMouthRecording};
 use crate::face_dataset::{f64_to_json, json_value as dataset_json_value};
 use crate::face_filter::{FaceFilter, FilterConfig};
-use crate::face_model::{LoadedModel, ModelOutput, MouthModel, PredictContext};
+use crate::face_model::{
+    enumerate_gpu_adapters, GpuAdapterInfo, LoadedModel, ModelOutput, MouthModel, PredictContext,
+    SessionLoadOptions,
+};
 use crate::face_presets::CaptureContinuation;
 use crate::face_schema::{
     channel_index, is_aggregate_stock_channel, matching_preset, mouth_presets_json,
@@ -32,7 +35,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,14 +44,18 @@ pub const DEFAULT_MOUTH_PORT: u16 = 45681;
 pub const DEFAULT_OUTPUT_PORT: u16 = 45682;
 
 const RECORD_QUEUE_LIMIT: usize = 256;
+const PREVIEW_DEMAND_TTL_NS: i64 = 1_500_000_000;
 
-const KNOWN_CONFIG_KEYS: [&str; 22] = [
+const KNOWN_CONFIG_KEYS: [&str; 25] = [
     "enabled",
     "headset_host",
     "headset_port",
     "model_path",
     "model_kind",
     "device",
+    "gpu_device_id",
+    "cpu_threads",
+    "inference_fps",
     "smoothing_ms",
     "filter_enabled",
     "filter_min_cutoff",
@@ -67,12 +74,14 @@ const KNOWN_CONFIG_KEYS: [&str; 22] = [
     "output_port",
 ];
 
-const RESTART_KEYS: [&str; 8] = [
+const RESTART_KEYS: [&str; 10] = [
     "headset_host",
     "headset_port",
     "model_path",
     "model_kind",
     "device",
+    "gpu_device_id",
+    "cpu_threads",
     "output_enabled",
     "output_host",
     "output_port",
@@ -84,8 +93,21 @@ pub type ModelFactory =
     Arc<dyn Fn(&RuntimeConfig) -> Result<Box<dyn MouthModel>, String> + Send + Sync>;
 
 pub fn default_model_factory() -> ModelFactory {
-    Arc::new(|cfg: &RuntimeConfig| {
-        let loaded = LoadedModel::load(&cfg.model_kind, &cfg.model_path, &cfg.device)?;
+    default_model_factory_for_dir(None)
+}
+
+pub fn default_model_factory_for_dir(data_dir: Option<PathBuf>) -> ModelFactory {
+    Arc::new(move |cfg: &RuntimeConfig| {
+        let loaded = LoadedModel::load_with_options(
+            &cfg.model_kind,
+            &cfg.model_path,
+            &cfg.device,
+            SessionLoadOptions {
+                gpu_device_id: cfg.gpu_device_id,
+                cpu_threads: cfg.cpu_threads,
+                data_dir: data_dir.clone(),
+            },
+        )?;
         Ok(Box::new(loaded))
     })
 }
@@ -98,6 +120,9 @@ pub struct RuntimeConfig {
     pub model_path: String,
     pub model_kind: String,
     pub device: String,
+    pub gpu_device_id: i32,
+    pub cpu_threads: u32,
+    pub inference_fps: u32,
     pub smoothing_ms: f64,
     pub filter_enabled: bool,
     pub filter_min_cutoff: f64,
@@ -125,6 +150,9 @@ impl Default for RuntimeConfig {
             model_path: String::new(),
             model_kind: "face50".to_string(),
             device: "auto".to_string(),
+            gpu_device_id: -1,
+            cpu_threads: 0,
+            inference_fps: 45,
             smoothing_ms: 20.0,
             filter_enabled: true,
             filter_min_cutoff: 8.0,
@@ -138,7 +166,7 @@ impl Default for RuntimeConfig {
             mouth_mode: "curated".to_string(),
             hybrid_channels: None,
             channel_sources: None,
-            output_enabled: false,
+            output_enabled: true,
             output_host: "127.0.0.1".to_string(),
             output_port: DEFAULT_OUTPUT_PORT,
         }
@@ -170,6 +198,8 @@ impl RuntimeConfig {
             || self.model_path != other.model_path
             || self.model_kind != other.model_kind
             || self.device != other.device
+            || self.gpu_device_id != other.gpu_device_id
+            || self.cpu_threads != other.cpu_threads
             || self.output_enabled != other.output_enabled
             || self.output_host != other.output_host
             || self.output_port != other.output_port
@@ -228,6 +258,8 @@ struct MetricsCounts {
     received: u64,
     decoded: u64,
     inferred: u64,
+    held: u64,
+    preview_encoded: u64,
     pending_dropped: u64,
     source_gaps: u64,
     duplicates: u64,
@@ -246,6 +278,8 @@ impl MetricsCounts {
         m.insert("received".to_string(), json!(self.received));
         m.insert("decoded".to_string(), json!(self.decoded));
         m.insert("inferred".to_string(), json!(self.inferred));
+        m.insert("held_frames".to_string(), json!(self.held));
+        m.insert("preview_encoded".to_string(), json!(self.preview_encoded));
         m.insert("pending_dropped".to_string(), json!(self.pending_dropped));
         m.insert("source_gaps".to_string(), json!(self.source_gaps));
         m.insert("duplicates".to_string(), json!(self.duplicates));
@@ -367,6 +401,213 @@ impl Default for RecordQueueState {
     }
 }
 
+/// Phase-locked inference rate pacer operating on sensor timestamps (`mouth_sensor_ns`).
+///
+/// Decides whether each incoming camera frame should run full JPEG decode + ONNX inference or
+/// be smoothly interpolated, achieving exact average rate (e.g. 45 / 60 / 30 FPS on 90 Hz camera)
+/// even under ±2 ms sensor timestamp jitter.
+#[derive(Debug, Default, Clone)]
+struct InferencePacer {
+    session_id: Option<u64>,
+    last_fps: u32,
+    last_cam_ns: Option<u64>,
+    last_infer_ns: Option<u64>,
+    next_due_ns: Option<u64>,
+    est_cam_dt_ns: f64,
+}
+
+impl InferencePacer {
+    fn reset(&mut self) {
+        self.session_id = None;
+        self.last_fps = 0;
+        self.last_cam_ns = None;
+        self.last_infer_ns = None;
+        self.next_due_ns = None;
+        self.est_cam_dt_ns = 0.0;
+    }
+
+    fn should_infer(
+        &mut self,
+        session_id: u64,
+        frame_ns: u64,
+        inference_fps: u32,
+        stale_ms: f64,
+        force: bool,
+    ) -> bool {
+        if inference_fps == 0 {
+            self.reset();
+            return true;
+        }
+        let period_ns =
+            (1_000_000_000u64 + (inference_fps as u64) / 2) / (inference_fps as u64);
+
+        if self.session_id == Some(session_id) {
+            if let Some(prev_cam) = self.last_cam_ns {
+                if frame_ns > prev_cam {
+                    let dt = (frame_ns - prev_cam) as f64;
+                    if (2_000_000.0..=100_000_000.0).contains(&dt) {
+                        self.est_cam_dt_ns = if self.est_cam_dt_ns <= 0.0 {
+                            dt
+                        } else {
+                            0.8 * self.est_cam_dt_ns + 0.2 * dt
+                        };
+                    }
+                }
+            }
+        }
+        self.last_cam_ns = Some(frame_ns);
+
+        let needs_reset = force
+            || self.session_id != Some(session_id)
+            || match self.last_infer_ns {
+                None => true,
+                Some(prev) => {
+                    frame_ns <= prev
+                        || ((frame_ns - prev) as f64) > stale_ms.max(50.0) * 1_000_000.0
+                }
+            };
+        if needs_reset {
+            self.session_id = Some(session_id);
+            self.last_fps = inference_fps;
+            self.last_infer_ns = Some(frame_ns);
+            self.next_due_ns = Some(frame_ns.saturating_add(period_ns));
+            return true;
+        }
+
+        if self.last_fps != inference_fps {
+            self.last_fps = inference_fps;
+            self.next_due_ns = Some(self.last_infer_ns.unwrap().saturating_add(period_ns));
+        }
+
+        let cam_dt = if self.est_cam_dt_ns > 0.0 {
+            self.est_cam_dt_ns
+        } else {
+            11_111_111.0
+        };
+        let tol_ns = ((cam_dt * 0.35).min((period_ns as f64) * 0.35)) as u64;
+        let next_due = self.next_due_ns.unwrap_or(frame_ns);
+        if frame_ns.saturating_add(tol_ns) >= next_due {
+            self.last_infer_ns = Some(frame_ns);
+            let stepped = next_due.saturating_add(period_ns);
+            self.next_due_ns = Some(if frame_ns >= stepped {
+                frame_ns.saturating_add(period_ns)
+            } else {
+                stepped
+            });
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Zero-order hold cache for the latest real inferred & filtered Face50 prediction.
+///
+/// When `inference_fps > 0` skips ONNX inference on an intermediate camera frame,
+/// model channels reuse the last real prediction untouched (zero interpolation or
+/// extrapolation) while headset native channels still merge live at full camera Hz.
+#[derive(Debug, Clone, Default)]
+struct HeldFaceCache {
+    session_id: u64,
+    last_kf_ns: u64,
+    raw_meta: Value,
+    filtered: Value,
+    valid: bool,
+}
+
+impl HeldFaceCache {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.session_id = 0;
+        self.last_kf_ns = 0;
+        self.raw_meta = Value::Null;
+        self.filtered = Value::Null;
+    }
+
+    fn store(&mut self, header: &FrameHeader, raw_meta: Value, filtered: Value) {
+        if parse_u64_json(filtered.get("valid_mask")) == 0 {
+            self.clear();
+            return;
+        }
+        self.session_id = header.session_id;
+        self.last_kf_ns = header.mouth_sensor_ns;
+        self.raw_meta = raw_meta;
+        self.filtered = filtered;
+        self.valid = true;
+    }
+
+    fn can_reuse(&self, header: &FrameHeader, stale_ms: f64) -> bool {
+        if !self.valid || self.session_id != header.session_id {
+            return false;
+        }
+        let age_ms = (header.mouth_sensor_ns as i128 - self.last_kf_ns as i128) as f64 / 1e6;
+        age_ms > 0.0 && age_ms <= stale_ms
+    }
+
+    fn reuse(&self, header: &FrameHeader, stale_ms: f64) -> Option<(Value, Value)> {
+        if !self.can_reuse(header, stale_ms) {
+            return None;
+        }
+        Some((self.raw_meta.clone(), self.filtered.clone()))
+    }
+}
+
+#[cfg(windows)]
+fn lower_current_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_current_thread_priority() {}
+
+fn build_frame_log_entry(
+    header: &FrameHeader,
+    received_ns: i64,
+    begin: i64,
+    decoded: i64,
+    finished: i64,
+    published: i64,
+    age: f64,
+    upper: f64,
+    output_session_id: u64,
+    frame_prediction: &Value,
+) -> Value {
+    json!({
+        "payload_bytes": header.payload_bytes,
+        "flags": header.flags,
+        "session_id": header.session_id,
+        "source_seq": header.source_seq,
+        "sensor_ns": header.sensor_ns,
+        "vendor_ns": header.vendor_ns,
+        "copy_mono_ns": header.copy_mono_ns,
+        "encode_begin_ns": header.encode_begin_ns,
+        "encode_end_ns": header.encode_end_ns,
+        "emit_mono_ns": header.emit_mono_ns,
+        "eye0_sensor_ns": header.eye0_sensor_ns,
+        "eye1_sensor_ns": header.eye1_sensor_ns,
+        "mouth_sensor_ns": header.mouth_sensor_ns,
+        "raw_identity": header.raw_identity,
+        "width": header.width,
+        "height": header.height,
+        "raw_crc32": header.raw_crc32,
+        "quality": header.quality,
+        "received_pc_ns": received_ns,
+        "decode_begin_pc_ns": begin,
+        "decoded_pc_ns": decoded,
+        "inferred_pc_ns": finished,
+        "published_pc_ns": published,
+        "source_age_ms": if age.is_finite() { f64_to_json(age) } else { Value::Null },
+        "source_age_upper_ms": if upper.is_finite() { f64_to_json(upper) } else { Value::Null },
+        "output_session_id": output_session_id,
+        "prediction": dataset_json_value(frame_prediction),
+    })
+}
+
 struct RuntimeState {
     config: RuntimeConfig,
     preserved_extra: Map<String, Value>,
@@ -380,8 +621,10 @@ struct RuntimeState {
     source: Option<FrameHeader>,
     prediction_source: Option<FrameHeader>,
     face_filter: FaceFilter,
+    held_face: HeldFaceCache,
+    pacer: InferencePacer,
     prediction: Value,
-    model_key: Option<(String, String, String)>,
+    model_key: Option<(String, String, String, i32, u32)>,
     description: Value,
     order: SourceOrder,
     tongue: TongueState,
@@ -392,6 +635,7 @@ struct RuntimeState {
     latencies: VecDeque<LatencySample>,
     received_times: VecDeque<i64>,
     inferred_times: VecDeque<i64>,
+    output_times: VecDeque<i64>,
     last_header: Option<FrameHeader>,
     last_result_ns: i64,
     last_preview_ns: i64,
@@ -455,6 +699,10 @@ struct RuntimeInner {
     record_thread: Mutex<Option<JoinHandle<()>>>,
     psl_lock: Mutex<PslWorkerState>,
     training: TrainingRunner,
+    window_visible: AtomicBool,
+    last_preview_request_ns: AtomicI64,
+    personal_collecting: AtomicBool,
+    gpu_adapters: Mutex<Vec<GpuAdapterInfo>>,
 }
 
 pub struct Runtime {
@@ -591,6 +839,60 @@ fn parse_preview_fps(value: &Value) -> Result<u32, String> {
         return Err(err());
     }
     Ok(v as u32)
+}
+
+fn parse_i64_strict(value: &Value, err_msg: &str) -> Result<i64, String> {
+    match value {
+        Value::Bool(_) => Err(err_msg.to_string()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 {
+                    Ok(f as i64)
+                } else {
+                    Err(err_msg.to_string())
+                }
+            } else {
+                Err(err_msg.to_string())
+            }
+        }
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| err_msg.to_string()),
+        _ => Err(err_msg.to_string()),
+    }
+}
+
+fn parse_inference_fps(value: &Value) -> Result<u32, String> {
+    let msg = "inference_fps must be 0 (uncapped) or 15–90";
+    let v = parse_i64_strict(value, msg)?;
+    if v == 0 || (15..=90).contains(&v) {
+        Ok(v as u32)
+    } else {
+        Err(msg.to_string())
+    }
+}
+
+fn parse_gpu_device_id(value: &Value) -> Result<i32, String> {
+    let msg = "gpu_device_id must be -1 (auto) or 0–63";
+    let v = parse_i64_strict(value, msg)?;
+    if (-1..=63).contains(&v) {
+        Ok(v as i32)
+    } else {
+        Err(msg.to_string())
+    }
+}
+
+fn parse_cpu_threads(value: &Value) -> Result<u32, String> {
+    let msg = "cpu_threads must be 0 (auto) or 1–32";
+    let v = parse_i64_strict(value, msg)?;
+    if (0..=32).contains(&v) {
+        Ok(v as u32)
+    } else {
+        Err(msg.to_string())
+    }
 }
 
 fn parse_bool_loose(value: &Value) -> bool {
@@ -1162,6 +1464,9 @@ pub fn build_updated_config(
                 updated.model_kind = kind.to_string();
             }
             "device" => updated.device = parse_string_field(value),
+            "gpu_device_id" => updated.gpu_device_id = parse_gpu_device_id(value)?,
+            "cpu_threads" => updated.cpu_threads = parse_cpu_threads(value)?,
+            "inference_fps" => updated.inference_fps = parse_inference_fps(value)?,
             "smoothing_ms" => {
                 updated.smoothing_ms = parse_nonnegative_f64(value, "smoothing_ms")?
             }
@@ -1545,6 +1850,8 @@ impl RuntimeInner {
                 state.preview = None;
                 state.prediction_source = None;
                 state.tongue.clear();
+                state.held_face.clear();
+                state.pacer.reset();
                 state.model_reset_pending = true;
                 cancel_wizard = true;
             }
@@ -2472,7 +2779,9 @@ impl RuntimeInner {
         }
         if let Some(obj) = desc.as_object_mut() {
             obj.insert("standard_checkpoint".to_string(), json!(standard_ckpt));
-            obj.insert("personal_head".to_string(), json!(profile.head.is_some()));
+            if config.model_kind == "segmentation" {
+                obj.insert("personal_head".to_string(), json!(profile.head.is_some()));
+            }
         }
         let mut state = self.state.lock().unwrap();
         if stop_flag.load(Ordering::Acquire)
@@ -2485,10 +2794,24 @@ impl RuntimeInner {
             let mut model_guard = self.model.lock().unwrap();
             *model_guard = Some(model);
         }
-        state.model_key = Some((config.model_path, config.device, config.model_kind));
+        state.model_key = Some((
+            config.model_path,
+            config.device,
+            config.model_kind,
+            config.gpu_device_id,
+            config.cpu_threads,
+        ));
         state.description = desc;
         state.profile_reload = false;
         Ok(())
+    }
+
+    fn preview_is_demanded(&self, now_ns: i64) -> bool {
+        if !self.window_visible.load(Ordering::Relaxed) {
+            return false;
+        }
+        let last_req = self.last_preview_request_ns.load(Ordering::Relaxed);
+        last_req > 0 && now_ns.saturating_sub(last_req) <= PREVIEW_DEMAND_TTL_NS
     }
 
     fn expire_locked(&self, state: &mut RuntimeState) -> Option<PendingUdpPacket> {
@@ -2508,6 +2831,8 @@ impl RuntimeInner {
             let inv = invalid_prediction(&kind, &mut state.face_filter, "stale");
             state.prediction = inv.clone();
             state.tongue.clear();
+            state.held_face.clear();
+            state.pacer.reset();
             // FONC measures the source gap on the next frame, including an occluded one.
             state.model_reset_pending |= state.description["fonc_enabled"] != true;
             return Self::build_result_packet(state, &last_hdr, &inv, upper);
@@ -2516,6 +2841,7 @@ impl RuntimeInner {
     }
 
     fn inference_loop(self: Arc<Self>, lifecycle: u64, stop_flag: Arc<AtomicBool>) {
+        lower_current_thread_priority();
         let result: Result<(), String> = (|| {
             let (capture_only, init_stale_ms) = {
                 let state = self.state.lock().unwrap();
@@ -2599,6 +2925,141 @@ impl RuntimeInner {
                     continue;
                 }
 
+                // Frame-rate pacing & smooth interpolation fast path for face50:
+                // When camera frames arrive faster than `inference_fps`, skip JPEG decoding and
+                // ONNX inference on intermediate frames, smoothly step model channels to actual
+                // camera timestamp, and merge with fresh 90 Hz native `stock` channels.
+                if !capture_only && config.model_kind == "face50" {
+                    let force_infer = reset_model
+                        || config.inference_fps == 0
+                        || self.personal_collecting.load(Ordering::Relaxed);
+                    let frame_ns = if pending.header.mouth_sensor_ns > 0 {
+                        pending.header.mouth_sensor_ns
+                    } else {
+                        pending.received_ns.max(0) as u64
+                    };
+                    let skipped_result: Option<(Option<PendingUdpPacket>, Option<(Value, u64, f64, f64, i64)>)> = {
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle != lifecycle
+                            || stop_flag.load(Ordering::Acquire)
+                            || state.order.session != Some(pending.header.session_id)
+                            || model_version != state.model_version
+                        {
+                            if state.lifecycle == lifecycle {
+                                state.counts.superseded += 1;
+                            }
+                            Some((None, None))
+                        } else {
+                            let can_reuse = !force_infer
+                                && state
+                                    .held_face
+                                    .can_reuse(&pending.header, config.stale_ms);
+                            let run_infer = state.pacer.should_infer(
+                                pending.header.session_id,
+                                frame_ns,
+                                config.inference_fps,
+                                config.stale_ms,
+                                !can_reuse,
+                            );
+                            if !run_infer {
+                                if let Some((raw_meta_obj, filtered)) = state
+                                    .held_face
+                                    .reuse(&pending.header, config.stale_ms)
+                                {
+                                    let published = wire::monotonic_ns();
+                                    let (age2, upper2) = calc_age(
+                                        state.clock.as_ref(),
+                                        &state.mode,
+                                        &pending.header,
+                                        published,
+                                    );
+                                    let prediction = if upper2 <= config.stale_ms {
+                                        merge_mouth_prediction(
+                                            &filtered,
+                                            &pending.header,
+                                            &config,
+                                            state.latest_stock.as_ref(),
+                                            state.clock.as_ref(),
+                                            published,
+                                        )
+                                    } else {
+                                        state.held_face.clear();
+                                        state.pacer.reset();
+                                        invalid_prediction("face50", &mut state.face_filter, "stale")
+                                    };
+                                    let mut combined =
+                                        raw_meta_obj.as_object().cloned().unwrap_or_default();
+                                    combined.remove("mask");
+                                    if let Some(pred_obj) = prediction.as_object() {
+                                        for (k, v) in pred_obj {
+                                            combined.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    combined.insert("held".to_string(), json!(true));
+                                    let frame_pred = Value::Object(combined);
+                                    let log_payload = if state.log_writer.is_some() {
+                                        Some((
+                                            frame_pred.clone(),
+                                            state.output_session_id,
+                                            age2,
+                                            upper2,
+                                            published,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    state.prediction = frame_pred;
+                                    state.prediction_source = Some(pending.header.clone());
+                                    state.last_header = Some(pending.header.clone());
+                                    state.last_result_ns = published;
+                                    state.counts.held += 1;
+                                    if state.output_times.len() >= 900 {
+                                        state.output_times.pop_front();
+                                    }
+                                    state.output_times.push_back(published);
+                                    let pkt = Self::build_result_packet(
+                                        &state,
+                                        &pending.header,
+                                        &prediction,
+                                        upper2,
+                                    );
+                                    Some((pkt, log_payload))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((pkt, log_payload)) = skipped_result {
+                        self.send_udp_packet(pkt);
+                        if let Some((frame_pred, out_sid, age, upper, published)) = log_payload {
+                            let entry = build_frame_log_entry(
+                                &pending.header,
+                                pending.received_ns,
+                                begin,
+                                begin,
+                                begin,
+                                published,
+                                age,
+                                upper,
+                                out_sid,
+                                &frame_pred,
+                            );
+                            let mut state = self.state.lock().unwrap();
+                            if state.lifecycle == lifecycle {
+                                if let Some(ref mut writer) = state.log_writer {
+                                    if let Ok(line) = serde_json::to_string(&entry) {
+                                        let _ = writeln!(writer, "{line}");
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 let decode_and_predict: Result<(Vec<u8>, i64, Option<ModelOutput>), String> = (|| {
                     let gray400 = decode_frame_gray400(&pending.header, &pending.payload)?;
                     let decoded = wire::monotonic_ns();
@@ -2618,6 +3079,8 @@ impl RuntimeInner {
                             model.reset_state();
                         }
                         let out = model.predict(&gray400, ctx)?;
+                        self.personal_collecting
+                            .store(model.is_personal_collecting(), Ordering::Relaxed);
                         Ok((gray400, decoded, Some(out)))
                     }
                 })();
@@ -2662,6 +3125,7 @@ impl RuntimeInner {
                     output_session_id,
                     preview_version,
                     should_preview,
+                    has_log_writer,
                     age,
                     upper,
                     published,
@@ -2691,6 +3155,8 @@ impl RuntimeInner {
                     }
                     if upper1 > config.stale_ms {
                         state.tongue.clear();
+                        state.held_face.clear();
+                        state.pacer.reset();
                     }
 
                     let (raw_meta_obj, mut prediction) = if config.model_kind == "face50" {
@@ -2710,17 +3176,34 @@ impl RuntimeInner {
                         } else {
                             invalid_prediction("face50", &mut state.face_filter, "stale")
                         };
-                        let fonc_enabled=state.description["fonc_enabled"].as_bool().unwrap_or(false);
+                        let fonc_enabled = state.description["fonc_enabled"]
+                            .as_bool()
+                            .unwrap_or(false);
                         state.face_filter.set_fonc(fonc_enabled);
-                        if matches!(&model_output,Some(ModelOutput::Face50(fp)) if fp.redon_trigger)
+                        if matches!(&model_output, Some(ModelOutput::Face50(fp)) if fp.redon_trigger)
                         {
                             state.face_filter.clear();
+                            state.held_face.clear();
                         }
                         let filtered = state.face_filter.apply_json(
                             &base_pred,
                             &pending.header,
                             &config.filter_config(),
                         );
+                        if !state.capture_only
+                            && config.inference_fps > 0
+                            && upper1 <= config.stale_ms
+                        {
+                            let mut held_meta = meta.clone();
+                            if let Some(obj) = held_meta.as_object_mut() {
+                                obj.insert("redon_trigger".to_string(), json!(false));
+                            }
+                            state
+                                .held_face
+                                .store(&pending.header, held_meta, filtered.clone());
+                        } else {
+                            state.held_face.clear();
+                        }
                         let merged = if !state.capture_only && upper1 <= config.stale_ms {
                             merge_mouth_prediction(
                                 &filtered,
@@ -2801,6 +3284,8 @@ impl RuntimeInner {
                     if upper2 > config.stale_ms {
                         let kind = config.model_kind.clone();
                         state.tongue.clear();
+                        state.held_face.clear();
+                        state.pacer.reset();
                         state.model_reset_pending |= state.description["fonc_enabled"] != true;
                         prediction = invalid_prediction(&kind, &mut state.face_filter, "stale");
                     }
@@ -2813,12 +3298,24 @@ impl RuntimeInner {
                         }
                     }
                     let frame_pred = Value::Object(combined);
-                    state.prediction = frame_pred.clone();
+                    let has_log_writer = state.log_writer.is_some();
+                    let log_frame_pred = if has_log_writer {
+                        Some(frame_pred.clone())
+                    } else {
+                        None
+                    };
+                    state.prediction = frame_pred;
                     let out_sid = state.output_session_id;
                     let pv = state.model_version;
                     state.prediction_source = Some(pending.header.clone());
                     state.last_header = Some(pending.header.clone());
                     state.last_result_ns = published;
+                    if !state.capture_only {
+                        if state.output_times.len() >= 900 {
+                            state.output_times.pop_front();
+                        }
+                        state.output_times.push_back(published);
+                    }
                     if state.latencies.len() >= 2700 {
                         state.latencies.pop_front();
                     }
@@ -2834,9 +3331,20 @@ impl RuntimeInner {
                         Self::build_result_packet(&state, &pending.header, &prediction, upper2);
 
                     let min_interval_ns = 1e9 / (config.preview_fps.max(1) as f64);
-                    let due = state.last_preview_ns == 0
-                        || ((finished - state.last_preview_ns) as f64) >= min_interval_ns;
-                    (frame_pred, out_sid, pv, due, age2, upper2, published, udp_pkt)
+                    let due = self.preview_is_demanded(finished)
+                        && (state.last_preview_ns == 0
+                            || ((finished - state.last_preview_ns) as f64) >= min_interval_ns);
+                    (
+                        log_frame_pred,
+                        out_sid,
+                        pv,
+                        due,
+                        has_log_writer,
+                        age2,
+                        upper2,
+                        published,
+                        udp_pkt,
+                    )
                 };
                 self.send_udp_packet(udp_pkt);
 
@@ -2856,45 +3364,31 @@ impl RuntimeInner {
                         {
                             state.preview = Some(preview_bytes);
                             state.last_preview_ns = finished;
+                            state.counts.preview_encoded += 1;
                         }
                     }
                 }
 
-                let entry = json!({
-                    "payload_bytes": pending.header.payload_bytes,
-                    "flags": pending.header.flags,
-                    "session_id": pending.header.session_id,
-                    "source_seq": pending.header.source_seq,
-                    "sensor_ns": pending.header.sensor_ns,
-                    "vendor_ns": pending.header.vendor_ns,
-                    "copy_mono_ns": pending.header.copy_mono_ns,
-                    "encode_begin_ns": pending.header.encode_begin_ns,
-                    "encode_end_ns": pending.header.encode_end_ns,
-                    "emit_mono_ns": pending.header.emit_mono_ns,
-                    "eye0_sensor_ns": pending.header.eye0_sensor_ns,
-                    "eye1_sensor_ns": pending.header.eye1_sensor_ns,
-                    "mouth_sensor_ns": pending.header.mouth_sensor_ns,
-                    "raw_identity": pending.header.raw_identity,
-                    "width": pending.header.width,
-                    "height": pending.header.height,
-                    "raw_crc32": pending.header.raw_crc32,
-                    "quality": pending.header.quality,
-                    "received_pc_ns": pending.received_ns,
-                    "decode_begin_pc_ns": begin,
-                    "decoded_pc_ns": decoded,
-                    "inferred_pc_ns": finished,
-                    "published_pc_ns": published,
-                    "source_age_ms": if age.is_finite() { f64_to_json(age) } else { Value::Null },
-                    "source_age_upper_ms": if upper.is_finite() { f64_to_json(upper) } else { Value::Null },
-                    "output_session_id": output_session_id,
-                    "prediction": dataset_json_value(&frame_prediction),
-                });
-                {
-                    let mut state = self.state.lock().unwrap();
-                    if state.lifecycle == lifecycle {
-                        if let Some(ref mut writer) = state.log_writer {
-                            if let Ok(line) = serde_json::to_string(&entry) {
-                                let _ = writeln!(writer, "{line}");
+                if has_log_writer {
+                    if let Some(ref frame_pred) = frame_prediction {
+                        let entry = build_frame_log_entry(
+                            &pending.header,
+                            pending.received_ns,
+                            begin,
+                            decoded,
+                            finished,
+                            published,
+                            age,
+                            upper,
+                            output_session_id,
+                            frame_pred,
+                        );
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle == lifecycle {
+                            if let Some(ref mut writer) = state.log_writer {
+                                if let Ok(line) = serde_json::to_string(&entry) {
+                                    let _ = writeln!(writer, "{line}");
+                                }
                             }
                         }
                     }
@@ -2924,6 +3418,8 @@ impl RuntimeInner {
                         let kind = state.config.model_kind.clone();
                         let inv = invalid_prediction(&kind, &mut state.face_filter, "error");
                         state.prediction = inv.clone();
+                        state.held_face.clear();
+                        state.pacer.reset();
                         state.running = false;
                         state.connected = false;
                         state.mode = "idle".to_string();
@@ -2936,6 +3432,13 @@ impl RuntimeInner {
                         None
                     }
                 };
+                {
+                    if let Some(ref mut m) = *self.model.lock().unwrap() {
+                        m.reset_state();
+                        let _ = m.head_command_v2("cancel", None);
+                    }
+                    self.personal_collecting.store(false, Ordering::Relaxed);
+                }
                 self.send_udp_packet(err_pkt);
                 self.sync_psl_worker();
             }
@@ -2995,14 +3498,21 @@ impl RuntimeInner {
         };
 
         let mut metrics = state.counts.to_map();
+        let inference_hz = calc_hz(&state.inferred_times);
+        let output_fps = calc_hz(&state.output_times);
+        let predict_ms = latency_percentiles(&state.latencies, |l| l.predict_ms);
         metrics.insert(
             "received_hz".to_string(),
             json!(calc_hz(&state.received_times)),
         );
+        metrics.insert("inference_hz".to_string(), json!(inference_hz));
+        metrics.insert("inferred_fps".to_string(), json!(inference_hz));
+        metrics.insert("output_fps".to_string(), json!(output_fps));
         metrics.insert(
-            "inference_hz".to_string(),
-            json!(calc_hz(&state.inferred_times)),
+            "target_inference_fps".to_string(),
+            json!(state.config.inference_fps),
         );
+        metrics.insert("predict_ms".to_string(), predict_ms.clone());
         metrics.insert("source_age_ms".to_string(), json!(source_age_ms));
         metrics.insert("receive_age_ms".to_string(), json!(receive_age_ms));
         metrics.insert("source_fresh".to_string(), json!(source_fresh));
@@ -3024,7 +3534,7 @@ impl RuntimeInner {
             json!({
                 "source_copy_to_result_ms": latency_percentiles(&state.latencies, |l| l.source_copy_to_result_ms),
                 "decode_ms": latency_percentiles(&state.latencies, |l| l.decode_ms),
-                "predict_ms": latency_percentiles(&state.latencies, |l| l.predict_ms),
+                "predict_ms": predict_ms,
                 "queue_ms": latency_percentiles(&state.latencies, |l| l.queue_ms),
                 "pc_total_ms": latency_percentiles(&state.latencies, |l| l.pc_total_ms),
             }),
@@ -3040,6 +3550,17 @@ impl RuntimeInner {
 
         let engine = state.description.get("engine").cloned().unwrap_or(Value::Null);
         let device = state.description.get("device").cloned().unwrap_or(Value::Null);
+        let active_gpu_device_id = state
+            .description
+            .get("gpu_device_id")
+            .cloned()
+            .unwrap_or_else(|| json!(state.config.gpu_device_id));
+        let active_cpu_threads = state
+            .description
+            .get("cpu_threads")
+            .cloned()
+            .unwrap_or_else(|| json!(state.config.cpu_threads));
+        let gpu_adapters = self.gpu_adapters.lock().unwrap().clone();
 
         json!({
             "version": APP_VERSION,
@@ -3050,6 +3571,10 @@ impl RuntimeInner {
             "connected": state.connected,
             "engine": engine,
             "device": device,
+            "active_gpu_device_id": active_gpu_device_id,
+            "active_cpu_threads": active_cpu_threads,
+            "gpu_adapters": gpu_adapters,
+            "default_model_id": crate::default_model::default_model_id(),
             "model": state.description,
             "source": state.source.as_ref().map(|h| h.to_identity_json()),
             "prediction_source": state.prediction_source.as_ref().map(|h| h.to_identity_json()),
@@ -3138,6 +3663,21 @@ fn load_config_from_disk(
                         }
                     }
                     "device" => config.device = parse_string_field(value),
+                    "gpu_device_id" => {
+                        if let Ok(v) = parse_gpu_device_id(value) {
+                            config.gpu_device_id = v;
+                        }
+                    }
+                    "cpu_threads" => {
+                        if let Ok(v) = parse_cpu_threads(value) {
+                            config.cpu_threads = v;
+                        }
+                    }
+                    "inference_fps" => {
+                        if let Ok(v) = parse_inference_fps(value) {
+                            config.inference_fps = v;
+                        }
+                    }
                     "smoothing_ms" => {
                         if let Ok(v) = parse_nonnegative_f64(value, "smoothing_ms") {
                             config.smoothing_ms = v;
@@ -3333,6 +3873,8 @@ impl Runtime {
             source: None,
             prediction_source: None,
             face_filter,
+            held_face: HeldFaceCache::default(),
+            pacer: InferencePacer::default(),
             prediction: init_pred,
             model_key: None,
             description: json!({}),
@@ -3345,6 +3887,7 @@ impl Runtime {
             latencies: VecDeque::with_capacity(2700),
             received_times: VecDeque::with_capacity(900),
             inferred_times: VecDeque::with_capacity(900),
+            output_times: VecDeque::with_capacity(900),
             last_header: None,
             last_result_ns: 0,
             last_preview_ns: 0,
@@ -3372,13 +3915,18 @@ impl Runtime {
             input_stream: None,
         };
 
+        let data_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         let inner = Arc::new(RuntimeInner {
             config_path,
             run_root,
             record_input,
             script_root: Mutex::new(script_root),
             source_directory,
-            model_factory: model_factory.unwrap_or_else(default_model_factory),
+            model_factory: model_factory
+                .unwrap_or_else(|| default_model_factory_for_dir(data_dir)),
             config_write_lock: Mutex::new(()),
             state: Mutex::new(state),
             model: Mutex::new(None),
@@ -3404,6 +3952,10 @@ impl Runtime {
                 thread: None,
             }),
             training: TrainingRunner::new(),
+            window_visible: AtomicBool::new(true),
+            last_preview_request_ns: AtomicI64::new(0),
+            personal_collecting: AtomicBool::new(false),
+            gpu_adapters: Mutex::new(enumerate_gpu_adapters()),
         });
 
         *inner_weak_holder.lock().unwrap() = Some(Arc::downgrade(&inner));
@@ -3412,15 +3964,61 @@ impl Runtime {
 
     pub fn head_command(&self, action: &str, step: usize) -> Result<usize, String> {
         let mut model_guard = self.inner.model.lock().unwrap();
-        let model = model_guard.as_mut().ok_or("Start the v24a model first")?;
+        let model = model_guard
+            .as_mut()
+            .ok_or("Start a FONC-enabled whole-mouth model first")?;
         let count = model.head_command(action, step)?;
+        self.inner
+            .personal_collecting
+            .store(model.is_personal_collecting(), Ordering::Relaxed);
         if matches!(action, "finish" | "reset") {
             let desc = model.describe();
             drop(model_guard);
             let mut state = self.inner.state.lock().unwrap();
             state.description = desc;
+            state.held_face.clear();
         }
         Ok(count)
+    }
+
+    pub fn head_command_v2(&self, action: &str, target: Option<&str>) -> Result<Value, String> {
+        let mut model_guard = self.inner.model.lock().unwrap();
+        let model = model_guard
+            .as_mut()
+            .ok_or("Start a FONC-enabled whole-mouth model first")?;
+        let result = model.head_command_v2(action, target)?;
+        self.inner
+            .personal_collecting
+            .store(model.is_personal_collecting(), Ordering::Relaxed);
+        if matches!(action, "finish" | "finish_plan" | "reset" | "reset_group") {
+            let desc = model.describe();
+            drop(model_guard);
+            let mut state = self.inner.state.lock().unwrap();
+            state.description = desc;
+            state.held_face.clear();
+        }
+        Ok(result)
+    }
+
+    pub fn refresh_gpu_adapters(&self) -> Vec<GpuAdapterInfo> {
+        let adapters = enumerate_gpu_adapters();
+        *self.inner.gpu_adapters.lock().unwrap() = adapters.clone();
+        adapters
+    }
+
+    pub fn set_window_visible(&self, visible: bool) {
+        self.inner.window_visible.store(visible, Ordering::Relaxed);
+        if !visible {
+            self.inner
+                .last_preview_request_ns
+                .store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_preview_requested(&self) {
+        self.inner
+            .last_preview_request_ns
+            .store(wire::monotonic_ns(), Ordering::Relaxed);
     }
     pub fn config_path(&self) -> &Path {
         &self.inner.config_path
@@ -3509,7 +4107,7 @@ impl Runtime {
             None
         };
 
-        let (result_cfg, sync_psl, new_model_path) = {
+        let (result_cfg, sync_psl, new_model_path, drop_cached_model) = {
             let mut state = self.inner.state.lock().unwrap();
             let mut committed = updated_cfg;
             if needs_stop {
@@ -3517,12 +4115,35 @@ impl Runtime {
             } else {
                 committed.enabled = committed.enabled && state.running;
             }
+            let model_cfg_changed = committed.model_path != state.config.model_path
+                || committed.model_kind != state.config.model_kind
+                || committed.device != state.config.device
+                || committed.gpu_device_id != state.config.gpu_device_id
+                || committed.cpu_threads != state.config.cpu_threads;
+            let drop_cached_model = !state.running && model_cfg_changed;
+            if drop_cached_model {
+                state.model_key = None;
+                state.description = json!({});
+            }
+            let filter_changed = committed.filter_enabled != state.config.filter_enabled
+                || (committed.filter_min_cutoff - state.config.filter_min_cutoff).abs() > 1e-9
+                || (committed.filter_beta - state.config.filter_beta).abs() > 1e-9
+                || (committed.filter_d_cutoff - state.config.filter_d_cutoff).abs() > 1e-9
+                || (committed.smoothing_ms - state.config.smoothing_ms).abs() > 1e-9;
+            if filter_changed {
+                state.held_face.clear();
+            }
             let sync_psl = committed.enabled && state.running;
             let mp = committed.model_path.clone();
             state.config = committed.clone();
             state.udp_target = resolved_udp_target;
-            (committed, sync_psl, mp)
+            (committed, sync_psl, mp, drop_cached_model)
         };
+
+        if drop_cached_model {
+            *self.inner.model.lock().unwrap() = None;
+            self.inner.personal_collecting.store(false, Ordering::Relaxed);
+        }
 
         self.inner.personal.set_checkpoint(&new_model_path);
 
@@ -3551,6 +4172,8 @@ impl Runtime {
             checkpoint.clone(),
             config.device.clone(),
             config.model_kind.clone(),
+            config.gpu_device_id,
+            config.cpu_threads,
         );
         let need_load = {
             let state = self.inner.state.lock().unwrap();
@@ -3570,10 +4193,9 @@ impl Runtime {
                     "standard_checkpoint".to_string(),
                     json!(config.model_path),
                 );
-                obj.insert(
-                    "personal_head".to_string(),
-                    json!(config.model_kind == "segmentation" && personal_head.is_some()),
-                );
+                if config.model_kind == "segmentation" {
+                    obj.insert("personal_head".to_string(), json!(personal_head.is_some()));
+                }
             }
             {
                 *self.inner.model.lock().unwrap() = Some(loaded);
@@ -3707,31 +4329,43 @@ impl Runtime {
             None
         };
 
-        let seq = RUN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let run_dir = self
-            .inner
-            .run_root
-            .join(format!("{}-{seq}", unix_time_ns()));
-        fs::create_dir_all(&run_dir).map_err(|e| format!("Failed to create run directory: {e}"))?;
-        let log_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(run_dir.join("frames.jsonl"))
-            .map_err(|e| format!("Failed to create frames.jsonl: {e}"))?;
-        let clock_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(run_dir.join("clock.jsonl"))
-            .map_err(|e| format!("Failed to create clock.jsonl: {e}"))?;
-        let input_stream = if self.inner.record_input && actual_mode == "live" {
-            let f = OpenOptions::new()
+        let enable_run_logs = self.inner.record_input
+            || std::env::var("PICOET_LOG_FRAMES").is_ok_and(|v| v == "1");
+        let (run_dir, log_writer, clock_file, input_stream) = if enable_run_logs {
+            let seq = RUN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = self
+                .inner
+                .run_root
+                .join(format!("{}-{seq}", unix_time_ns()));
+            fs::create_dir_all(&dir).map_err(|e| format!("Failed to create run directory: {e}"))?;
+            let log_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(run_dir.join("input.ptj"))
-                .map_err(|e| format!("Failed to create input.ptj: {e}"))?;
-            Some(BufWriter::with_capacity(262_144, f))
+                .open(dir.join("frames.jsonl"))
+                .map_err(|e| format!("Failed to create frames.jsonl: {e}"))?;
+            let clock_f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join("clock.jsonl"))
+                .map_err(|e| format!("Failed to create clock.jsonl: {e}"))?;
+            let inp = if self.inner.record_input && actual_mode == "live" {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join("input.ptj"))
+                    .map_err(|e| format!("Failed to create input.ptj: {e}"))?;
+                Some(BufWriter::with_capacity(262_144, f))
+            } else {
+                None
+            };
+            (
+                Some(dir),
+                Some(BufWriter::with_capacity(65_536, log_file)),
+                Some(clock_f),
+                inp,
+            )
         } else {
-            None
+            (None, None, None, None)
         };
 
         let resolved_udp_target = {
@@ -3785,12 +4419,15 @@ impl Runtime {
                 state.prediction = invalid_prediction(&kind, &mut state.face_filter, "waiting");
                 state.order = SourceOrder::new();
                 state.tongue.clear();
+                state.held_face.clear();
+                state.pacer.reset();
                 state.preview = None;
                 state.clock = None;
                 state.clock_domain = None;
                 state.latencies.clear();
                 state.received_times.clear();
                 state.inferred_times.clear();
+                state.output_times.clear();
                 state.last_header = None;
                 state.latest_stock = None;
                 state.record_wants_stock = false;
@@ -3802,9 +4439,9 @@ impl Runtime {
                 state.last_result_ns = 0;
                 state.last_preview_ns = 0;
                 state.counts = MetricsCounts::default();
-                state.run_dir = Some(run_dir.clone());
-                state.log_writer = Some(BufWriter::with_capacity(65_536, log_file));
-                state.clock_log = Some(clock_file);
+                state.run_dir = run_dir.clone();
+                state.log_writer = log_writer;
+                state.clock_log = clock_file;
                 state.input_stream = input_stream;
                 state.replay = ReplayState {
                     active: actual_mode == "replay",
@@ -3819,9 +4456,11 @@ impl Runtime {
                 (session_lifecycle, session_stop, state.config.clone())
             };
 
-            let cfg_json =
-                serde_json::to_string_pretty(&cfg_snapshot).map_err(|e| e.to_string())?;
-            let _ = fs::write(run_dir.join("config.json"), cfg_json);
+            if let Some(ref dir) = run_dir {
+                let cfg_json =
+                    serde_json::to_string_pretty(&cfg_snapshot).map_err(|e| e.to_string())?;
+                let _ = fs::write(dir.join("config.json"), cfg_json);
+            }
 
             let mut spawned = Vec::with_capacity(3);
             let spawn_res: Result<(), String> = (|| {
@@ -4168,7 +4807,9 @@ impl Runtime {
         {
             if let Some(ref mut m) = *self.inner.model.lock().unwrap() {
                 m.reset_state();
+                let _ = m.head_command_v2("cancel", None);
             }
+            self.inner.personal_collecting.store(false, Ordering::Relaxed);
         }
 
         let summary_dir = {
@@ -4192,12 +4833,17 @@ impl Runtime {
                 let kind = state.config.model_kind.clone();
                 state.prediction = invalid_prediction(&kind, &mut state.face_filter, "stopped");
                 state.tongue.clear();
+                state.held_face.clear();
+                state.pacer.reset();
                 state.preview = None;
                 state.run_dir.clone()
             } else {
                 None
             }
         };
+        self.inner
+            .personal_collecting
+            .store(false, Ordering::Relaxed);
 
         if let Some(dir) = summary_dir {
             let summary = self.status();
@@ -4218,6 +4864,7 @@ impl Runtime {
     }
 
     pub fn preview_jpeg(&self) -> Option<Vec<u8>> {
+        self.mark_preview_requested();
         self.inner.state.lock().unwrap().preview.clone()
     }
 
@@ -4763,7 +5410,7 @@ mod tests {
             dir.path().join("config.json"),
             Some(factory),
             Some(dir.path().join("runs")),
-            false,
+            true,
         );
 
         rt.configure(json!({
@@ -4894,6 +5541,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        // Simulate active UI preview polling so on-demand preview encoding runs during replay.
+        let _ = rt.preview_jpeg();
 
         wait_for(
             || {
@@ -5191,5 +5840,675 @@ mod tests {
         rt.configure(json!({"model_kind": "mouthlink"})).unwrap();
         let err = rt.personalize("restore", false).unwrap_err();
         assert!(err.contains("MouthLink"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inference_fps_gpu_device_id_and_cpu_threads_config_validation_and_live_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let rt = Runtime::new(cfg_path.clone());
+
+        let defaults = rt.config();
+        assert_eq!(defaults.inference_fps, 45);
+        assert_eq!(defaults.gpu_device_id, -1);
+        assert_eq!(defaults.cpu_threads, 0);
+
+        // Valid presets & boundaries
+        for fps in [0u32, 15, 30, 45, 60, 90] {
+            let updated = rt.configure(json!({ "inference_fps": fps })).unwrap();
+            assert_eq!(updated.inference_fps, fps);
+        }
+        // Invalid inference_fps values
+        for bad in [json!(1), json!(14), json!(91), json!(-1), json!(true), json!(45.5)] {
+            assert!(
+                rt.configure(json!({ "inference_fps": bad })).is_err(),
+                "expected error for inference_fps={bad}"
+            );
+        }
+
+        // Valid & invalid gpu_device_id / cpu_threads
+        assert_eq!(
+            rt.configure(json!({ "gpu_device_id": -1, "cpu_threads": 4 }))
+                .unwrap()
+                .gpu_device_id,
+            -1
+        );
+        assert!(rt.configure(json!({ "gpu_device_id": -2 })).is_err());
+        assert!(rt.configure(json!({ "gpu_device_id": 64 })).is_err());
+        assert!(rt.configure(json!({ "cpu_threads": -1 })).is_err());
+        assert!(rt.configure(json!({ "cpu_threads": 33 })).is_err());
+
+        // Disk reload round-trip
+        rt.configure(json!({
+            "inference_fps": 30,
+            "gpu_device_id": 1,
+            "cpu_threads": 3,
+        }))
+        .unwrap();
+        let rt2 = Runtime::new(cfg_path);
+        let reloaded = rt2.config();
+        assert_eq!(reloaded.inference_fps, 30);
+        assert_eq!(reloaded.gpu_device_id, 1);
+        assert_eq!(reloaded.cpu_threads, 3);
+
+        // inference_fps is live-updatable (NOT a restart key), while gpu_device_id & cpu_threads ARE restart keys
+        let base = RuntimeConfig::default();
+        let mut live_only = base.clone();
+        live_only.inference_fps = 60;
+        assert!(!base.restart_key_differs(&live_only));
+
+        let mut gpu_changed = base.clone();
+        gpu_changed.gpu_device_id = 1;
+        assert!(base.restart_key_differs(&gpu_changed));
+
+        let mut cpu_changed = base.clone();
+        cpu_changed.cpu_threads = 4;
+        assert!(base.restart_key_differs(&cpu_changed));
+    }
+
+    #[test]
+    fn inference_pacer_hits_exact_target_rates_under_90hz_camera_jitter() {
+        // 90 Hz camera stream with alternating +/- 0.8 ms sensor jitter over 90 frames (1 second).
+        let run_rate = |target_fps: u32| -> usize {
+            let mut pacer = InferencePacer::default();
+            let mut inferred = 0usize;
+            for i in 0..90u64 {
+                let jitter: i64 = match i % 4 {
+                    1 => 800_000,
+                    2 => -800_000,
+                    3 => 400_000,
+                    _ => 0,
+                };
+                let t_ns = (1_000_000_000i64 + (i as i64) * 11_111_111 + jitter) as u64;
+                if pacer.should_infer(1, t_ns, target_fps, 350.0, false) {
+                    inferred += 1;
+                }
+            }
+            inferred
+        };
+
+        assert_eq!(run_rate(0), 90);
+        assert_eq!(run_rate(90), 90);
+        assert!((44..=46).contains(&run_rate(45)), "got {}", run_rate(45));
+        assert!((59..=61).contains(&run_rate(60)), "got {}", run_rate(60));
+        assert!((29..=31).contains(&run_rate(30)), "got {}", run_rate(30));
+    }
+
+    #[test]
+    fn held_face_cache_reuses_exact_keyframe_and_respects_session_and_stale() {
+        let jaw_i = channel_index("JawOpen").unwrap();
+        let mask = 1u64 << jaw_i;
+        let mut arr = vec![0.0f64; 50];
+        arr[jaw_i] = 0.65;
+        let filtered = json!({
+            "values": arr,
+            "channels": { "JawOpen": 0.65 },
+            "valid_mask": mask,
+            "fresh": true,
+            "state": "valid",
+        });
+        let make_hdr = |seq: u64, session: u64, t_ns: u64| -> FrameHeader {
+            let mut h = make_header(seq, session, RAW, 160_000);
+            h.mouth_sensor_ns = t_ns;
+            h.sensor_ns = t_ns;
+            h
+        };
+
+        let mut cache = HeldFaceCache::default();
+        let base_ns = 10_000_000_000u64;
+        assert!(!cache.can_reuse(&make_hdr(1, 10, base_ns), 350.0));
+
+        cache.store(&make_hdr(1, 10, base_ns), json!({"k": 1}), filtered.clone());
+        let (meta, reused) = cache
+            .reuse(&make_hdr(2, 10, base_ns + 11_111_111), 350.0)
+            .expect("within stale window in same session");
+        assert_eq!(meta["k"], 1);
+        assert_eq!(reused["values"][jaw_i].as_f64().unwrap(), 0.65);
+
+        // Different session or expired age cannot reuse cached prediction.
+        assert!(cache
+            .reuse(&make_hdr(3, 11, base_ns + 22_222_222), 350.0)
+            .is_none());
+        assert!(cache
+            .reuse(&make_hdr(3, 10, base_ns + 400_000_000), 350.0)
+            .is_none());
+    }
+
+    #[test]
+    fn runtime_45fps_skips_decode_interpolates_90hz_merges_stock_and_records_all() {
+        let jaw_i = channel_index("JawOpen").unwrap();
+        let tongue_i = channel_index("TongueOut").unwrap();
+        let mask = (1u64 << jaw_i) | (1u64 << tongue_i);
+        let predict_calls = Arc::new(AtomicU64::new(0));
+        let calls_clone = Arc::clone(&predict_calls);
+
+        struct CountingFaceModel {
+            valid_mask: u64,
+            jaw_i: usize,
+            tongue_i: usize,
+            calls: Arc<AtomicU64>,
+        }
+        impl MouthModel for CountingFaceModel {
+            fn model_kind(&self) -> &'static str {
+                "face50"
+            }
+            fn describe(&self) -> Value {
+                let trained: Vec<&str> = CHANNELS
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| (self.valid_mask & (1u64 << i)) != 0)
+                    .map(|(_, &name)| name)
+                    .collect();
+                json!({
+                    "engine": "mock",
+                    "device": "cpu",
+                    "gpu_device_id": 0,
+                    "cpu_threads": 2,
+                    "model_kind": "face50",
+                    "schema": SCHEMA,
+                    "channels": CHANNELS.as_slice(),
+                    "trained_channels": trained,
+                    "validated_channels": trained,
+                    "output_channels": trained,
+                    "valid_mask": self.valid_mask.to_string(),
+                })
+            }
+            fn predict(&mut self, _gray400: &[u8], _ctx: PredictContext) -> Result<ModelOutput, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut values = [0.0f32; 50];
+                values[self.jaw_i] = 0.2;
+                // Ramp tongue_out across real inferred keyframes
+                values[self.tongue_i] = ((n as f32) * 0.1).min(0.9);
+                let mut ch = BTreeMap::new();
+                ch.insert("JawOpen".to_string(), values[self.jaw_i]);
+                ch.insert("TongueOut".to_string(), values[self.tongue_i]);
+                Ok(ModelOutput::Face50(FacePrediction {
+                    redon_trigger: false,
+                    values,
+                    channels: ch,
+                    valid_mask: self.valid_mask,
+                    schema: SCHEMA,
+                    timing_ms: TimingMs::default(),
+                }))
+            }
+            fn reset_state(&mut self) {}
+            fn is_temporal(&self) -> bool {
+                false
+            }
+        }
+
+        let udp_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_rx.local_addr().unwrap().port();
+        udp_rx
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let factory: ModelFactory = Arc::new(move |_| {
+            Ok(Box::new(CountingFaceModel {
+                valid_mask: mask,
+                jaw_i,
+                tongue_i,
+                calls: Arc::clone(&calls_clone),
+            }))
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::with_options(
+            dir.path().join("config.json"),
+            Some(factory),
+            Some(dir.path().join("runs")),
+            false,
+        );
+        rt.configure(json!({
+            "model_path": "fake.onnx",
+            "mouth_mode": "curated",
+            "inference_fps": 45,
+            "filter_enabled": true,
+            "output_enabled": true,
+            "output_host": "127.0.0.1",
+            "output_port": udp_port,
+        }))
+        .unwrap();
+
+        // Prepare model and start a 1-frame replay to spin up inference_loop cleanly,
+        // then publish 20 deterministic 90 Hz frames with fresh native stock updates.
+        rt.prepare().unwrap();
+        let npz_path = dir.path().join("one.npz");
+        write_test_replay_npz(&npz_path, 1);
+        rt.configure(json!({
+            "replay_path": npz_path.to_string_lossy(),
+        }))
+        .unwrap();
+        rt.start(StartRequest {
+            mode: Some("replay".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for(
+            || rt.status()["replay"]["finished"] == true && rt.status()["metrics"]["inferred"].as_u64().unwrap_or(0) >= 1,
+            Duration::from_secs(5),
+        );
+
+        // Now feed 20 deterministic 90 Hz frames (11.11ms mouth_sensor_ns spacing) in a fresh session
+        // and update fresh native `stock` JawOpen on every frame so we verify stock stays true 90 Hz
+        // even on skipped/interpolated frames!
+        let (lifecycle, stop_flag) = {
+            let st = rt.inner.state.lock().unwrap();
+            (st.lifecycle, Arc::clone(&st.stop_flag))
+        };
+        let raw_payload = vec![120u8; 400 * 400];
+        let base_sensor_ns = 50_000_000_000u64;
+        let session_id = 99_001u64;
+        let before_inferred = rt.status()["metrics"]["inferred"].as_u64().unwrap();
+        let before_interp = rt.status()["metrics"]["held_frames"].as_u64().unwrap();
+
+        for i in 0..20u64 {
+            let now_ns = wire::monotonic_ns();
+            let stock_jaw = 0.05 + (i as f32) * 0.04;
+            {
+                let mut st = rt.inner.state.lock().unwrap();
+                let mut final33 = [0.0f32; 33];
+                final33[jaw_i] = stock_jaw;
+                st.latest_stock = Some((
+                    StockRecord {
+                        capture_session_id: session_id,
+                        service_generation: 1,
+                        source_seq: i + 1,
+                        mouth_sensor_ns: base_sensor_ns + i * 11_111_111,
+                        stock_input_ns: base_sensor_ns + i * 11_111_111,
+                        vendor_ns: base_sensor_ns + i * 11_111_111,
+                        raw_identity: i + 1,
+                        produced_mono_ns: now_ns.max(0) as u64,
+                        label_seq: i + 1,
+                        classification: 1,
+                        raw33: final33,
+                        instant33: final33,
+                        final33,
+                        quality2: [1.0, 1.0],
+                        instant_preclamp33: final33,
+                        valid: true,
+                        association_valid: true,
+                        warmup: false,
+                    },
+                    now_ns,
+                ));
+            }
+            let mut hdr = make_header(i + 1, session_id, RAW, raw_payload.len() as u32);
+            hdr.mouth_sensor_ns = base_sensor_ns + i * 11_111_111;
+            hdr.sensor_ns = hdr.mouth_sensor_ns;
+            hdr.copy_mono_ns = now_ns.max(0) as u64;
+            assert!(rt
+                .inner
+                .publish(lifecycle, &stop_flag, hdr, raw_payload.clone(), now_ns));
+            // Wait for inference_loop to process this frame before publishing the next.
+            wait_for(
+                || {
+                    let st = rt.inner.state.lock().unwrap();
+                    st.pending.is_none()
+                        && st.last_header.as_ref().map(|h| h.source_seq) == Some(i + 1)
+                },
+                Duration::from_secs(2),
+            );
+            // Verify fresh 90 Hz native JawOpen stock value was merged immediately on EVERY frame
+            // (including skipped/interpolated frames!).
+            let pred_jaw = rt.status()["prediction"]["values"][jaw_i]
+                .as_f64()
+                .unwrap();
+            assert!(
+                (pred_jaw - stock_jaw as f64).abs() < 1e-4,
+                "Frame {i}: native stock JawOpen must stay true 90Hz without interpolation lag (got {pred_jaw}, expected {stock_jaw})"
+            );
+        }
+
+        let st = rt.status();
+        let delta_inferred = st["metrics"]["inferred"].as_u64().unwrap() - before_inferred;
+        let delta_interp = st["metrics"]["held_frames"].as_u64().unwrap() - before_interp;
+        assert_eq!(delta_inferred + delta_interp, 20);
+        assert!(
+            (9..=11).contains(&delta_inferred),
+            "Expected ~10/20 frames inferred at 45fps on 90Hz stream, got {delta_inferred}"
+        );
+        assert!(
+            (9..=11).contains(&delta_interp),
+            "Expected ~10/20 frames interpolated at 45fps on 90Hz stream, got {delta_interp}"
+        );
+        assert!(st["metrics"].get("inferred_fps").is_some());
+        assert!(st["metrics"].get("output_fps").is_some());
+        assert!(st["metrics"].get("predict_ms").is_some());
+        assert!(st.get("gpu_adapters").is_some());
+        assert_eq!(st["active_cpu_threads"], 2);
+        assert_eq!(st["active_gpu_device_id"], 0);
+
+        // Drain UDP packets and verify we received MFR1 packets for BOTH inferred and interpolated frames.
+        let mut udp_count = 0usize;
+        let mut buf = [0u8; FACE_RESULT_BYTES];
+        while let Ok((n, _)) = udp_rx.recv_from(&mut buf) {
+            if n == FACE_RESULT_BYTES {
+                let pkt = unpack_face_result_packet(&buf).unwrap();
+                assert!(pkt.values[tongue_i].is_finite());
+                assert!((0.0..=1.0).contains(&pkt.values[tongue_i]));
+                if pkt.state == 0 {
+                    udp_count += 1;
+                }
+            }
+        }
+        assert!(
+            udp_count as u64 >= 20,
+            "Expected MFR1 UDP output on all 20 frames (both inferred & interpolated), got {udp_count}"
+        );
+        rt.stop(false).unwrap();
+
+        // Also verify publish() ALWAYS enqueues every frame to record_queue regardless of inference_fps.
+        let rec_server = FakeHeadsetServer::start(8081, 2, None);
+        rt.configure(json!({
+            "headset_host": "127.0.0.1",
+            "headset_port": rec_server.port,
+            "inference_fps": 30,
+        }))
+        .unwrap();
+        rt.start(StartRequest {
+            mode: Some("live".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for(|| rt.is_connected(), Duration::from_secs(4));
+        rt.recording(
+            "begin",
+            RecordingActionOptions {
+                person_id: "p_skip".into(),
+                confirmed: true,
+                guide: false,
+                stage: "raw_only".into(),
+                receive_results: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        wait_for(
+            || {
+                let s = rt.status();
+                s["metrics"]["held_frames"].as_u64().unwrap_or(0) >= 3
+                    && s["recording"]["images"].as_u64().unwrap_or(0) >= 5
+            },
+            Duration::from_secs(5),
+        );
+        let rec_end = rt
+            .recording("stop", RecordingActionOptions::default())
+            .unwrap();
+        let written = rec_end["images"].as_u64().unwrap_or(0);
+        assert!(written >= 5, "Recording must capture frames even while inference skips");
+        rt.stop(false).unwrap();
+    }
+
+    #[test]
+    fn preview_encoding_skipped_when_idle_or_hidden_and_resumes_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let npz_path = dir.path().join("idle_preview.npz");
+        write_test_replay_npz(&npz_path, 12);
+
+        let jaw_i = channel_index("JawOpen").unwrap();
+        let mut model_vals = [0.0f32; 50];
+        model_vals[jaw_i] = 0.4;
+        let mask = 1u64 << jaw_i;
+        let factory: ModelFactory =
+            Arc::new(move |_| Ok(Box::new(FakeFaceModel::new(model_vals, mask))));
+
+        let rt = Runtime::with_options(
+            dir.path().join("config.json"),
+            Some(factory),
+            Some(dir.path().join("runs")),
+            false,
+        );
+        rt.configure(json!({
+            "model_path": "fake.onnx",
+            "mouth_mode": "model_only",
+            "replay_path": npz_path.to_string_lossy(),
+            "inference_fps": 0,
+            "preview_fps": 30,
+        }))
+        .unwrap();
+
+        // Run replay WITHOUT ever requesting a preview frame.
+        rt.start(StartRequest {
+            mode: Some("replay".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for(
+            || rt.status()["replay"]["finished"] == true,
+            Duration::from_secs(5),
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            rt.status()["metrics"]["preview_encoded"].as_u64().unwrap(),
+            0,
+            "Preview JPEG encoding must be completely skipped when nobody requested a preview"
+        );
+        rt.stop(false).unwrap();
+
+        // Verify TTL and window hide gating directly.
+        rt.mark_preview_requested();
+        let now = wire::monotonic_ns();
+        assert!(rt.inner.preview_is_demanded(now));
+        assert!(!rt.inner.preview_is_demanded(now + PREVIEW_DEMAND_TTL_NS + 1));
+
+        rt.set_window_visible(false);
+        assert!(!rt.inner.preview_is_demanded(now));
+        rt.set_window_visible(true);
+        rt.mark_preview_requested();
+        assert!(rt.inner.preview_is_demanded(wire::monotonic_ns()));
+    }
+
+    #[test]
+    fn log_json_skipped_when_no_log_writer_and_personal_collecting_bypasses_skipping() {
+        let collecting = Arc::new(AtomicBool::new(true));
+        let collecting_clone = Arc::clone(&collecting);
+        let jaw_i = channel_index("JawOpen").unwrap();
+        let mask = 1u64 << jaw_i;
+
+        struct CollectingMock {
+            collecting: Arc<AtomicBool>,
+            mask: u64,
+            jaw_i: usize,
+        }
+        impl MouthModel for CollectingMock {
+            fn is_personal_collecting(&self) -> bool {
+                self.collecting.load(Ordering::Relaxed)
+            }
+            fn model_kind(&self) -> &'static str {
+                "face50"
+            }
+            fn describe(&self) -> Value {
+                json!({
+                    "engine": "mock",
+                    "device": "cpu",
+                    "model_kind": "face50",
+                    "schema": SCHEMA,
+                    "channels": CHANNELS.as_slice(),
+                    "trained_channels": ["JawOpen"],
+                    "validated_channels": ["JawOpen"],
+                    "output_channels": ["JawOpen"],
+                    "valid_mask": self.mask.to_string(),
+                })
+            }
+            fn predict(&mut self, _gray400: &[u8], _ctx: PredictContext) -> Result<ModelOutput, String> {
+                let mut values = [0.0f32; 50];
+                values[self.jaw_i] = 0.5;
+                let mut ch = BTreeMap::new();
+                ch.insert("JawOpen".to_string(), 0.5f32);
+                Ok(ModelOutput::Face50(FacePrediction {
+                    redon_trigger: false,
+                    values,
+                    channels: ch,
+                    valid_mask: self.mask,
+                    schema: SCHEMA,
+                    timing_ms: TimingMs::default(),
+                }))
+            }
+            fn reset_state(&mut self) {}
+            fn is_temporal(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let npz_path = dir.path().join("collect.npz");
+        write_test_replay_npz(&npz_path, 1);
+
+        let factory: ModelFactory = Arc::new(move |_| {
+            Ok(Box::new(CollectingMock {
+                collecting: Arc::clone(&collecting_clone),
+                mask,
+                jaw_i,
+            }))
+        });
+
+        let rt = Runtime::with_options(
+            dir.path().join("config.json"),
+            Some(factory),
+            Some(dir.path().join("runs")),
+            false,
+        );
+        rt.configure(json!({
+            "model_path": "fake.onnx",
+            "mouth_mode": "model_only",
+            "replay_path": npz_path.to_string_lossy(),
+            "inference_fps": 30,
+        }))
+        .unwrap();
+
+        // Mark personal_collecting active before replay starts.
+        rt.inner.personal_collecting.store(true, Ordering::Relaxed);
+        rt.start(StartRequest {
+            mode: Some("replay".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for(
+            || rt.status()["replay"]["finished"] == true,
+            Duration::from_secs(5),
+        );
+        // Normal default runs (record_input=false) must not create run_dir/frames.jsonl/clock.jsonl.
+        let (lifecycle, stop_flag) = {
+            let st = rt.inner.state.lock().unwrap();
+            assert!(
+                st.run_dir.is_none() && st.log_writer.is_none(),
+                "Default live/replay runs must not create run_dir or log_writer"
+            );
+            (st.lifecycle, Arc::clone(&st.stop_flag))
+        };
+        let inferred_before = rt.status()["metrics"]["inferred"].as_u64().unwrap();
+        let raw_payload = vec![100u8; 400 * 400];
+        let session_id = 77_001u64;
+        for i in 0..10u64 {
+            let now_ns = wire::monotonic_ns();
+            let mut hdr = make_header(i + 1, session_id, RAW, raw_payload.len() as u32);
+            hdr.mouth_sensor_ns = 60_000_000_000 + i * 11_111_111;
+            hdr.sensor_ns = hdr.mouth_sensor_ns;
+            hdr.copy_mono_ns = now_ns.max(0) as u64;
+            rt.inner
+                .publish(lifecycle, &stop_flag, hdr, raw_payload.clone(), now_ns);
+            wait_for(
+                || {
+                    let st = rt.inner.state.lock().unwrap();
+                    st.pending.is_none()
+                        && st.last_header.as_ref().map(|h| h.source_seq) == Some(i + 1)
+                },
+                Duration::from_secs(2),
+            );
+        }
+
+        let st = rt.status();
+        assert_eq!(
+            st["metrics"]["held_frames"].as_u64().unwrap(),
+            0,
+            "Personal head calibration collecting must bypass frame skipping"
+        );
+        assert_eq!(
+            st["metrics"]["inferred"].as_u64().unwrap() - inferred_before,
+            10
+        );
+        assert!(
+            !dir.path().join("runs").exists(),
+            "No runs directory should be created when logging is disabled"
+        );
+        rt.stop(false).unwrap();
+    }
+
+    #[test]
+    fn hot_path_micro_benchmark_measures_decode_preview_log_and_interp_cost() {
+        let gray = vec![128u8; 400 * 400];
+        let jpeg = encode_gray_jpeg(&gray, 95).unwrap();
+        let hdr = make_header(1, 1, JPEG, jpeg.len() as u32);
+        let iters = 20u32;
+
+        // 1. JPEG decode cost (skipped on interpolated frames)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let dec = decode_frame_gray400(&hdr, &jpeg).unwrap();
+            assert_eq!(dec.len(), 400 * 400);
+        }
+        let decode_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 2. Preview JPEG encode cost (skipped when idle/hidden)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let prev = build_preview_jpeg(&gray, "face50", None).unwrap();
+            assert!(!prev.is_empty());
+        }
+        let preview_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 3. Per-frame log JSON construction cost (skipped when log_writer is None)
+        let mut pred_vals = vec![0.25f64; 50];
+        pred_vals[0] = 0.5;
+        let sample_pred = json!({
+            "values": pred_vals,
+            "valid_mask": (1u64 << 50) - 1,
+            "fresh": true,
+            "state": "valid",
+        });
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let entry = build_frame_log_entry(&hdr, 1, 2, 3, 4, 5, 1.0, 2.0, 99, &sample_pred);
+            let line = serde_json::to_string(&entry).unwrap();
+            assert!(!line.is_empty());
+        }
+        let log_json_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 4. HeldFaceCache skipped-frame reuse cost
+        let mut cache = HeldFaceCache::default();
+        let mut h0 = hdr.clone();
+        h0.mouth_sensor_ns = 1_000_000_000;
+        cache.store(&h0, json!({}), sample_pred.clone());
+        let t0 = Instant::now();
+        for i in 1..=iters {
+            let mut hi = hdr.clone();
+            hi.mouth_sensor_ns = 1_000_000_000 + (i as u64) * 11_111_111;
+            let res = cache.reuse(&hi, 350.0).unwrap();
+            assert!(res.1["values"][0].as_f64().unwrap().is_finite());
+        }
+        let interp_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 5. prepare_input (allocating) vs prepare_input_into (pre-allocated buffer)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let x = crate::face_model::prepare_input(&gray, 400, 400).unwrap();
+            assert_eq!(x.len(), 160_000);
+        }
+        let prep_alloc_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let mut reused = vec![0.0f32; 400 * 400];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            crate::face_model::prepare_input_into(&gray, 400, 400, &mut reused).unwrap();
+        }
+        let prep_reuse_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        println!(
+            "MICROBENCH (debug): decode={decode_us:.1}us, preview_encode={preview_us:.1}us, \
+             log_json={log_json_us:.1}us, interp_step={interp_us:.1}us, \
+             prep_alloc={prep_alloc_us:.1}us, prep_reuse={prep_reuse_us:.1}us"
+        );
+        assert!(interp_us < decode_us);
     }
 }

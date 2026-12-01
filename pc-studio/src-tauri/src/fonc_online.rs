@@ -235,7 +235,12 @@ impl NearFieldOcclusionGate {
             for i in 0..2500 {
                 l1 += (b50[i] - prev[i]).abs();
             }
-            let rm = l1 * 0.0004;
+            let dt_scale = if raw_dt_s > 0.0 {
+                (raw_dt_s * 90.0).clamp(0.5, 6.0)
+            } else {
+                1.0
+            };
+            let rm = (l1 * 0.0004) / dt_scale;
             (rm, rm / std_v.max(15.0))
         } else {
             (0.0, 0.0)
@@ -404,7 +409,8 @@ impl OnlineFoncState {
         let d = meta.embedding_dim;
         if !meta.enabled
             || meta.schema != "pico-mouth50-fonc-v1"
-            || d != 512
+            || d == 0
+            || d > 4096
             || meta
                 .cosine_head
                 .as_ref()
@@ -670,8 +676,9 @@ impl OnlineFoncState {
         self.prev_b50 = Some(*b50);
 
         let is_glare_spike = (br_glare as f32) > (self.glare_base + 4.0);
-        self.glare_base =
-            0.98 * self.glare_base + 0.02 * (br_glare as f32).min(self.glare_base + 2.0);
+        let glare_decay = 0.98f32.powf((step_dt_s * 90.0).clamp(0.5, 6.0));
+        self.glare_base = glare_decay * self.glare_base
+            + (1.0 - glare_decay) * (br_glare as f32).min(self.glare_base + 2.0);
         if !self.slots.is_empty() {
             self.e_min = (self.e_min + 0.002 * step_dt_s.max(0.0)).min(1.0);
         }

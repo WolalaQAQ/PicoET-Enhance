@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {createApp, createTauriFetcher, captureProgress, deriveView, channelValue, requestJson, PRIMARY_CHANNELS, ROUTABLE_CHANNELS, MOUTH_PRESETS, PAGES, routePage, EXPRESSION_POLL_MS, TONGUE_CALIB_PRESET_ID, TONGUE_CALIB_FRAMES} from "../web/app.mjs";
+import {createApp, createTauriFetcher, captureProgress, deriveView, channelValue, requestJson, PRIMARY_CHANNELS, ROUTABLE_CHANNELS, MOUTH_PRESETS, PAGES, routePage, EXPRESSION_POLL_MS, CURATED_CALIB_PRESET_ID, TONGUE_CALIB_PRESET_ID, CHEEK_CALIB_PRESET_ID, LIPS_CALIB_PRESET_ID, EXPR_CALIB_PRESET_ID, TONGUE_CALIB_FRAMES} from "../web/app.mjs";
 import {DIAGNOSTIC_GROUPS, messages, preferredLanguage, initialLanguage, errorMessage, LANGUAGE_KEY, PINNED_CHANNELS_KEY} from "../web/i18n.mjs";
 
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
@@ -21,7 +21,12 @@ function setup(t, options = {}) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   elements.get("preview-enabled").checked = true; elements.get("guide-enabled").checked = true; elements.get("label-stage").value = "raw_only"; elements.get("person_id").value = "me"; elements.get("receive-results").checked = true;
   elements.get("cymple-host").value = "127.0.0.1"; elements.get("cymple-port").value = "23303"; elements.get("cymple-left-port").value = "45682"; elements.get("cymple-right-port").value = "45683"; elements.get("cymple-left-rotate").value = "0"; elements.get("cymple-right-rotate").value = "0";
-  const doc = {documentElement: {}, hidden: false, title: "", createElement: () => new Element(), getElementById: id => { assert.ok(elements.has(id), id); return elements.get(id); }};
+  const docListeners = new Map();
+  const doc = {documentElement: {}, hidden: false, title: "", createElement: () => new Element(),
+    addEventListener: (type, fn) => docListeners.set(type, fn),
+    removeEventListener: (type, fn) => { if (docListeners.get(type) === fn) docListeners.delete(type); },
+    emit: type => docListeners.get(type)?.(),
+    getElementById: id => { assert.ok(elements.has(id), id); return elements.get(id); }};
   const config = {headset_host: "headset.example", headset_port: 45681, model_path: "D:/models/student.onnx", model_kind: "face50", device: "auto", stale_ms: 350, preview_fps: 10, smoothing_ms: 20,
     replay_path: "D:/data/reference.npz", mouth_mode: "curated", hybrid_channels: null, channel_sources: null, enabled: false, output_enabled: false, output_host: "127.0.0.1", output_port: 45682};
   const trained = ["JawOpen", "TongueOut", "TongueLeft"];
@@ -2199,51 +2204,81 @@ test("15s tongue calibration runs inside the Capture guide with reference images
   }
   f.server.status.model.fonc_enabled = true;
   f.server.status.model.personal_head_active = false;
+  f.server.status.model.personal_head = {
+    version: 2, active: false, calibrated_channels: [],
+    groups: [
+      {id: "tongue", calibrated_count: 0, total_count: 6, status: "none"},
+      {id: "cheek_corner", calibrated_count: 0, total_count: 6, status: "none"},
+      {id: "lips_split", calibrated_count: 0, total_count: 6, status: "none"},
+      {id: "mouth_expr", calibrated_count: 0, total_count: 6, status: "none"},
+    ],
+  };
   const headCalls = [];
-  const stepCounts = Array(7).fill(0);
+  const stepCounts = new Map();
   f.server.before = (path, opts) => {
-    if (path !== "/api/model/head") return null;
+    if (path !== "/api/model/head-v2") return null;
     const body = JSON.parse(opts.body);
     headCalls.push(body);
-    if (body.action === "start" || body.action === "cancel") {
-      stepCounts.fill(0);
-      return Response.json(0);
+    if (body.action === "start_plan" || body.action === "cancel") {
+      stepCounts.clear();
+      return Response.json(f.server.status.model.personal_head);
     }
     if (body.action === "step") {
-      stepCounts[body.step] = 0;
-      return Response.json(0);
+      stepCounts.set(body.target, 0);
+      return Response.json({step_id: body.target, total_samples: 0});
     }
     if (body.action === "step_status") {
-      stepCounts[body.step] = Math.min(TONGUE_CALIB_FRAMES, stepCounts[body.step] + 5);
-      return Response.json(stepCounts[body.step]);
+      const next = Math.min(TONGUE_CALIB_FRAMES, (stepCounts.get(body.target) ?? 0) + 5);
+      stepCounts.set(body.target, next);
+      return Response.json({step_id: body.target, frames: next, required: TONGUE_CALIB_FRAMES, complete: next >= TONGUE_CALIB_FRAMES, skipped: false});
     }
-    if (body.action === "pause") return Response.json(0);
+    if (body.action === "pause") return Response.json({paused: true, total_samples: 0});
     if (body.action === "skip") {
-      stepCounts[body.step] = 0;
-      return Response.json(0);
+      stepCounts.delete(body.target);
+      return Response.json({step_id: body.target, skipped: true, total_samples: 0});
     }
-    if (body.action === "finish") {
+    if (body.action === "finish_plan") {
       f.server.status.model.personal_head_active = true;
-      return Response.json(0);
+      f.server.status.model.personal_head.active = true;
+      f.server.status.model.personal_head.calibrated_channels = ["TongueOut", "TongueLeft", "TongueRight", "TongueUp", "TongueDown"];
+      f.server.status.model.personal_head.groups[0].calibrated_count = 5;
+      f.server.status.model.personal_head.groups[0].status = "partial";
+      return Response.json(f.server.status.model.personal_head);
+    }
+    if (body.action === "reset_group") {
+      f.server.status.model.personal_head_active = false;
+      f.server.status.model.personal_head.active = false;
+      f.server.status.model.personal_head.calibrated_channels = [];
+      f.server.status.model.personal_head.groups[0].calibrated_count = 0;
+      f.server.status.model.personal_head.groups[0].status = "none";
+      return Response.json(f.server.status.model.personal_head);
     }
     if (body.action === "reset") {
       f.server.status.model.personal_head_active = false;
-      return Response.json(0);
+      f.server.status.model.personal_head.active = false;
+      f.server.status.model.personal_head.calibrated_channels = [];
+      for (const g of f.server.status.model.personal_head.groups) { g.calibrated_count = 0; g.status = "none"; }
+      return Response.json(f.server.status.model.personal_head);
     }
-    return Response.json(0);
+    return Response.json({});
   };
 
   await f.app.init();
-  // Clicking the Tracking card's 15s tongue calibration button navigates to Capture and picks tongue_calib.
+  // Clicking the Tracking card's Personal calibration button navigates to Capture and picks curated_calib (26 steps).
   f.el("head-guide").emit("click");
   assert.equal(f.app.state.page, "recording");
-  assert.equal(f.el("capture-preset").value, TONGUE_CALIB_PRESET_ID);
-  assert.equal(f.el("capture-action-list").children.length, 7);
+  assert.equal(f.el("capture-preset").value, CURATED_CALIB_PRESET_ID);
+  assert.equal(f.el("capture-action-list").children.length, 26);
   assert.equal(f.el("record-consent-row").hidden, true);
   assert.equal(f.el("record-options").hidden, true);
   assert.equal(f.el("review").hidden, true);
   assert.equal(f.el("guide-prepare").value, "3");
   assert.equal(f.el("record-start").textContent, messages.en.calibStart);
+
+  // Switch to tongue_calib (8 steps: neutral + JawOpen + 6 tongue channels).
+  f.app.selectPreset(TONGUE_CALIB_PRESET_ID);
+  assert.equal(f.el("capture-preset").value, TONGUE_CALIB_PRESET_ID);
+  assert.equal(f.el("capture-action-list").children.length, 8);
 
   // Start live tracking, enable voice, then start guided calibration.
   await f.app.start("live");
@@ -2252,26 +2287,42 @@ test("15s tongue calibration runs inside the Capture guide with reference images
   await f.app.startCalibration();
   assert.equal(f.app.state.calib.active, true);
   assert.equal(f.doc.documentElement.attributes["data-guiding"], "true");
-  assert.equal(f.el("capture-progress-count").textContent, "1 / 7");
+  assert.equal(f.el("capture-progress-count").textContent, "1 / 8");
   assert.equal(f.el("reference-image").src, "./guide-reference/neutral.webp");
+  assert.equal(f.el("guide-skip").hidden, true); // neutral cannot be skipped
   assert.ok(spoken.length >= 1);
+  assert.ok(headCalls.some(c => c.action === "start_plan" && c.target === "tongue"));
 
-  // Advance steps 0..5 through prepare (3s) + hold (15 frames via 3 polls of +5).
+  // Helper to wait for hold timer after prepare completes.
   const waitForHoldTimer = async () => {
     for (let i = 0; i < 100 && f.app.state.calib.timer == null; i++) {
       await new Promise(resolve => setImmediate(resolve));
     }
     assert.notEqual(f.app.state.calib.timer, null);
   };
-  for (let s = 0; s < 6; s++) {
+  // Step 0: neutral (collect 15 frames).
+  clock += 3100;
+  intervals.get(f.app.state.calib.timer).fn();
+  await waitForHoldTimer();
+  assert.equal(f.app.state.calib.phase, "hold");
+  for (let p = 0; p < 3; p++) await intervals.get(f.app.state.calib.timer).fn();
+
+  // Step 1: JawOpen (skippable middle step — verify skipping advances to step 2 TongueOut).
+  assert.equal(f.app.state.calib.index, 1);
+  assert.equal(f.el("guide-skip").hidden, false);
+  await f.app.skipCalibStep();
+  assert.ok(headCalls.some(c => c.action === "skip" && c.target === "JawOpen"));
+  assert.equal(f.app.state.calib.index, 2);
+
+  // Advance steps 2..6 (TongueOut..TongueDown) through prepare + hold.
+  for (let s = 2; s < 7; s++) {
     assert.equal(f.app.state.calib.index, s);
     assert.equal(f.app.state.calib.phase, "prepare");
     clock += 3100;
-    const prepTimer = f.app.state.calib.timer;
-    intervals.get(prepTimer).fn();
+    intervals.get(f.app.state.calib.timer).fn();
     await waitForHoldTimer();
     assert.equal(f.app.state.calib.phase, "hold");
-    if (s === 1) {
+    if (s === 2) {
       // During hold on TongueOut, still front image + side profile are shown.
       assert.equal(f.el("reference-image").src, "./guide-reference/TongueOut.webp");
       assert.equal(f.el("reference-profile-image").src, "./guide-reference/TongueOut-profile.webp");
@@ -2294,24 +2345,29 @@ test("15s tongue calibration runs inside the Capture guide with reference images
     }
   }
 
-  // Step 6 is TongueRoll: Skip roll button is visible and finishes calibration cleanly.
-  assert.equal(f.app.state.calib.index, 6);
+  // Step 7 is TongueRoll: Skip pose finishes calibration cleanly.
+  assert.equal(f.app.state.calib.index, 7);
   assert.equal(f.el("guide-skip").hidden, false);
-  assert.equal(f.el("guide-skip").textContent, messages.en.calibSkipRoll);
-  await f.app.skipCalibRoll();
+  assert.equal(f.el("guide-skip").textContent, messages.en.calibSkipPose);
+  await f.app.skipCalibStep();
   assert.equal(f.app.state.calib.active, false);
   assert.equal(f.app.state.calib.phase, "done");
   assert.equal(f.doc.documentElement.attributes["data-guiding"], "false");
-  assert.equal(f.el("head-status-badge").textContent, messages.en.headBadgeActive);
+  assert.equal(f.el("head-status-badge").textContent, `${messages.en.headBadgeActive} (5/24)`);
   assert.equal(f.el("head-status-badge").attributes["data-active"], "true");
-  assert.ok(headCalls.some(c => c.action === "skip" && c.step === 6));
-  assert.ok(headCalls.some(c => c.action === "finish"));
+  assert.equal(f.el("calib-reset-group").hidden, false);
+  assert.ok(headCalls.some(c => c.action === "skip" && c.target === "TongueRoll"));
+  assert.ok(headCalls.some(c => c.action === "finish_plan"));
 
-  // Restoring default head sends reset and updates status badge.
-  await f.app.resetPersonalHead();
-  assert.ok(headCalls.some(c => c.action === "reset"));
+  // Resetting the current group sends reset_group for tongue.
+  await f.app.resetPersonalHeadGroup();
+  assert.ok(headCalls.some(c => c.action === "reset_group" && c.target === "tongue"));
   assert.equal(f.el("head-status-badge").textContent, messages.en.headBadgeDefault);
   assert.equal(f.el("head-status-badge").attributes["data-active"], "false");
+
+  // Restoring all defaults sends reset.
+  await f.app.resetPersonalHead();
+  assert.ok(headCalls.some(c => c.action === "reset"));
 });
 
 test("guided tongue calibration auto-starts live tracking when stopped and supports manual mode and cancel", async t => {
@@ -2319,17 +2375,19 @@ test("guided tongue calibration auto-starts live tracking when stopped and suppo
   f.server.status.model.fonc_enabled = true;
   const headCalls = [];
   f.server.before = (path, opts) => {
-    if (path !== "/api/model/head") return null;
+    if (path !== "/api/model/head-v2") return null;
     const body = JSON.parse(opts.body);
     headCalls.push(body);
-    return Response.json(0);
+    return Response.json({});
   };
   await f.app.init();
-  f.app.openCalibGuide();
+  f.app.openCalibGuide(CHEEK_CALIB_PRESET_ID);
+  assert.equal(f.el("capture-preset").value, CHEEK_CALIB_PRESET_ID);
   f.el("guide-mode").value = "manual";
   f.el("guide-mode").emit("change");
   await f.app.startCalibration();
   assert.ok(f.server.calls.some(c => c.path === "/api/start" && JSON.parse(c.body).mode === "live"));
+  assert.ok(headCalls.some(c => c.action === "start_plan" && c.target === "cheek_corner"));
   assert.equal(f.app.state.calib.active, true);
   assert.equal(f.app.state.calib.automatic, false);
   assert.equal(f.el("guide-ready").hidden, false);
@@ -2338,21 +2396,223 @@ test("guided tongue calibration auto-starts live tracking when stopped and suppo
   assert.ok(headCalls.some(c => c.action === "cancel"));
 });
 
-test("default v24a download hides the download button and mirror box once downloaded and persists config", async t => {
+test("legacy default model shows upgrade banner and tag, hides once lite v2 is downloaded, and persists config", async t => {
   const f = setup(t);
-  f.server.config.model_path = "";
+  f.server.config.model_path = "models/v24a-fp16/vft_student_50_fp16.onnx";
+  f.server.status.default_model_id = "d65b147d-411c-4942-a449-66fa01a5e0fd";
+  f.server.status.model.fonc_enabled = true;
+  f.server.status.model.model_id = "76a786a8-b6de-4f18-aaa4-073dd1549277";
   f.server.before = (path) => {
-    if (path === "/api/model/default") return Response.json("models/v24a-fp16/vft_student_50_fp16.onnx");
+    if (path === "/api/model/default") return Response.json("models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx");
     return null;
   };
   await f.app.init();
+  // Legacy model users must see explicit upgrade banner, legacy tag, and upgrade button without internal jargon.
   assert.equal(f.el("default-download").hidden, false);
+  assert.equal(f.el("default-download").textContent, messages.en.upgradeToC2a);
+  assert.equal(f.el("model-upgrade-notice").hidden, false);
+  assert.equal(f.el("model-upgrade-notice").textContent, messages.en.modelUpgradeNotice);
+  assert.match(f.el("model-name").textContent, /Legacy · 67 MB/);
   assert.equal(f.el("model-mirror-box").hidden, false);
-  assert.equal(f.el("head-guide").hidden, true);
+  assert.equal(f.el("head-guide").hidden, false);
   await f.el("default-download").emit("click");
   assert.equal(f.el("default-download").hidden, true);
+  assert.equal(f.el("model-upgrade-notice").hidden, true);
   assert.equal(f.el("model-mirror-box").hidden, true);
   assert.equal(f.el("head-guide").hidden, false);
+  assert.match(f.el("model-name").textContent, /pico_mouth50_lite_v2\.onnx.*Lite v2/);
   assert.equal(f.el("head-progress").textContent, messages.en.v24aReady);
-  assert.ok(f.server.calls.some(c => c.path === "/api/config" && JSON.parse(c.body).model_path.endsWith("vft_student_50_fp16.onnx")));
+  assert.ok(f.server.calls.some(c => c.path === "/api/config" && JSON.parse(c.body).model_path.endsWith("pico_mouth50_lite_v2.onnx")));
+});
+
+test("inference_fps uses continuous slider + free input, GPU adapters populate selector, device toggles disable irrelevant fields, and diagnostics show receive/infer/output Hz", async t => {
+  const f = setup(t);
+  f.server.status.engine = "onnxruntime";
+  f.server.status.device = "dml";
+  f.server.status.active_gpu_device_id = 1;
+  f.server.status.gpu_adapters = [
+    {id: 0, name: "NVIDIA GeForce RTX 4070 Ti SUPER", vendor_id: 0x10de, vram_mb: 16384, is_integrated: false, is_software: false},
+    {id: 1, name: "AMD Radeon(TM) Graphics", vendor_id: 0x1002, vram_mb: 512, is_integrated: true, is_software: false},
+  ];
+  f.server.status.metrics = {received_hz: 90.0, inference_hz: 45.0, inferred_fps: 45.0, output_fps: 90.0};
+  await f.app.init();
+
+  assert.equal(f.el("inference_fps").value, "45");
+  assert.equal(f.el("inference_fps_slider").value, "45");
+  assert.equal(f.el("inference-fps-unit").textContent, "fps");
+  assert.equal(f.el("gpu_device_id").value, "-1");
+  assert.equal(f.el("cpu_threads").value, "0");
+  assert.equal(f.el("gpu_device_id").disabled, false);
+  assert.equal(f.el("cpu_threads").disabled, false);
+  assert.equal(f.el("gpu_device_id").children.length, 3); // Auto + 2 adapters
+  assert.match(f.el("gpu_device_id").children[2].textContent, /iGPU/);
+  assert.equal(f.el("rates").textContent, "90.0 / 45.0 / 90.0 Hz");
+  assert.match(f.el("engine-info").textContent, /AMD Radeon/);
+
+  // Dragging slider to arbitrary continuous rate (37 fps) updates number input and marks dirty.
+  f.el("inference_fps_slider").value = "37";
+  f.el("inference_fps_slider").emit("input");
+  assert.equal(f.el("inference_fps").value, "37");
+  assert.equal(f.el("inference-fps-unit").textContent, "fps");
+
+  // Entering 0 switches unit indicator to Uncapped and pins slider to 90.
+  f.el("inference_fps").value = "0";
+  f.el("page-preferences").emit("input");
+  assert.equal(f.el("inference_fps_slider").value, "90");
+  assert.equal(f.el("inference-fps-unit").textContent, messages.en.inferFpsUncappedTag);
+
+  // Switching device to cpu disables DirectML adapter; switching to dml disables cpu_threads.
+  f.el("device").value = "cpu";
+  f.el("page-preferences").emit("change");
+  assert.equal(f.el("gpu_device_id").disabled, true);
+  assert.equal(f.el("cpu_threads").disabled, false);
+  f.el("device").value = "dml";
+  f.el("page-preferences").emit("change");
+  assert.equal(f.el("gpu_device_id").disabled, false);
+  assert.equal(f.el("cpu_threads").disabled, true);
+  f.el("device").value = "auto";
+  f.el("page-preferences").emit("change");
+
+  // Enter continuous rate 52 fps, GPU adapter 1 (iGPU), CPU threads 4 and persist.
+  f.el("inference_fps").value = "52";
+  f.el("gpu_device_id").value = "1";
+  f.el("cpu_threads").value = "4";
+  f.el("page-preferences").emit("change");
+  await f.app.save();
+  const savedCfg = JSON.parse(f.server.calls.findLast(c => c.path === "/api/config").body);
+  assert.equal(savedCfg.inference_fps, 52);
+  assert.equal(savedCfg.gpu_device_id, 1);
+  assert.equal(savedCfg.cpu_threads, 4);
+
+  // Verify Tauri IPC routes for /api/gpu-adapters and /api/model/head-v2.
+  const tauriCalls = [];
+  const fetcher = createTauriFetcher({invoke: async (command, args) => { tauriCalls.push({command, args}); return {}; }});
+  await requestJson(fetcher, "/api/gpu-adapters");
+  await requestJson(fetcher, "/api/model/head-v2", {action: "start_plan", target: "curated_all"});
+  assert.deepEqual(tauriCalls, [
+    {command: "list_gpu_adapters", args: undefined},
+    {command: "feature_head_v2", args: {action: "start_plan", target: "curated_all"}},
+  ]);
+});
+
+test("calibration localized errors show directly, finish error stays paused, and custom inference_fps is preserved on save", async t => {
+  const f = setup(t);
+  f.server.config.inference_fps = 24;
+  f.server.config.cpu_threads = 12;
+  f.server.status.running = true;
+  f.server.status.connected = true;
+  f.server.status.source_mode = "live";
+  f.server.status.capture_only = false;
+  f.server.status.model = {fonc_enabled: true, personal_head_active: false, personal_head: null};
+  f.server.status.metrics = {received_hz: 90, inferred_fps: 45, output_fps: 90, video_fresh: true};
+  let failFinish = true;
+  f.server.before = (path, init) => {
+    if (path === "/api/model/head-v2") {
+      const body = JSON.parse(init?.body || "{}");
+      if (body.action === "finish_plan" && failFinish) {
+        return new Response("No pose steps collected; complete at least one pose", {status: 400});
+      }
+      return Response.json({ok: true, frames: 0});
+    }
+    return null;
+  };
+  await f.app.init();
+
+  // Custom inference_fps / cpu_threads must not reset to 0 on save.
+  assert.equal(f.el("inference_fps").value, "24");
+  assert.equal(f.el("cpu_threads").value, "12");
+  f.el("page-preferences").emit("change");
+  await f.app.save();
+  const saved = JSON.parse(f.server.calls.findLast(c => c.path === "/api/config").body);
+  assert.equal(saved.inference_fps, 24);
+  assert.equal(saved.cpu_threads, 12);
+
+  // Connection diagnostics tab badge shows output Hz (90.0 Hz), not 45 Hz inference rate.
+  assert.equal(f.el("diag-conn-badge").textContent, "90.0 Hz");
+
+  // Open calibration guide: step nav hidden before calibration starts.
+  f.app.openCalibGuide("tongue_calib");
+  assert.equal(f.el("capture-step-nav").hidden, true);
+  await f.app.startCalibration();
+  assert.equal(f.app.state.calib.active, true);
+  assert.equal(f.el("capture-step-nav").hidden, false);
+
+  // Localized stall error shows exact calibStalled copy instead of generic requestError.
+  await f.app.pauseCalibration("", "calibStalled");
+  assert.equal(f.el("record-error").textContent, messages.en.calibStalled);
+
+  // Finish error maps to known error AND keeps wizard paused rather than discarding progress.
+  await f.app.resumeCalibration();
+  f.app.state.calib.index = 7;
+  f.app.state.calib.maxIndex = 7;
+  await f.app.skipCalibStep();
+  assert.equal(f.app.state.calib.active, true);
+  assert.equal(f.app.state.calib.paused, true);
+  assert.equal(f.el("record-error").textContent, messages.en.calibNoPoses);
+  assert.match(f.el("technical-error").textContent, /No pose steps collected/);
+});
+
+test("calibration auto-pauses on hide/navigate, redo returns to maxIndex, preset switch clears done, and completion voice survives render", async t => {
+  const spoken = [];
+  let cancelCount = 0;
+  let lastOp = "";
+  const speech = {
+    cancel() { cancelCount++; lastOp = "cancel"; },
+    speak(u) { spoken.push(u.text); lastOp = "speak"; },
+  };
+  class FakeUtterance { constructor(text) { this.text = text; this.lang = ""; } }
+  const f = setup(t, {speech, Utterance: FakeUtterance});
+  f.server.status.running = true;
+  f.server.status.connected = true;
+  f.server.status.source_mode = "live";
+  f.server.status.capture_only = false;
+  f.server.status.model = {fonc_enabled: true, personal_head_active: false, personal_head: null};
+  f.server.status.metrics = {received_hz: 90, inferred_fps: 45, output_fps: 90, video_fresh: true};
+  f.server.before = (path) => {
+    if (path === "/api/model/head-v2") return Response.json({ok: true, frames: 0, collecting: true});
+    return null;
+  };
+  await f.app.init();
+  f.el("voice-enabled").checked = true;
+
+  f.app.openCalibGuide("tongue_calib");
+  await f.app.startCalibration();
+  assert.equal(f.app.state.calib.active, true);
+  // English voice prompt uses ". " rather than Chinese "。".
+  assert.ok(spoken.some(s => s.includes(". ") && !s.includes("。")));
+
+  // Navigating away auto-pauses calibration.
+  f.app.navigate("tracking");
+  assert.equal(f.app.state.calib.paused, true);
+  f.app.navigate("recording");
+  f.app.resumeCalibration();
+  assert.equal(f.app.state.calib.paused, false);
+
+  // Hiding window auto-pauses calibration with calibHiddenPaused.
+  f.doc.hidden = true;
+  f.doc.emit("visibilitychange");
+  assert.equal(f.app.state.calib.paused, true);
+  assert.equal(f.el("record-error").textContent, messages.en.calibHiddenPaused);
+  f.doc.hidden = false;
+  await f.app.resumeCalibration();
+
+  // Redoing an earlier step via skip returns directly to maxIndex instead of overwriting index + 1.
+  f.app.state.calib.maxIndex = 5;
+  await f.app.jumpCalibStep(2);
+  assert.equal(f.app.state.calib.index, 2);
+  await f.app.skipCalibStep();
+  assert.equal(f.app.state.calib.index, 5);
+
+  // Finishing calibration speaks headSaved AFTER render so it is not immediately cancelled.
+  f.app.state.calib.index = 7;
+  f.app.state.calib.maxIndex = 7;
+  await f.app.skipCalibStep();
+  assert.equal(f.app.state.calib.phase, "done");
+  assert.equal(spoken.at(-1), messages.en.headSaved);
+  assert.equal(lastOp, "speak");
+
+  // Switching to another calibration group clears done state (0 / 8 instead of 8 / 8).
+  f.app.selectPreset("cheek_calib");
+  assert.equal(f.app.state.calib.phase, "idle");
+  assert.equal(f.el("capture-progress-count").textContent, "0 / 8");
 });
