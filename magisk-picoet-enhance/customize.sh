@@ -29,10 +29,13 @@ set_perm "$MODPATH/lib/libpicoet_hook.so" 0 0 0644
 set_perm "$MODPATH/hashes.sh" 0 0 0644
 
 # PackageManager decides whether its parse cache is stale from the package directory mtime,
-# which the Magisk mount pins to the system partition's. Drop the panel's entry so the next
-# boot parses the new APK instead of reporting the previous version and components.
+# which the Magisk mount pins to the system partition's. Drop the panel's entry and PICO's
+# version-keyed Dock icon cache so the next boot parses the new APK and reloads its icon.
 rm -f /data/system/package_cache/*/PicoETEnhance-*
-ui_print "- Settings app parse cache cleared; the next boot reads the new APK."
+rm -f /data/media/0/Android/data/com.pvr.shortcut/files/.APP_ICON/dev.pico.etenhance_*.png \
+      /data/media/0/Android/data/com.picovr.settings/files/.APP_ICON/dev.pico.etenhance_*.png \
+      /data/media/0/Android/data/com.android.permissioncontroller/files/.APP_ICON/dev.pico.etenhance_*.png
+ui_print "- Settings app parse and Dock icon caches cleared; the next boot reads the new APK."
 
 # An upgrade is staged until reboot. Keep the running instance's actual state;
 # service.sh clears stale reports and republishes the replacement after boot.

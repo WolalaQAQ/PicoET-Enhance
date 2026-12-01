@@ -380,6 +380,7 @@ class RootlessPanelContract(unittest.TestCase):
         self.assertIn('"$MODDIR/bin/picoet-panel" "$MODDIR" "$panel_uid"', service)
         installer = (ROOT/'magisk-picoet-enhance/customize.sh').read_text()
         self.assertIn('rm -f /data/system/package_cache/*/PicoETEnhance-*', installer)
+        self.assertIn('/data/media/0/Android/data/com.pvr.shortcut/files/.APP_ICON/dev.pico.etenhance_*.png', installer)
 
 
 if __name__ == '__main__':
