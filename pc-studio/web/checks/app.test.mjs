@@ -206,12 +206,19 @@ function setup(t, options = {}) {
   return {app, server, doc, el: id => doc.getElementById(id), saved, urls, timers: timerCalls, clearedIntervals, clearedTimeouts, advance: ms => time += ms};
 }
 
-test("restored UI preserves the original green palette and excludes unfinished model/capture/training pages", () => {
-  assert.match(css, /background:\s*#f4f6f5/);
-  assert.match(css, /background:\s*#172e2c/);
-  assert.match(css, /--accent:\s*#167d72/);
+test("restored UI uses the Claude warm-dark palette and excludes unfinished model/capture/training pages", () => {
+  assert.match(css, /color-scheme:\s*dark/);
+  assert.match(css, /background:\s*#1a1917/);
+  assert.match(css, /\.sidebar\s*\{[^}]*background:\s*#151412/);
+  assert.match(css, /--card:\s*#252421/);
+  assert.match(css, /--accent:\s*#d97757/);
+  assert.match(css, /--on-accent:\s*#151412/);
+  assert.match(css, /--line-control:\s*#857f74/);
   assert.doesNotMatch(css, /#stop\s*\{\s*border-color:\s*transparent/);
-  assert.match(css, /#stop,\s*#cymple-relay-stop\s*\{[^}]*border:\s*1\.5px\s+solid\s+#8ab0a4/);
+  assert.match(css, /#stop,\s*#cymple-relay-stop\s*\{[^}]*border:\s*1\.5px\s+solid\s+var\(--line-control\)/);
+  assert.match(css, /\.settings-save button:not\(:disabled\)\s*\{[^}]*background:\s*var\(--accent\)/);
+  assert.match(html, /<svg\b[^>]*\bclass="[^"]*\bbrand-mark\b[^"]*"[^>]*>/);
+  assert.doesNotMatch(html, /class="brand-mark"[^>]*><i>/);
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(new Set(ids).size, ids.length);
   for (const id of ["cymple-relay", "diagnostics", "capture", "stop", "preview", "preview-camera", "camera-stream-url", "check-update", "quit-service", "update-banner"]) {
@@ -841,5 +848,8 @@ test("hiding for over 4s and restoring does not flash offline and resumes previe
 test("version badge has no hardcoded version in index.html and topbar CSS avoids clipping", () => {
   assert.doesNotMatch(html, /id="version-badge"[^>]*>v2\.6\.2/);
   assert.match(css, /\.topbar\s*\{[^}]*min-height:\s*64px/);
-  assert.doesNotMatch(css, /@media\s*\(max-width:1050px\)[^{]*\{[^}]*\.preview-switch\s+span\s*\{\s*display:\s*none/);
+  assert.doesNotMatch(css, /\.topbar\s*\{[^}]*(?<![-\w])height:\s*\d/);
+  const media1050 = css.match(/@media\s*\(max-width:1050px\)\s*\{[^\n]*/)?.[0] ?? "";
+  assert.ok(media1050, "1050px media block present");
+  assert.doesNotMatch(media1050, /\.preview-switch\s+span\s*\{[^}]*display:\s*none/);
 });
