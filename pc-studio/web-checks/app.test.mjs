@@ -310,8 +310,22 @@ test("leaving the original capture page or expiring status cannot grant visual r
   const f=setup(t,{viewer:"headset",paint:fn=>fn()}); externalGuide(f); await f.app.init();
   await f.app.reportVisual();
   assert.equal(JSON.parse(f.server.calls.at(-1).body).visible,false);
-  const calls=f.server.calls.length; f.advance(1600); await f.app.reportVisual();
+  const calls=f.server.calls.length; f.advance(4100); await f.app.reportVisual();
   assert.equal(f.server.calls.length,calls);
+  // Restoring visibility after sleep must not renew an expired guide snapshot before /api/status returns.
+  f.doc.hidden=true; f.doc.emit("visibilitychange");
+  let releaseStatus;
+  const origFetch=f.server.fetch;
+  f.server.fetch=(url,init)=>String(url).startsWith("/api/status")
+    ? new Promise(resolve=>{releaseStatus=()=>resolve(origFetch(url,init));})
+    : origFetch(url,init);
+  f.doc.hidden=false;
+  const wakePromise=f.doc.emit("visibilitychange");
+  const displayBefore=f.server.calls.filter(c=>c.path==="/api/display").length;
+  await f.app.reportVisual();
+  assert.equal(f.server.calls.filter(c=>c.path==="/api/display").length,displayBefore);
+  releaseStatus?.();
+  await Promise.all([wakePromise]);
 });
 
 test("task pages keep advanced tools folded and preserve every existing capability", () => {
@@ -621,8 +635,8 @@ test("new output epoch invalidates pending preview", async t => {
 });
 test("offline and expired status clear outputs and do not restart on recovery", async t => {
   const {app, server, row, advance} = setup(t); await app.init(); await app.start(); server.failStatus = true; await app.pollStatus(); assert.equal(row("TongueOut").output.textContent, "—");
-  server.failStatus = false; await app.pollStatus(); advance(1600); app.setLanguage("en"); assert.equal(row("TongueOut").output.textContent, "—");
-  assert.equal(server.calls.filter(c => c.path === "/api/start").length, 1); assert.equal(deriveView(server.status, true, 1500).valid, false);
+  server.failStatus = false; await app.pollStatus(); advance(4100); app.setLanguage("en"); assert.equal(row("TongueOut").output.textContent, "—");
+  assert.equal(server.calls.filter(c => c.path === "/api/start").length, 1); assert.equal(deriveView(server.status, true, 4000).valid, false);
 });
 test("save backend reconfiguration clears actual run and does not auto-restart", async t => {
   const {app, server, el, row} = setup(t); await app.init(); await app.start(); el("output_port").value = "45692"; el("settings").emit("input"); await app.save();
@@ -733,7 +747,7 @@ test("recording guide follows the actual backend pose and cannot be changed by t
 test("expired recording snapshot stops claiming a current pose and returns to labelled practice", async t => {
   const {app, server, el, advance} = setup(t); await app.init();
   server.status.recording = {state: "recording", guide: {step: {id: "JawForward"}, phase: "hold"}}; await app.pollStatus();
-  advance(1600); app.setLanguage("en"); assert.equal(el("reference-mode").textContent, messages.en.referencePractice);
+  advance(4100); app.setLanguage("en"); assert.equal(el("reference-mode").textContent, messages.en.referencePractice);
   assert.match(el("reference-image").src, /neutral.webp/);
 });
 test("missing reference bundle is explicit and does not block normal app controls", async t => {

@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "picoet-pc-studio"
-version = "2.9.0-beta.4"
+version = "2.9.0-beta.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2918,6 +2918,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -399,7 +399,7 @@ export async function requestJson(fetcher, path, body, timeoutMs = 3500) {
   finally { clearTimeout(timeout); }
 }
 export function deriveView(status, online, ageMs = 0) {
-  const running = status?.running === true, current = online && ageMs < 1500;
+  const running = status?.running === true, current = online && ageMs < 4000;
   const connection = status?.connected === true || running && status?.source_mode === "replay";
   const video = current && running && connection && status?.metrics?.video_fresh === true;
   const valid = video && status?.prediction?.fresh === true && status?.prediction?.state === "valid" && status?.metrics?.source_fresh === true;
@@ -493,7 +493,7 @@ export function createApp(doc, options = {}) {
     });
   }
   const get = id => doc.getElementById(id), state = {language: initialLanguage(storage, options.languages ?? []), config: null, status: null,
-    online: false, at: 0, busy: "", dirty: false, error: "", errorKey: "", polling: false, pollError: "", destroyed: false, stoppedByUser: false, generation: 0,
+    online: false, at: 0, guideAt: 0, busy: "", dirty: false, error: "", errorKey: "", polling: false, pollError: "", destroyed: false, stoppedByUser: false, generation: 0,
     previewGeneration: 0, previewBusy: false, previewAbort: null, previewUrl: null, previewError: false, previewOwner: null, spoken: null,
     reviews: null, reviewFocus: null, reviewSelected: new Set(), reviewThumbUrls: new Map(), reviewFocusUrl: null, reviewGeneration: 0, reviewFocusGeneration: 0,
     reference: null, referenceLoading: true, referenceSelected: "neutral",
@@ -1194,7 +1194,8 @@ export function createApp(doc, options = {}) {
     finally { state.referenceLoading = false; if (!state.destroyed) render(); }
   }
   async function reportVisual() {
-    if (state.visualReporting || state.destroyed || !view().current) return;
+    const guideFresh = () => Boolean(state.online && state.status && state.guideAt > 0 && now() - state.guideAt <= 4000);
+    if (state.visualReporting || state.destroyed || !view().current || !guideFresh()) return;
     const external = state.status?.external_guide;
     const record=state.status?.recording, owner=state.status?.capture_control?.viewer;
     const automatic=record?.guide?.automatic && record.state==="recording" && record.guide.step &&
@@ -1203,6 +1204,8 @@ export function createApp(doc, options = {}) {
     state.visualReporting = true;
     try {
       const current = referenceStep(view()), key = state.referenceKey;
+      const snapGuideSession = record?.session_id, snapGuideFrame = record?.guide?.frame, snapGuidePhase = record?.guide?.phase;
+      const snapExtFrame = external?.frame, snapExtIndex = external?.index;
       const images = ["reference-image", "reference-neutral-image", ...(get("reference-profile").hidden ? [] : ["reference-profile-image"])].map(get);
       const pose=state.reference?.poses?.find(p=>p.id===current.id), textOnly=Boolean(automatic && pose && !pose.front);
       const rect = get(textOnly?"reference-message":"reference-image").getBoundingClientRect?.();
@@ -1216,8 +1219,15 @@ export function createApp(doc, options = {}) {
         await new Promise(resolve => paint(() => paint(resolve)));
         if (state.referenceKey === key) state.referencePaintedKey = key;
       }
-      ready = ready && state.referencePaintedKey === state.referenceKey;
-      if (state.destroyed) return;
+      if (state.destroyed || !view().current || !guideFresh()) return;
+      if (automatic) {
+        const curRec = state.status?.recording;
+        if (curRec?.session_id !== snapGuideSession || curRec?.guide?.frame !== snapGuideFrame || curRec?.guide?.phase !== snapGuidePhase) return;
+      } else {
+        const curExt = state.status?.external_guide;
+        if (curExt?.frame !== snapExtFrame || curExt?.index !== snapExtIndex) return;
+      }
+      ready = ready && state.referencePaintedKey === key && state.referenceKey === key;
       const visible=!doc.hidden && state.page==="recording";
       await requestJson(fetcher, automatic?"/api/recording/display":"/api/display", automatic ?
         {session_id:record.session_id,frame:record.guide.frame,phase:record.guide.phase,visible,media_ready:ready,
@@ -2111,9 +2121,9 @@ export function createApp(doc, options = {}) {
   async function pollStatus() {
     if (state.polling || state.busy || state.destroyed) return; state.polling = true; const generation = state.generation; const wasOnline = state.online; const wasConnected = Boolean(state.status?.running && state.status?.connected);
     try {
-      const status = await requestJson(fetcher, "/api/status", undefined, 1400);
+      const status = await requestJson(fetcher, "/api/status", undefined, 3500);
       if (generation !== state.generation || state.destroyed) return;
-      state.status = status; applyConfig(status.config ?? await requestJson(fetcher, "/api/config")); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.pollError = "";
+      state.status = status; applyConfig(status.config ?? await requestJson(fetcher, "/api/config")); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = "";
       const isConnected = Boolean(status.running && status.connected && !status.last_error);
       if (!wasOnline || (!wasConnected && isConnected)) state.error = "";
       if (state.calib.active && !status.running) {
@@ -2149,12 +2159,12 @@ export function createApp(doc, options = {}) {
     if (state.busy || state.destroyed || state.status?.read_only) return; state.busy = key; state.generation++;
     if (reportError) { state.error = ""; state.errorKey = ""; }
     render();
-    try { await action(); state.status = await requestJson(fetcher, "/api/status"); applyConfig(state.status.config ?? state.config); applyCympleRelay(state.status.cymple_relay); state.online = true; state.at = now(); state.pollError = ""; }
+    try { await action(); state.status = await requestJson(fetcher, "/api/status"); applyConfig(state.status.config ?? state.config); applyCympleRelay(state.status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = ""; }
     catch (error) {
       if (reportError) state.error = error.message;
       try {
-        const status = await requestJson(fetcher, "/api/status", undefined, 1400);
-        if (!state.destroyed) { state.status = status; applyConfig(status.config ?? state.config); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.pollError = ""; }
+        const status = await requestJson(fetcher, "/api/status", undefined, 3500);
+        if (!state.destroyed) { state.status = status; applyConfig(status.config ?? state.config); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = ""; }
       } catch {}
     }
     finally { state.busy = ""; if (!state.destroyed) render(); }

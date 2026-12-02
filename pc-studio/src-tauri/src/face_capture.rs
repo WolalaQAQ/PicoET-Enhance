@@ -144,6 +144,8 @@ pub struct MouthGuide {
     pub frame: String,
     pub displayed_phase: Option<String>,
     pub displayed_at: Option<f64>,
+    pub phase_started_at: f64,
+    pub display_window_start: Option<f64>,
 }
 
 impl MouthGuide {
@@ -183,6 +185,7 @@ impl MouthGuide {
         if !prepare_seconds.is_finite() || !(3.0..=30.0).contains(&prepare_seconds) {
             return Err("Preparation time must be 3–30 seconds".to_string());
         }
+        let started_at = (clock)();
         Ok(Self {
             preset,
             steps,
@@ -199,11 +202,15 @@ impl MouthGuide {
             frame: Uuid::new_v4().simple().to_string(),
             displayed_phase: None,
             displayed_at: None,
+            phase_started_at: started_at,
+            display_window_start: None,
         })
     }
 
     pub fn set_clock(&mut self, clock: ClockFn) {
         self.clock = clock;
+        self.phase_started_at = (self.clock)();
+        self.display_window_start = None;
     }
 
     fn validate_index(&self, index: usize) -> Result<(), String> {
@@ -218,11 +225,23 @@ impl MouthGuide {
             return false;
         }
         self.displayed_phase = Some(phase.to_string());
-        self.displayed_at = if visible && media_ready {
-            Some((self.clock)())
+        if visible && media_ready {
+            let now = (self.clock)();
+            let contiguous = self
+                .displayed_at
+                .is_some_and(|prev| (0.0..1.0).contains(&(now - prev)));
+            if !contiguous {
+                self.display_window_start = Some(now);
+                self.prepare_started = None;
+                if self.phase == "hold" {
+                    self.frames.clear();
+                }
+            }
+            self.displayed_at = Some(now);
         } else {
-            None
-        };
+            self.displayed_at = None;
+            self.display_window_start = None;
+        }
         true
     }
 
@@ -239,6 +258,8 @@ impl MouthGuide {
         self.prepare_started = None;
         self.displayed_at = None;
         self.displayed_phase = None;
+        self.phase_started_at = (self.clock)();
+        self.display_window_start = None;
     }
 
     pub fn step(&self) -> Option<&PromptStep> {
@@ -246,9 +267,15 @@ impl MouthGuide {
     }
 
     pub fn feed(&mut self, sample: &Value) -> bool {
+        self.feed_at(sample, None)
+    }
+
+    pub fn feed_at(&mut self, sample: &Value, sample_time: Option<f64>) -> bool {
         if self.paused {
             return false;
         }
+        let now = (self.clock)();
+        let sample_t = sample_time.unwrap_or(now);
         if self.automatic {
             if !self.display_ready() {
                 self.frames.clear();
@@ -256,7 +283,6 @@ impl MouthGuide {
                 return false;
             }
             if self.phase == "prepare" {
-                let now = (self.clock)();
                 let started = *self.prepare_started.get_or_insert(now);
                 if now - started >= self.prepare_seconds {
                     let _ = self.advance("ready", None);
@@ -266,6 +292,22 @@ impl MouthGuide {
         }
         if self.phase != "hold" {
             return false;
+        }
+        // Guard against recording-queue backlog mislabeling frames captured/received
+        // before the current hold phase (or before its display acknowledgement).
+        if sample_t < self.phase_started_at {
+            return false;
+        }
+        if self.automatic {
+            let covered = self
+                .display_window_start
+                .is_some_and(|start| sample_t >= start)
+                && self
+                    .displayed_at
+                    .is_some_and(|last| sample_t <= last + 1.0);
+            if !covered {
+                return false;
+            }
         }
         if let Some(previous) = self.frames.last() {
             let cur_ns = value_as_i128(sample.get("mouth_sensor_ns")).unwrap_or(0);
@@ -1115,6 +1157,145 @@ pub struct WholeMouthRecording {
     inner: Mutex<RecordingInner>,
 }
 
+fn validate_strict_jpeg_400x400(jpeg: &[u8]) -> Result<(), String> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err("Missing JPEG SOI marker".to_string());
+    }
+    let mut pos = 2usize;
+    let mut saw_sof = false;
+    let mut saw_progressive = false;
+    let mut saw_sos = false;
+    let mut eoi_marker_pos: Option<usize> = None;
+
+    while pos < jpeg.len() {
+        let marker_start = pos;
+        if jpeg[pos] != 0xFF {
+            return Err("Unexpected non-marker byte in JPEG stream".to_string());
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            return Err("Truncated JPEG marker".to_string());
+        }
+        let mut marker = jpeg[pos];
+        let mut cur_marker_start = marker_start;
+        pos += 1;
+
+        loop {
+            match marker {
+                0xD9 => {
+                    eoi_marker_pos = Some(cur_marker_start);
+                    break;
+                }
+                0x00 | 0xD8 => {
+                    return Err(format!("Unexpected JPEG marker 0xFF{marker:02X}"));
+                }
+                0x01 | 0xD0..=0xD7 => {
+                    break;
+                }
+                _ => {
+                    if pos + 2 > jpeg.len() {
+                        return Err("Truncated JPEG segment length".to_string());
+                    }
+                    let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+                    if seg_len < 2 || pos + seg_len > jpeg.len() {
+                        return Err("Truncated JPEG segment body".to_string());
+                    }
+                    if matches!(
+                        marker,
+                        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                    ) {
+                        if seg_len < 8 {
+                            return Err("Truncated JPEG SOF segment".to_string());
+                        }
+                        let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]);
+                        let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]);
+                        if width != 400 || height != 400 {
+                            return Err(format!(
+                                "Unexpected JPEG SOF dimensions {width}x{height}"
+                            ));
+                        }
+                        if matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+                            saw_progressive = true;
+                        }
+                        saw_sof = true;
+                    }
+                    pos += seg_len;
+                    if marker != 0xDA {
+                        break;
+                    }
+                    saw_sos = true;
+                    // Scan entropy-coded data strictly until a non-stuffed, non-restart marker.
+                    let mut next_marker = None;
+                    while pos < jpeg.len() {
+                        if jpeg[pos] != 0xFF {
+                            pos += 1;
+                            continue;
+                        }
+                        let m_start = pos;
+                        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                            pos += 1;
+                        }
+                        if pos >= jpeg.len() {
+                            return Err("Truncated JPEG entropy scan".to_string());
+                        }
+                        let m = jpeg[pos];
+                        pos += 1;
+                        if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+                            continue;
+                        }
+                        next_marker = Some((m, m_start));
+                        break;
+                    }
+                    let Some((m, m_start)) = next_marker else {
+                        return Err("Truncated JPEG scan missing EOI marker".to_string());
+                    };
+                    marker = m;
+                    cur_marker_start = m_start;
+                }
+            }
+        }
+        if eoi_marker_pos.is_some() {
+            break;
+        }
+    }
+
+    let Some(eoi_pos) = eoi_marker_pos else {
+        return Err("Incomplete JPEG bitstream (missing SOF, SOS, or EOI)".to_string());
+    };
+    if !saw_sof || !saw_sos {
+        return Err("Incomplete JPEG bitstream (missing SOF, SOS, or EOI)".to_string());
+    }
+    // For baseline JPEGs, decode without the verified trailing EOI marker under strict mode so
+    // zune-jpeg cannot silently terminate early and pad missing MCU rows on an EOI-terminated
+    // truncated scan. Progressive scans require EOI in zune-jpeg's progressive decoder.
+    let decode_slice = if saw_progressive {
+        jpeg
+    } else {
+        &jpeg[..eoi_pos]
+    };
+    let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(400)
+        .set_max_height(400);
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(decode_slice), opts);
+    decoder
+        .decode_headers()
+        .map_err(|err| format!("Corrupt JPEG headers: {err:?}"))?;
+    let (w, h) = decoder
+        .dimensions()
+        .ok_or_else(|| "Missing decoded JPEG dimensions".to_string())?;
+    if w != 400 || h != 400 {
+        return Err(format!("Unexpected decoded JPEG dimensions {w}x{h}"));
+    }
+    decoder
+        .decode()
+        .map_err(|err| format!("Corrupt JPEG payload: {err:?}"))?;
+    Ok(())
+}
+
 impl WholeMouthRecording {
     pub const PAIR_TIMEOUT_S: f64 = 2.0;
 
@@ -1392,11 +1573,44 @@ impl WholeMouthRecording {
         Ok(())
     }
 
+    pub fn invalid_image_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.counts.get("invalid_image").copied())
+            .unwrap_or(0)
+    }
+
     pub fn on_frame(&self, header: &FrameHeader, jpeg: &[u8]) -> Result<bool, String> {
-        self.on_frame_value(frame_header_to_value(header), jpeg)
+        self.on_frame_at(header, jpeg, None, None)
+    }
+
+    pub fn on_frame_at(
+        &self,
+        header: &FrameHeader,
+        jpeg: &[u8],
+        received_mono_ns: Option<i64>,
+        capture_mono_ns: Option<i64>,
+    ) -> Result<bool, String> {
+        self.on_frame_value_at(
+            frame_header_to_value(header),
+            jpeg,
+            received_mono_ns,
+            capture_mono_ns,
+        )
     }
 
     pub fn on_frame_value(&self, header: Value, jpeg: &[u8]) -> Result<bool, String> {
+        self.on_frame_value_at(header, jpeg, None, None)
+    }
+
+    pub fn on_frame_value_at(
+        &self,
+        header: Value,
+        jpeg: &[u8],
+        received_mono_ns: Option<i64>,
+        capture_mono_ns: Option<i64>,
+    ) -> Result<bool, String> {
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         if inner.state != "recording" {
             return Ok(false);
@@ -1422,6 +1636,13 @@ impl WholeMouthRecording {
                 "reason".to_string(),
                 json!("Expected original JPEG payload with exact length"),
             );
+            inner.event("invalid_image", fields)?;
+            return Ok(false);
+        }
+        if let Err(reason) = validate_strict_jpeg_400x400(jpeg) {
+            let mut fields = Map::new();
+            fields.insert("header".to_string(), header);
+            fields.insert("reason".to_string(), json!(reason));
             inner.event("invalid_image", fields)?;
             return Ok(false);
         }
@@ -1517,7 +1738,13 @@ impl WholeMouthRecording {
         } else {
             "unproven_generation"
         };
-        let received_mono_ns = (inner.mono_ns_clock)();
+        let now_mono_ns = (inner.mono_ns_clock)();
+        let guide_now = inner.guide.as_ref().map(|g| (g.clock)());
+        let received_mono_ns = received_mono_ns.unwrap_or(now_mono_ns);
+        let effective_capture_ns = capture_mono_ns
+            .unwrap_or(received_mono_ns)
+            .min(received_mono_ns);
+        let lag_s = ((now_mono_ns - effective_capture_ns).max(0) as f64) / 1e9;
         let row = json!({
             "sample_id": sample_id,
             "image": image_rel,
@@ -1580,7 +1807,8 @@ impl WholeMouthRecording {
 
         let row_snapshot = inner.images[idx].clone();
         let feed_result = if let Some(guide) = inner.guide.as_mut() {
-            if guide.feed(&row_snapshot) {
+            let sample_time = guide_now.unwrap_or_else(|| (guide.clock)()) - lag_s;
+            if guide.feed_at(&row_snapshot, Some(sample_time)) {
                 let step_id = guide.step().map(|s| s.id.clone());
                 let auto_finish = guide.automatic && !guide.candidates().is_empty();
                 Some((step_id, auto_finish))
@@ -2661,13 +2889,47 @@ mod tests {
         end_h.payload_bytes = 0;
         assert!(!cap.on_frame(&end_h, b"").unwrap());
         assert!(!cap.on_frame(&make_header(1, 8, None), b"bad").unwrap());
+        // Truncated scan with matching wire payload_bytes must also be rejected strictly.
+        let full_jpeg = jpeg_data();
+        let truncated = &full_jpeg[..full_jpeg.len().saturating_sub(24)];
+        let mut trunc_h = make_header(1, 8, None);
+        trunc_h.payload_bytes = truncated.len() as u32;
+        assert!(!cap.on_frame(&trunc_h, truncated).unwrap());
+        // EOI-terminated truncated scan (missing MCUs before FF D9) must also be rejected strictly.
+        let mut eoi_truncated = full_jpeg[..full_jpeg.len().saturating_sub(40)].to_vec();
+        eoi_truncated.extend_from_slice(&[0xFF, 0xD9]);
+        let mut eoi_trunc_h = make_header(1, 8, None);
+        eoi_trunc_h.payload_bytes = eoi_truncated.len() as u32;
+        assert!(!cap.on_frame(&eoi_trunc_h, &eoi_truncated).unwrap());
+        assert_eq!(cap.invalid_image_count(), 3);
         assert_eq!(cap.status()["images"], json!(0));
+        // Valid highly-compressible 400x400 solid frames must pass strict validation.
+        for fill in [0u8, 128u8, 255u8] {
+            let mut solid = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut solid, 95)
+                .encode(&vec![fill; 400 * 400], 400, 400, image::ExtendedColorType::L8)
+                .unwrap();
+            assert!(validate_strict_jpeg_400x400(&solid).is_ok());
+        }
 
         // Guide cannot finish with no frames.
         cap.advance("ready", None, None).unwrap();
         assert!(cap.advance("finish", None, None).is_err());
         assert_eq!(cap.status()["guide"]["phase"], json!("hold"));
         assert_eq!(cap.status()["guide"]["completed"], json!([]));
+
+        // Backlog frame captured before entering hold must not be mislabeled with the new step's prompt_id.
+        let now_ns = crate::wire::monotonic_ns();
+        assert!(cap
+            .on_frame_at(
+                &make_header(99, 8, Some(500_000)),
+                jpeg_data(),
+                Some(now_ns - 500_000_000),
+                None,
+            )
+            .unwrap());
+        assert_eq!(cap.status()["guide"]["frames"], json!(0));
+        assert!(cap.samples()[0].get("prompt_id").is_none());
 
         // Gap > 250ms resets hold frames.
         cap.on_frame(&make_header(1, 8, Some(1)), jpeg_data()).unwrap();

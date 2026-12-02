@@ -2,6 +2,19 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0-beta.5] - 2026-12-03
+
+### Fixed
+- **Headset LAN streaming resilience under heavy Wi-Fi load**: Prevented false disconnects during high-bitrate Virtual Desktop streaming (300–500 Mbps). `ptj_ipc_daemon` now monitors kernel send-queue depth (`TIOCOUTQ`), drops superseded frames before writing to a congested socket, expands `SO_SNDBUF` to 256 KB with a 5 s send timeout, offloads `LABELS`/`EYES` writes to a dedicated writer thread, polls closed stock subscribers immediately while preserving healthy incumbents, and holds the tracking lease for a 5 s grace period on disconnects so fast reconnects avoid cold-restarting the headset cameras.
+- **PC Studio automatic reconnection, PSL1 recovery & Cymple eye relay hardening**: Live whole-mouth tracking, PSL1 stock results, and Cymple eye relay now automatically reconnect with exponential backoff (0.5–5 s) and cancellable, identity-verified LAN rediscovery (strictly matching session identity without switching to a different headset). Single corrupt JPEG frames no longer terminate live tracking or poison managed recording errors, `sync_clock` tolerates transient `PING` drops while failing fast on unreachable hosts, and clock drift uncertainty is unified across frame and stock freshness checks.
+- **Recording integrity & startup safety**: Hardened managed and guided recording startup with transactional commit/rollback and generation-verified readiness, preserved receive/capture timestamps to prevent queue backlog from mislabeling poses, added strict baseline and progressive `400×400` JPEG validation before archiving (quarantining corrupt or truncated payloads and aborting on sustained corrupt streams), and separated full-status guide freshness from expression polling and tab wakeups.
+- **Windows packaging & external-user UX**: Hardened the Windows installer, portable packaging, update checking, and runtime error guidance (clearer model download and Visual C++ runtime diagnostics, cleaner settings discard behavior, and hidden unavailable training actions for end users).
+- **Warm-dark UI & icon refresh across headset panel and PC Studio**: Unified both the on-headset **PicoET-Enhance** companion app and **PicoET PC Studio** on the warm-dark visual language and updated app icon, and cleared PICO Dock's icon cache during Magisk installation so upgrades display the new icon immediately.
+
+### Notes & Caveats
+- `versionCode` is 37. The `PTJIPC5` shared-memory layout, `PTJ1` / `PSL1` / `PSE1` wire protocols, and default Lite v2 model weights (`pico_mouth50_lite_v2.onnx`, 22 MB FP32) are unchanged; existing model files, calibration profiles, and settings survive upgrades.
+- Both the headset Magisk module and PC Studio are updated in `v2.9.0-beta.5`; update both sides for full Wi-Fi jitter tolerance and automatic reconnect recovery.
+
 ## [2.9.0-beta.4] - 2026-12-01
 
 ### Features

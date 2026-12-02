@@ -1,6 +1,6 @@
 # PicoET-Enhance LAN Camera & Result Protocol
 
-The optional headset source exposes the mouth, wearer's left eye and wearer's right eye to independent LAN clients. The PC workbench uses the same service as other clients. With this branch's module and companion installed, enable **PicoET-Enhance → LAN cameras**. Sharing defaults off and remembers your choice. See [TONGUE.md](TONGUE.md#2-build-and-start-the-headset-source) for setup and standalone developer diagnostics.
+**English** | [简体中文](CAMERA-PROTOCOL_zh.md)
 
 Developer specification for the headset's optional LAN camera streaming service and numerical expression result side channels.
 
@@ -67,7 +67,9 @@ Send the exact ASCII datagram `PICO_CAMERA_DISCOVER_V1\n` to **UDP 45681** via b
 
 ### HTTP Catalog
 
-The bundled Python discovery helper probes every local IPv4 interface, then checks the HTTP catalog and the PTC1 owner before returning results. This also covers PCs whose default route points at a VPN (PC Studio's native Rust implementation lives in `pc-studio/src-tauri/src/discovery.rs`):
+`GET /cameras` and `GET /` on any of the three TCP ports return the same JSON catalog (`200 OK`, `Cache-Control: no-store`, `Connection: close`). When the daemon is not attached to a verified service instance, it returns `503 Service Unavailable`. Unrecognized paths return `404 Not Found`.
+
+The bundled Python discovery helper probes every local IPv4 interface (so it works even when the PC's default route points to a VPN) and cross-checks both HTTP `/cameras` and TCP `CONTEXT` (PC Studio's native Rust implementation lives in `pc-studio/src-tauri/src/discovery.rs`):
 
 ```powershell
 python camera-source/checks/protocol_client.py --cameras
@@ -140,7 +142,7 @@ with urlopen("http://<headset-ip>:45681/stream.mjpg", timeout=10) as stream:
         output.write(jpeg)
 ```
 
-Close the connection to unsubscribe. Eight image consumers may share each stream, mixing MJPEG and PTJ1. An additional HTTP subscription receives 503. Stream connections (`GET /stream.mjpg`, `JPEG`, `PAIR`, `LABELS`, `EYES`) are strictly **receive-only after their initial command/request**: any unexpected bytes sent by the client cause immediate disconnect. There is no application-level heartbeat on idle streams; the managed daemon uses a 1200 ms per-frame image write deadline and Linux TCP keepalive (`10s` idle, `3s`×3 probes) plus `TCP_USER_TIMEOUT` (`15s`). Each image consumer has its own writer and one pending compressed frame; slow consumers may skip frames or be disconnected after the write deadline. Other consumers continue, and their JPEG bytes come from the same single encoding of that source frame.
+### Binary `PTJ1` Stream (`JPEG\n` & `PAIR\n`)
 
 Open a fresh TCP connection to the target stream's port and send `JPEG\n` (no HTTP envelope). The server streams framed packets consisting of a **128-byte little-endian header** (`<4sHHII12Q4I`, `camera-source/core/ptj_source.h`) followed by `payload_bytes` payload bytes:
 
@@ -179,44 +181,48 @@ Both result side channels are **opt-in** under **LAN broadcast → Result sharin
 
 - Each side channel allows at most **1** concurrent subscriber. Duplicate or refused connections close immediately with EOF.
 - Disabling a result toggle closes the active result subscriber with EOF (no `END` frame) without interrupting camera image feeds or PicoFacialBridge.
-- PC Studio's camera preview and Cymple eye relay subscribe only to image streams and never open `LABELS` or `EYES`.
+- PC Studio's pure camera preview and Cymple eye relay subscribe only to image streams and never open `LABELS` or `EYES`; whole-mouth tracking (`TONGUE.md`) opens `LABELS` during live hybrid inference or when **Receive headset mouth results** is enabled during recording.
 - Reference Python decoders live in `camera-source/checks/protocol_client.py` (`read_capture_context`, `read_stock`, and `read_eye`); PC Studio's native Rust protocol implementations live in `pc-studio/src-tauri/src/wire.rs`, `pc-studio/src-tauri/src/stock.rs`, and `pc-studio/src-tauri/src/discovery.rs`.
 
-Before collecting metadata, send `CONTEXT\n` on a separate control connection. Its 24-byte response is `<4sHHQQ>`: magic `PTC1`, version 1, size 24, capture session, service generation. When the daemon is not attached to a verified service instance, `CONTEXT\n` closes immediately with 0 bytes (EOF). Re-handshake after a service/session change. `PING\n` returns two uint64 monotonic nanosecond values: request received and response prepared.
+### Mouth Results (`PSL1` via `LABELS\n`)
 
 Enable **Mouth** under **Result sharing**, then send `LABELS\n` on a fresh TCP connection to the **`mouth` port** (default `45681`).
 
 `PSL1` records are produced by the enhancement hook, so **PicoET-Enhance must be active in enhanced mode (`dual/on`)**, not stock `off` (if the hook attaches after camera startup, the camera adapter binds the sink automatically on its control loop).
 
-Each little-endian 640-byte `PSL1` record has Python layout `<4sHHII9QiI134f2I` (`camera-source/stock_record.h`):
+Each little-endian **640-byte** record has Python struct format `<4sHHII9QiI134f2I` (`camera-source/stock_record.h`):
 
-| Offset | Type | Fields, in order |
-|---:|---|---|
-| 0 | 4 bytes | `PSL1` |
-| 4 | 2×uint16 | `version=1`, `header_bytes=96` |
-| 8 | 2×uint32 | `record_bytes=640`, `flags` (bit 0 `VALID=1`, bit 1 `ASSOCIATED=2`, bit 2 `WARMUP=4`) |
-| 16 | 9×uint64 | `capture_session_id`, `service_generation`, `source_seq`, `mouth_sensor_ns`, `stock_input_ns`, `vendor_ns`, `raw_identity`, `produced_mono_ns`, `label_seq` |
-| 88 | int32, uint32 | `classification`, `stages=15` |
-| 96 | 33×float32 | `raw33` |
-| 228 | 33×float32 | `instant33` |
-| 360 | 33×float32 | `final33` |
-| 492 | 2×float32 | `quality2` |
-| 500 | 33×float32 | `instant_preclamp33` |
-| 632 | 2×uint32 | `reserved[2]` (always `0` on wire) |
-
-On the module-managed source, enable **Mouth** under **LAN broadcast → Result sharing** to allow `LABELS` subscriptions while broadcasting (`PSL1` records are produced by the enhancement hook, so `PicoET-Enhance` must be active in enhancement mode rather than stock `off`; if the hook attaches after camera startup, the camera payload automatically binds the stock sink on its control loop). Result sharing defaults off and remembers your choice. Turning it off rejects new label connections and closes the current one with EOF (no `END` frame) without interrupting images. One label client can subscribe at a time; a second concurrent `LABELS\n` connection closes immediately with EOF while the first is alive. Third-party clients may reconnect when it is enabled again.
-
-The PC workbench opens a `LABELS` subscription during live inference whenever any active channel uses headset stock output (for example the default curated/hybrid blend), and at the start of a recording when **Receive headset mouth results** is selected. Pure image preview does not open it. **Training label stage** still controls how training labels are derived. If the label connection is unavailable, images continue and missing labels remain unknown.
+| Offset | Type | Fields (in order) |
+| ---: | --- | --- |
+| `0` | `char[4]` | `magic` (`"PSL1"`) |
+| `4` | `2 × uint16` | `version` (`1`), `header_bytes` (`96`) |
+| `8` | `2 × uint32` | `record_bytes` (`640`), `flags` (bit 0 `VALID = 1`, bit 1 `ASSOCIATED = 2`, bit 2 `WARMUP = 4`) |
+| `16` | `9 × uint64` | `capture_session_id`, `service_generation`, `source_seq`, `mouth_sensor_ns`, `stock_input_ns`, `vendor_ns`, `raw_identity`, `produced_mono_ns`, `label_seq` |
+| `88` | `int32`, `uint32` | `classification`, `stages` (`15`) |
+| `96` | `33 × float32` | `raw33` — raw mouth model output |
+| `228` | `33 × float32` | `instant33` — action-postprocessed, clamped, before temporal filtering |
+| `360` | `33 × float32` | `final33` — final temporally filtered output |
+| `492` | `2 × float32` | `quality2` — two mouth quality scores |
+| `500` | `33 × float32` | `instant_preclamp33` — action-postprocessed before `[0, 1]` clamping |
+| `632` | `2 × uint32` | `reserved[2]` (always `0` on wire) |
 
 **Image pairing contract**: `PSL1` records and `PTJ1` images arrive on independent TCP connections. Pair **only** records with `ASSOCIATED` (`flags & 2`) set, matching strictly on `(capture_session_id, service_generation, source_seq, mouth_sensor_ns, vendor_ns, raw_identity)`. Leave missing records or images unmatched — never pair by arrival order or nearest timestamp.
 
 ### Eye Expression Results (`PSE1`)
 
-Enable **Both eyes** under **LAN broadcast → Result sharing** in the companion. It defaults off independently of mouth results. To receive both eyes, send `EYES\n` on a new TCP connection to the advertised `eye_left` port. Turning the switch off disconnects the result subscriber with EOF (no `END` frame) without interrupting image or mouth streams. One eye-result subscriber is supported at a time; refused or duplicate `EYES\n` connections close immediately with EOF.
+Enable **Both eyes** under **Result sharing**, then send `EYES\n` on a fresh TCP connection to the **`eye_left` port** (default `45682`). One connection carries both eyes.
 
 Each little-endian **320-byte** record has Python struct format `<4sHHII6Q64f` (`camera-source/stock_record.h`):
 
-The payload contains `raw24` (20 expression and four original quality values), `post20` (before clamping), and `final20` (after temporal filtering). Each expression vector is left then right, ten values each: brow down, inner brow up, outer brow up, blink, look down/in/out/up, squint, wide. PSE1 is not a gaze-ray or pupil-position stream. Eye timestamps describe inference inputs; they do not assert a match to individual camera images or independent exposure times. The Rust decoder is `pc-studio/src-tauri/src/stock.rs` (`EyeRecord::unpack`), and the Python host-check reader is `camera-source/checks/protocol_client.py:read_eye`.
+| Offset | Type | Fields (in order) |
+| ---: | --- | --- |
+| `0` | `char[4]` | `magic` (`"PSE1"`) |
+| `4` | `2 × uint16` | `version` (`1`), `header_bytes` (`64`) |
+| `8` | `2 × uint32` | `record_bytes` (`320`), `flags` (bit 0 left updated, bit 1 right updated, bit 2 left valid, bit 3 right valid) |
+| `16` | `6 × uint64` | `capture_session_id`, `service_generation`, `sequence`, `left_source_ns`, `right_source_ns`, `produced_mono_ns` |
+| `64` | `24 × float32` | `raw24` — 20 raw expression channels + 4 original quality values |
+| `160` | `20 × float32` | `post20` — action-postprocessed expressions before clamping |
+| `240` | `20 × float32` | `final20` — final temporally filtered expressions |
 
 - Each 20-element expression vector is ordered **left eye (indices `0..9`), then right eye (indices `10..19`)**:
   `BrowDown`, `BrowInnerUp`, `BrowOuterUp`, `Blink`, `LookDown`, `LookIn`, `LookOut`, `LookUp`, `Squint`, `Wide`.

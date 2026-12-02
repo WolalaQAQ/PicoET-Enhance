@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
     for (auto& image : c.images) { image.producer.session_id = c.session; image.producer.running = 1; }
     PTJConfig config{}; config.struct_bytes = sizeof(config); config.session_id = c.session;
     config.port = argc >= 3 ? uint16_t(std::atoi(argv[2])) : 45681;
-    config.send_timeout_ms = 1200;
+    config.send_timeout_ms = 5000;
     PTJSource* cores[PTJ_STREAMS]{};
     if (!config.port || config.port > 65533) failure(c, CoreBind, EINVAL);
     for (uint32_t stream = 0; stream < PTJ_STREAMS && c.state != Failed; ++stream) {
@@ -219,6 +219,8 @@ int main(int argc, char** argv) {
 #if defined(__ANDROID__)
     StallWatchdog watchdog;
     uint64_t eye_received = 0;
+    uint64_t lease_grace_until = 0;
+    bool prev_wanted = false;
 #endif
     uint32_t observed_capture_epoch[PTJ_STREAMS]{};
     Request request;
@@ -272,8 +274,30 @@ int main(int argc, char** argv) {
         const bool eye_wanted = eye_subscription != 0;
         const bool wanted = image_wanted || stock_wanted || eye_wanted;
 #if defined(__ANDROID__)
-        demand.want(!stopping && wanted);
-        if (!wanted && epoch_bumped_for_start.load(std::memory_order_relaxed)) {
+        static constexpr uint64_t lease_grace_ns = 5000000000ULL;
+        bool lease_wanted = false;
+        if (stopping) {
+            lease_grace_until = 0;
+            prev_wanted = false;
+            lease_wanted = false;
+        } else if (wanted) {
+            lease_grace_until = 0;
+            prev_wanted = true;
+            lease_wanted = true;
+        } else {
+            if (prev_wanted) {
+                lease_grace_until = now + lease_grace_ns;
+                prev_wanted = false;
+            }
+            if (lease_grace_until && now < lease_grace_until) {
+                lease_wanted = true;
+            } else {
+                lease_grace_until = 0;
+                lease_wanted = false;
+            }
+        }
+        demand.want(lease_wanted);
+        if (!lease_wanted && epoch_bumped_for_start.load(std::memory_order_relaxed)) {
             const auto ds = demand.snapshot();
             if (!ds.busy && !ds.active) epoch_bumped_for_start.store(false, std::memory_order_release);
         }

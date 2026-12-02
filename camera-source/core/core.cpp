@@ -30,6 +30,7 @@ static bool would_block(int e) { return e == WSAEWOULDBLOCK; }
 static void close_socket(Socket s) { closesocket(s); }
 static void nonblocking(Socket s) { u_long one = 1; ioctlsocket(s, FIONBIO, &one); }
 static int poll_sockets(PollFD* p, unsigned n, int ms) { return WSAPoll(p, n, ms); }
+static int socket_outq_bytes(Socket) { return -1; }
 static uint64_t mono_ns() {
     LARGE_INTEGER now, freq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
     return uint64_t(now.QuadPart / freq.QuadPart) * 1000000000ULL +
@@ -42,6 +43,7 @@ static uint64_t process_id() { return GetCurrentProcessId(); }
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +55,15 @@ static bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == 
 static void close_socket(Socket s) { close(s); }
 static void nonblocking(Socket s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 static int poll_sockets(PollFD* p, unsigned n, int ms) { return poll(p, n, ms); }
+static int socket_outq_bytes(Socket s) {
+#if defined(TIOCOUTQ)
+    int queued = 0;
+    return ioctl(s, TIOCOUTQ, &queued) == 0 && queued >= 0 ? queued : -1;
+#else
+    (void)s;
+    return -1;
+#endif
+}
 static uint64_t mono_ns() {
     timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t);
     return uint64_t(t.tv_sec) * 1000000000ULL + uint64_t(t.tv_nsec);
@@ -124,6 +135,8 @@ struct PTJSource {
     Counters stats;
     bool results_allowed = true;
     std::shared_ptr<Client> stock_client;
+    std::vector<std::shared_ptr<Client>> retired_stock_clients;
+    std::condition_variable stock_changed;
     std::array<ResultPacket, 16> stock_records;
     size_t stock_head = 0, stock_size = 0;
     uint64_t stock_connection = 0;
@@ -251,13 +264,54 @@ static void cancel_jpeg_client(Client& client) {
 #endif
     client.changed.notify_all();
 }
+static bool socket_dead_nonblocking(Socket fd) {
+    PollFD pfd{fd, 0, 0};
+    const int rc = poll_sockets(&pfd, 1, 0);
+    if (rc < 0) return socket_error() != EINTR;
+    return rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+}
 static void jpeg_writer(PTJSource& s, Client& client) {
+    // When running with production timeouts (>200 ms), gate writes on kernel TIOCOUTQ so
+    // Wi-Fi jitter drops stale intermediate frames instead of stuffing SO_SNDBUF and kicking.
+    static constexpr int jpeg_outq_limit = 65536;
+    uint64_t congested_since = 0;
     while (s.running && !client.closed) {
         std::shared_ptr<const EncodedFrame> frame;
         {
             std::unique_lock<std::mutex> lock(client.mutex);
-            client.changed.wait(lock, [&] { return client.pending || !s.running || client.closed; });
+            if (congested_since) {
+                client.changed.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                    return !s.running || client.closed;
+                });
+            } else {
+                client.changed.wait(lock, [&] {
+                    return client.pending || !s.running || client.closed;
+                });
+            }
             if (!s.running || client.closed) break;
+            if (s.timeout_ms > 200) {
+                const int queued = socket_outq_bytes(client.fd);
+                if (queued >= jpeg_outq_limit) {
+                    const uint64_t now = mono_ns();
+                    if (!congested_since) congested_since = now;
+                    if (socket_dead_nonblocking(client.fd)) {
+                        ++s.stats.send_errors;
+                        lock.unlock();
+                        cancel_jpeg_client(client);
+                        break;
+                    }
+                    if (now - congested_since >= uint64_t(s.timeout_ms) * 1000000ULL) {
+                        ++s.stats.send_errors;
+                        ++s.stats.send_timeouts;
+                        lock.unlock();
+                        cancel_jpeg_client(client);
+                        break;
+                    }
+                    continue;
+                }
+                congested_since = 0;
+            }
+            if (!client.pending) continue;
             frame = std::move(client.pending);
         }
         const uint64_t deadline = mono_ns() + uint64_t(s.timeout_ms) * 1000000ULL;
@@ -442,40 +496,113 @@ static void encode_loop(PTJSource& s) {
     }
 }
 
-static void drop_stock_client(PTJSource& s, const std::shared_ptr<Client>& client) {
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.stock_client != client) return;
-    s.stock_client.reset(); s.stock_size = 0;
+static void cancel_stock_client_locked(PTJSource& s, const std::shared_ptr<Client>& client) {
+    if (!client) return;
+    client->closed = true;
+#if defined(_WIN32)
+    shutdown(client->fd, SD_BOTH);
+#else
+    shutdown(client->fd, SHUT_RDWR);
+#endif
+    if (s.stock_client == client) {
+        s.retired_stock_clients.push_back(std::move(s.stock_client));
+        s.stock_size = 0;
+    }
 }
-static void send_stock(PTJSource& s) {
-    const uint64_t budget_ns = uint64_t(std::min<uint32_t>(s.timeout_ms, 100)) * 1000000ULL;
-    const uint64_t min_slice_ns = std::min<uint64_t>(budget_ns / 2, 20000000ULL);
-    const uint64_t batch_deadline = mono_ns() + budget_ns;
-    for (size_t sent = 0; sent < s.stock_records.size(); ++sent) {
-        const uint64_t now = mono_ns();
-        if (sent && now + min_slice_ns >= batch_deadline) return;
-        std::shared_ptr<Client> client;
-        ResultPacket record;
-        bool present = false;
+static void stock_writer(PTJSource& s, Client& client) {
+    static constexpr int stock_outq_limit = 32768;
+    uint64_t congested_since = 0;
+    while (s.running && !client.closed) {
+        ResultPacket record{};
+        bool have_record = false;
         {
-            std::lock_guard<std::mutex> lock(s.mutex);
-            client = s.stock_client;
-            if (client && s.stock_size) {
+            std::unique_lock<std::mutex> lock(s.mutex);
+            s.stock_changed.wait(lock, [&] {
+                return !s.running || client.closed ||
+                       (s.stock_client.get() == &client && s.stock_size > 0);
+            });
+            if (!s.running || client.closed || s.stock_client.get() != &client) break;
+            if (s.timeout_ms > 200) {
+                const int queued = socket_outq_bytes(client.fd);
+                if (queued >= stock_outq_limit) {
+                    const uint64_t now = mono_ns();
+                    if (!congested_since) congested_since = now;
+                    // Keep only the freshest result record while congested.
+                    if (s.stock_size > 1) {
+                        s.stock_head = (s.stock_head + s.stock_size - 1) % s.stock_records.size();
+                        s.stock_size = 1;
+                    }
+                    if (socket_dead_nonblocking(client.fd)) {
+                        ++s.stats.send_errors;
+                        cancel_stock_client_locked(s, s.stock_client);
+                        break;
+                    }
+                    if (now - congested_since >= uint64_t(s.timeout_ms) * 1000000ULL) {
+                        ++s.stats.send_errors;
+                        ++s.stats.send_timeouts;
+                        cancel_stock_client_locked(s, s.stock_client);
+                        break;
+                    }
+                    s.stock_changed.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                        return !s.running || client.closed || s.stock_client.get() != &client;
+                    });
+                    continue;
+                }
+                congested_since = 0;
+            }
+            if (s.stock_size > 0) {
                 record = s.stock_records[s.stock_head];
                 s.stock_head = (s.stock_head + 1) % s.stock_records.size();
-                --s.stock_size; present = true;
+                --s.stock_size;
+                have_record = true;
             }
         }
-        if (!client) return;
-        char byte;
-        const int n = recv(client->fd, &byte, 1, MSG_PEEK);
-        if (n == 0 || n > 0 || (n < 0 && !would_block(socket_error()))) { drop_stock_client(s, client); return; }
-        if (!present) return;
-        const uint64_t deadline = sent ? batch_deadline : (now + budget_ns);
-        if (write_all(s, client->fd, record.bytes.data(), record.size, deadline) != IOResult::Ok) {
-            drop_stock_client(s, client);
-            return;
+        if (!have_record) continue;
+        const uint64_t deadline = mono_ns() + uint64_t(s.timeout_ms) * 1000000ULL;
+        const IOResult result = write_all(s, client.fd, record.bytes.data(), record.size, deadline);
+        if (result != IOResult::Ok) {
+            ++s.stats.send_errors;
+            if (result == IOResult::Timeout) ++s.stats.send_timeouts;
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (s.stock_client.get() == &client) cancel_stock_client_locked(s, s.stock_client);
+            else client.closed = true;
+            break;
         }
+    }
+    client.done = true;
+}
+static void reap_stock_clients(PTJSource& s) {
+    std::shared_ptr<Client> active;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        active = s.stock_client;
+    }
+    if (active) {
+        char byte;
+        const int n = recv(active->fd, &byte, 1, MSG_PEEK);
+        if (n == 0 || n > 0 || (n < 0 && !would_block(socket_error()))) {
+            {
+                std::lock_guard<std::mutex> lock(s.mutex);
+                cancel_stock_client_locked(s, active);
+            }
+            s.stock_changed.notify_all();
+        }
+    }
+    std::vector<std::shared_ptr<Client>> to_join;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        auto it = s.retired_stock_clients.begin();
+        while (it != s.retired_stock_clients.end()) {
+            if ((*it)->done) {
+                to_join.push_back(std::move(*it));
+                it = s.retired_stock_clients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& c : to_join) {
+        if (c->writer.joinable()) c->writer.join();
     }
 }
 static std::string camera_catalog(PTJSource& s) {
@@ -653,20 +780,17 @@ static void dispatch_command(PTJSource& s, Socket fd, const char* command, uint6
         }
     } else if ((!s.stream_id && !std::strcmp(command, "LABELS")) ||
                (s.stream_id == PTJ_EYE_LEFT && !std::strcmp(command, "EYES"))) {
+        reap_stock_clients(s);
         auto client = std::make_shared<Client>(fd, false);
-        std::shared_ptr<Client> existing;
-        {
-            std::lock_guard<std::mutex> lock(s.mutex);
-            existing = s.stock_client;
-        }
-        if (existing) {
-            char byte;
-            const int n = recv(existing->fd, &byte, 1, MSG_PEEK);
-            if (n == 0 || n > 0 || (n < 0 && !would_block(socket_error()))) drop_stock_client(s, existing);
-        }
         std::lock_guard<std::mutex> lock(s.mutex);
         if (s.running && s.results_allowed && !s.stock_client) {
-            s.stock_client = std::move(client); ++s.stock_connection;
+            s.stock_client = client;
+            ++s.stock_connection;
+            try {
+                client->writer = std::thread(stock_writer, std::ref(s), std::ref(*client));
+            } catch (...) {
+                s.stock_client.reset();
+            }
         }
     } else close_socket(fd);
 }
@@ -717,7 +841,7 @@ static PendingState advance_pending(PTJSource& s, PendingClient& p) {
 }
 static void configure_client_socket(const PTJSource& s, Socket fd) {
     nonblocking(fd);
-    int one = 1, buffer = s.timeout_ms > 200 ? 131072 : 32768;
+    int one = 1, buffer = s.timeout_ms > 200 ? 262144 : 32768;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
 #if defined(__linux__)
@@ -737,15 +861,16 @@ static void server_loop(PTJSource& s) {
     std::vector<PendingClient> pending_clients;
     std::vector<PollFD> polls;
     while (s.running) {
-        send_stock(s);
+        reap_stock_clients(s);
         reap_jpeg_clients(s);
         // Detect an idle subscriber disappearing, even when there are no sources.
-        std::shared_ptr<Client> current;
+        std::shared_ptr<Client> current, active_stock;
         bool has_stock = false, has_jpeg = false;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             current = s.client;
-            has_stock = s.stock_client != nullptr;
+            active_stock = s.stock_client;
+            has_stock = active_stock != nullptr || !s.retired_stock_clients.empty();
             has_jpeg = !s.jpeg_clients.empty();
         }
         if (current) {
@@ -754,7 +879,7 @@ static void server_loop(PTJSource& s) {
             // Stream connections are receive-only after their command.
             else if (n > 0) drop_client(s, current);
         }
-        int wait_ms = has_stock ? 1 : ((current || has_jpeg) ? 20 : 200);
+        int wait_ms = (has_stock || current || has_jpeg) ? 20 : 200;
         if (!pending_clients.empty()) wait_ms = std::min(wait_ms, 20);
 #if defined(_WIN32)
         // Windows has no self-pipe in WSAPoll; cap idle wait so shutdown stays fast.
@@ -770,6 +895,7 @@ static void server_loop(PTJSource& s) {
         const size_t pending_offset = 2;
 #endif
         for (const auto& p : pending_clients) polls.push_back(PollFD{p.fd, POLLIN, 0});
+        if (active_stock && !active_stock->closed) polls.push_back(PollFD{active_stock->fd, POLLIN, 0});
         const int ready = poll_sockets(polls.data(), unsigned(polls.size()), wait_ms);
         const uint64_t now = mono_ns();
 #if !defined(_WIN32)
@@ -894,18 +1020,16 @@ extern "C" int ptj_start(const PTJConfig* config, PTJSource** out) {
 }
 extern "C" uint64_t ptj_session_id(const PTJSource* s) { return s ? s->session : 0; }
 extern "C" void core_ptj_allow_results(PTJSource* s, bool allowed) {
-    std::lock_guard<std::mutex> lock(s->mutex);
-    s->results_allowed = allowed;
-    if (!allowed && s->stock_client) {
-        // send_stock can still hold a reference; shut down before reporting the gate closed.
-#if defined(_WIN32)
-        shutdown(s->stock_client->fd, SD_BOTH);
-#else
-        shutdown(s->stock_client->fd, SHUT_RDWR);
-#endif
-        s->stock_client.reset();
-        s->stock_size = 0;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->results_allowed = allowed;
+        if (!allowed && s->stock_client) {
+            cancel_stock_client_locked(*s, s->stock_client);
+            notify = true;
+        }
     }
+    if (notify) s->stock_changed.notify_all();
 }
 extern "C" PTJ_API int core_ptj_bind_capture_context(PTJSource* s, uint64_t session, uint64_t generation) {
     if (!s || !generation) return PTJ_INVALID;
@@ -919,7 +1043,7 @@ extern "C" PTJ_API int core_ptj_bind_capture_context(PTJSource* s, uint64_t sess
 extern "C" PTJ_API uint64_t core_ptj_stock_subscription(const PTJSource* s) {
     if (!s) return 0;
     std::lock_guard<std::mutex> lock(s->mutex);
-    return s->running && s->stock_client ? s->stock_connection : 0;
+    return s->running && s->stock_client && !s->stock_client->closed ? s->stock_connection : 0;
 }
 template<class Record>
 static int submit_result(PTJSource* s, const Record* record, uint64_t subscription, uint32_t stream) {
@@ -934,6 +1058,8 @@ static int submit_result(PTJSource* s, const Record* record, uint64_t subscripti
     auto& packet = s->stock_records[(s->stock_head + s->stock_size++) % s->stock_records.size()];
     packet.size = sizeof(Record);
     std::memcpy(packet.bytes.data(), record, packet.size);
+    lock.unlock();
+    s->stock_changed.notify_all();
     return PTJ_ACCEPTED;
 }
 extern "C" PTJ_API int core_ptj_submit_stock(PTJSource* s, const PTJStockRecord* record, uint64_t subscription) {
@@ -1031,6 +1157,9 @@ static void signal_stop_locked(PTJSource& s) {
         std::lock_guard<std::mutex> client_lock(client->mutex);
         client->changed.notify_all();
     }
+    if (s.stock_client) s.stock_client->closed = true;
+    for (const auto& client : s.retired_stock_clients) client->closed = true;
+    s.stock_changed.notify_all();
 #if !defined(_WIN32)
     if (s.wakeup[1] >= 0) {
         const char wake = 1;
@@ -1068,8 +1197,16 @@ extern "C" void ptj_stop(PTJSource* s) {
     if (s->server.joinable()) s->server.join();
     if (s->worker.joinable()) s->worker.join();
     std::vector<std::shared_ptr<Client>> clients;
-    { std::lock_guard<std::mutex> lock(s->mutex); clients = s->jpeg_clients; }
+    std::vector<std::shared_ptr<Client>> stock_clients;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        clients = s->jpeg_clients;
+        if (s->stock_client) stock_clients.push_back(s->stock_client);
+        for (const auto& sc : s->retired_stock_clients) stock_clients.push_back(sc);
+    }
     for (const auto& client : clients)
+        if (client->writer.joinable()) client->writer.join();
+    for (const auto& client : stock_clients)
         if (client->writer.joinable()) client->writer.join();
     // Never append END behind a failed/partial frame; close terminates that connection.
     std::shared_ptr<Client> current;
@@ -1077,9 +1214,12 @@ extern "C" void ptj_stop(PTJSource* s) {
         std::lock_guard<std::mutex> lock(s->mutex);
         current = std::move(s->client);
         s->jpeg_clients.clear();
-        s->stock_client.reset(); s->stock_size = 0;
+        s->stock_client.reset();
+        s->retired_stock_clients.clear();
+        s->stock_size = 0;
     }
     clients.clear(); // Close every socket before the last WSACleanup cancels outstanding I/O.
+    stock_clients.clear();
     if (current) {
         PTJHeader h{}; std::memcpy(h.magic, "PTJ1", 4);
         h.version = 1; h.header_bytes = 128; h.flags = PTJ_END; h.session_id = s->session;

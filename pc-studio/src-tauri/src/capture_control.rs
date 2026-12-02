@@ -128,22 +128,38 @@ impl CaptureControlInner {
             }
 
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !self.runtime.is_connected() {
+            let started_conn_gen = loop {
+                match self.runtime.capture_readiness() {
+                    crate::runtime::CaptureReadiness::Ready { conn_gen } => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        match self
+                            .runtime
+                            .recording_begin_verified(options.clone(), conn_gen)
+                        {
+                            Ok((_, committed_gen)) => break committed_gen,
+                            Err(crate::runtime::RecordingBeginError::GenerationChanged) => {
+                                // A reconnect completed between readiness check and begin; retry within deadline.
+                            }
+                            Err(crate::runtime::RecordingBeginError::Fatal(err)) => {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    crate::runtime::CaptureReadiness::Terminal(err) => return Err(err),
+                    crate::runtime::CaptureReadiness::Retrying => {}
+                }
                 if self.wait_stop(&stop_flag, Duration::from_millis(20)) {
                     return Ok(());
                 }
-                if let Some(err) = self.runtime.last_error() {
-                    return Err(err);
-                }
                 if Instant::now() >= deadline {
-                    return Err("Capture input did not connect".to_string());
+                    return Err(self
+                        .runtime
+                        .last_error()
+                        .unwrap_or_else(|| "Capture input did not connect".to_string()));
                 }
-            }
-
-            if stop_flag.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            self.runtime.recording("begin", options)?;
+            };
             {
                 let mut st = self.state.lock().unwrap();
                 if stop_flag.load(Ordering::Acquire) {
@@ -161,13 +177,16 @@ impl CaptureControlInner {
                 {
                     return Err(err.to_string());
                 }
-                if let Some(err) = self.runtime.last_error() {
-                    return Err(err);
-                }
                 let guide_phase = record
                     .get("guide")
                     .and_then(|g| g.get("phase"))
                     .and_then(|v| v.as_str());
+                if guide_phase == Some("finished") {
+                    break;
+                }
+                if let Some(err) = self.runtime.active_recording_error(started_conn_gen) {
+                    return Err(err);
+                }
                 if self.sealed_preset.is_some()
                     && !self.runtime.is_connected()
                     && guide_phase != Some("finished")
@@ -175,9 +194,7 @@ impl CaptureControlInner {
                     return Err("Camera stream ended before the sealed guide finished".to_string());
                 }
                 let rec_state = record.get("state").and_then(|v| v.as_str());
-                if guide_phase == Some("finished")
-                    || matches!(rec_state, Some("stopped") | Some("cancelled"))
-                {
+                if matches!(rec_state, Some("stopped") | Some("cancelled")) {
                     break;
                 }
             }

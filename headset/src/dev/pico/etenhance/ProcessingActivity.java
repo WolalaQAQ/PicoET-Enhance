@@ -15,9 +15,17 @@ import java.util.*;
 
 /** The tuning panel and shared styling for the companion's single activity. */
 abstract class ProcessingActivity extends Activity {
-    static final int BG = 0xff10151e, CARD = 0xff1b2533, LINE = 0xff344357, NAV = 0xff141c28;
-    static final int TEXT = 0xfff3f6fc, MUTED = 0xffa9b8ce, ACCENT = 0xff79e1c2, INK = 0xff10251e;
-    static final int AMBER = 0xffffcf80, TECH = 0xff9fc2ff;
+    static final int BG = 0xff1a1917, BG_DEEP = 0xff161513, CARD = 0xff252421, LINE = 0xff36342f, NAV = 0xff1e1d1b;
+    static final int INSET_LINE = 0xff2f2d29, RAISED = 0xff302e2a, RAISED_LINE = 0xff45423c, HOVER = 0xff5a554d, DIVIDER = 0xff2e2c28;
+    static final int TEXT = 0xfff0ece4, MUTED = 0xffa69f93, FAINT = 0xff787268, TECH = 0xffd8d2c7;
+    static final int ACCENT = 0xffd97757, ACCENT_PRESSED = 0xffc6613f, ACCENT_SOFT = 0xffe1a088, INK = 0xfffff8f3;
+    static final int ACCENT_TINT = 0x22d97757, SELECTED = 0xff3d2f28;
+    static final int AMBER = 0xffd9a05b, OK = 0xff96b79a, ERROR = 0xffe09284;
+    static final Typeface SERIF = Typeface.create(Typeface.SERIF, 400, false);
+    static final Typeface REGULAR = Typeface.create(Typeface.SANS_SERIF, 400, false);
+    static final Typeface MEDIUM = Typeface.create(Typeface.SANS_SERIF, 500, false);
+    static final Typeface STRONG = Typeface.create(Typeface.SANS_SERIF, 600, false);
+    static final Typeface MONO = Typeface.MONOSPACE;
     private static final String[] PRESETS = {"balanced", "responsive", "defaults", "raw"};
     private static final String[] GUIDE = {"read", "time", "flow"};
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -50,30 +58,66 @@ abstract class ProcessingActivity extends Activity {
     final LinearLayout row() { LinearLayout v = new LinearLayout(this); v.setGravity(Gravity.CENTER_VERTICAL); return v; }
     final TextView text(CharSequence value, int size, int color, boolean bold) {
         TextView v = new TextView(this); v.setText(value); v.setTextSize(size); v.setTextColor(color);
-        if (bold) v.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        v.setTypeface(bold ? STRONG : REGULAR);
         v.setIncludeFontPadding(false); v.setLineSpacing(dp(4), 1); return v;
     }
-    private GradientDrawable shape(int color, int border, int radius) {
-        GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius));
-        if (border != 0) d.setStroke(dp(1), border); return d;
+    /** Serif heading for titles, section headings and dialog titles. */
+    final TextView serif(CharSequence value, int size) {
+        TextView v = text(value, size, TEXT, false); v.setTypeface(SERIF); return v;
     }
+    final TextView dialogTitle(CharSequence value) {
+        TextView v = serif(value, 21); v.setPadding(dp(24), dp(22), dp(24), dp(4)); return v;
+    }
+    private GradientDrawable shape(int color, int border, int radius, float width) {
+        GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius));
+        if (border != 0) d.setStroke(Math.max(1, dp(width)), border); return d;
+    }
+    private GradientDrawable shape(int color, int border, int radius) { return shape(color, border, radius, 1); }
+    /** Interactive surface: the hairline warms on ray hover or focus, the fill deepens on press. */
     final void surface(View v, int color, int border) {
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x3079e1c2), shape(color, border, 12), null));
+        boolean primary = color == ACCENT;
+        int warm = primary || border == ACCENT ? ACCENT_SOFT : HOVER;
+        StateListDrawable states = new StateListDrawable();
+        states.setEnterFadeDuration(120); states.setExitFadeDuration(180);
+        states.addState(new int[]{-android.R.attr.state_enabled}, shape(color, border, 14));
+        states.addState(new int[]{android.R.attr.state_pressed}, shape(primary ? ACCENT_PRESSED : NAV, warm, 14));
+        states.addState(new int[]{android.R.attr.state_hovered}, shape(color, warm, 14, 1.5f));
+        states.addState(new int[]{android.R.attr.state_focused}, shape(color, warm, 14, 1.5f));
+        states.addState(new int[0], shape(color, border, 14));
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(primary ? 0x33ffffff : ACCENT_TINT), states, shape(0xffffffff, 0, 14)));
     }
     final Button button(String label, boolean primary) {
-        Button b = new Button(this); b.setText(label); b.setAllCaps(false); b.setTextSize(15);
+        Button b = new Button(this); b.setText(label); b.setAllCaps(false); b.setTextSize(15); b.setTypeface(MEDIUM);
+        b.setStateListAnimator(null);
         b.setTextColor(primary ? INK : TEXT); b.setMinHeight(dp(48)); b.setMinimumWidth(0);
-        b.setPadding(dp(16), dp(8), dp(16), dp(8)); surface(b, primary ? ACCENT : CARD, primary ? 0 : LINE); return b;
+        b.setPadding(dp(16), dp(8), dp(16), dp(8)); surface(b, primary ? ACCENT : RAISED, primary ? 0 : RAISED_LINE); return b;
     }
-    final void selected(Button b) { surface(b, 0xff27483f, 0xff4e8e7d); b.setTextColor(ACCENT); }
+    final void selected(Button b) { surface(b, SELECTED, ACCENT); b.setTextColor(TEXT); }
     final void gap(LinearLayout layout, int height) { View v = new View(this); layout.addView(v, new LinearLayout.LayoutParams(1, dp(height))); }
     final LinearLayout card(LinearLayout into) {
-        LinearLayout box = column(); box.setPadding(dp(22), dp(18), dp(22), dp(20)); box.setBackground(shape(CARD, LINE, 16));
+        LinearLayout box = column(); box.setPadding(dp(22), dp(18), dp(22), dp(20)); box.setBackground(shape(CARD, LINE, 18));
         into.addView(box, new LinearLayout.LayoutParams(-1, -2)); gap(into, 14); return box;
+    }
+    final View divider() { View v = new View(this); v.setBackgroundColor(DIVIDER); return v; }
+    final void tint(Switch toggle) {
+        int[][] states = {new int[]{android.R.attr.state_checked}, new int[]{}};
+        toggle.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, MUTED}));
+        toggle.setTrackTintList(new ColorStateList(states, new int[]{ACCENT, FAINT}));
+    }
+    final void tint(SeekBar slider) {
+        slider.setProgressTintList(ColorStateList.valueOf(ACCENT)); slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        slider.setProgressBackgroundTintList(ColorStateList.valueOf(RAISED_LINE));
+    }
+    /** Warm charcoal canvas with a whisper-soft terracotta paper light in the upper right. */
+    final Drawable canvas() {
+        GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{BG, BG_DEEP});
+        GradientDrawable glow = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x14d97757, 0x06d97757, 0x00d97757});
+        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT); glow.setGradientCenter(.82f, -.05f); glow.setGradientRadius(dp(720));
+        return new LayerDrawable(new Drawable[]{base, glow});
     }
     private TextView principle(String body) {
         TextView v = text(body, 13, TECH, false); v.setTextIsSelectable(true); v.setLineSpacing(dp(6), 1);
-        v.setPadding(dp(14), dp(12), dp(14), dp(12)); v.setBackground(shape(0xff172234, 0xff2c4566, 10)); return v;
+        v.setPadding(dp(14), dp(12), dp(14), dp(12)); v.setBackground(shape(NAV, INSET_LINE, 12)); return v;
     }
     private <T extends View> T control(T v) { formControls.add(v); return v; }
     private String presetKey(String action) { return action.replace('-', '_'); }
@@ -97,7 +141,8 @@ abstract class ProcessingActivity extends Activity {
 
     @Override public void onCreate(Bundle savedInstance) {
         super.onCreate(savedInstance);
-        getWindow().setStatusBarColor(BG); getWindow().setNavigationBarColor(BG);
+        getWindow().setStatusBarColor(BG); getWindow().setNavigationBarColor(BG_DEEP);
+        getWindow().setBackgroundDrawable(canvas());
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         preferences = getSharedPreferences("panel", MODE_PRIVATE);
         Configuration config = new Configuration(getResources().getConfiguration());
@@ -145,7 +190,7 @@ abstract class ProcessingActivity extends Activity {
     }
 
     private void buildScreen() {
-        LinearLayout root = column(); root.setBackgroundColor(BG);
+        LinearLayout root = column();
         LinearLayout header = row(); header.setPadding(dp(24), dp(6), dp(24), dp(8));
         header.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         LinearLayout wording = row(); wording.setPadding(0, 0, dp(12), 0);
@@ -172,22 +217,23 @@ abstract class ProcessingActivity extends Activity {
             String group = moment == null ? "" : moment.part();
             if (wide && !group.equals(part)) {
                 gap(list, part.isEmpty() ? 10 : 14);
-                TextView title = text(group.isEmpty() ? "" : s("part_" + group), 12, MUTED, true);
+                TextView title = text(group.isEmpty() ? "" : s("part_" + group).toUpperCase(Locale.ROOT), 11, FAINT, true); title.setLetterSpacing(.08f);
                 title.setPadding(dp(10), 0, 0, dp(6)); if (!group.isEmpty()) list.addView(title);
             }
             if (wide && group.isEmpty() && moment == null && !entry.equals("start") && !part.isEmpty()) { gap(list, 14); }
             part = group;
             Button item = button(s(moment == null ? "nav_" + entry : "m_" + entry), false); item.setTag("nav_" + entry);
-            item.setTextSize(14); item.setGravity(Gravity.CENTER_VERTICAL | Gravity.START); item.setMinHeight(dp(42));
+            item.setTextSize(14); item.setGravity(Gravity.CENTER_VERTICAL | Gravity.START); item.setMinHeight(dp(48));
             item.setPadding(dp(14), dp(6), dp(10), dp(6));
-            if (page.equals(entry)) selected(item); else surface(item, NAV, 0);
+            if (page.equals(entry)) selected(item); else { surface(item, NAV, 0); item.setTextColor(MUTED); }
             item.setOnClickListener(v -> go(entry));
-            LinearLayout.LayoutParams lp = wide ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(-2, dp(44));
+            LinearLayout.LayoutParams lp = wide ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(-2, dp(48));
             lp.bottomMargin = wide ? dp(4) : 0; lp.rightMargin = wide ? 0 : dp(6); list.addView(item, lp);
             navigation.put(entry, item);
         }
         if (wide) {
             ScrollView side = new ScrollView(this); side.addView(list); side.setBackgroundColor(NAV);
+            body.addView(divider(), new LinearLayout.LayoutParams(dp(1), -1));
             side.setTag("processing_sidebar");
             body.addView(side, new LinearLayout.LayoutParams(dp(232), -1));
         } else {
@@ -198,7 +244,7 @@ abstract class ProcessingActivity extends Activity {
         body.addView(host, wide ? new LinearLayout.LayoutParams(0, -1, 1) : new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        LinearLayout footer = column(); footer.setPadding(dp(24), dp(12), dp(24), dp(16)); footer.setBackgroundColor(0xff16202d);
+        LinearLayout footer = column(); footer.setPadding(dp(24), dp(12), dp(24), dp(16)); footer.setBackgroundColor(NAV);
         LinearLayout actionRow = row(); LinearLayout explanation = column();
         chip = text("", 14, ACCENT, true); chip.setTag("state"); explanation.addView(chip); gap(explanation, 5);
         footerHint = text("", 12, MUTED, false); footerHint.setMaxLines(3); explanation.addView(footerHint);
@@ -212,11 +258,12 @@ abstract class ProcessingActivity extends Activity {
         LinearLayout.LayoutParams saveParams = compact ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-2, -2);
         saveParams.leftMargin = compact ? 0 : dp(12); actionButtons.addView(saveButton, saveParams);
         applyButton = button(s("apply"), true); applyButton.setTag("apply");
-        applyButton.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle(s("apply"))
+        applyButton.setOnClickListener(v -> new AlertDialog.Builder(this).setCustomTitle(dialogTitle(s("apply")))
                 .setMessage(s("apply_warning")).setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(s("apply_confirm"), (dialog, which) -> request("apply")).show());
         LinearLayout.LayoutParams applyParams = compact ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-2, -2);
         applyParams.leftMargin = dp(8); actionButtons.addView(applyButton, applyParams);
+        root.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
         footer.addView(actionRow); notice = text("", 13, MUTED, false); notice.setMaxLines(3); notice.setTag("notice");
         notice.setPadding(0, dp(8), 0, 0); notice.setVisibility(View.GONE); footer.addView(notice); root.addView(footer);
         panel.removeAllViews();
@@ -245,7 +292,7 @@ abstract class ProcessingActivity extends Activity {
     }
 
     private void heading(LinearLayout into, String title, String description) {
-        into.addView(text(title, 24, TEXT, true)); gap(into, 8);
+        into.addView(serif(title, 26)); gap(into, 8);
         if (!description.isEmpty()) { into.addView(text(description, 14, MUTED, false)); gap(into, 18); }
     }
 
@@ -258,8 +305,8 @@ abstract class ProcessingActivity extends Activity {
                 String action = PRESETS[line * 2 + col], key = presetKey(action);
                 LinearLayout tile = control(column()); tile.setTag("preset_" + key); tile.setPadding(dp(18), dp(16), dp(18), dp(16));
                 tile.setMinimumHeight(dp(118)); boolean chosen = profile.equals(action);
-                surface(tile, chosen ? 0xff203f37 : CARD, chosen ? ACCENT : LINE);
-                LinearLayout titleRow = row(); titleRow.addView(text(s("preset_" + key), 18, chosen ? ACCENT : TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+                surface(tile, chosen ? SELECTED : CARD, chosen ? ACCENT : LINE);
+                LinearLayout titleRow = row(); titleRow.addView(text(s("preset_" + key), 18, chosen ? ACCENT_SOFT : TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
                 if (chosen) titleRow.addView(text("✓", 20, ACCENT, true));
                 tile.addView(titleRow); gap(tile, 8);
                 tile.addView(text(s("preset_" + key + "_hint"), 13, MUTED, false));
@@ -273,19 +320,16 @@ abstract class ProcessingActivity extends Activity {
         LinearLayout switches = card(content);
         masterToggle(switches, ProcessingSettings.field("eye.enabled")); gap(switches, 16);
         masterToggle(switches, ProcessingSettings.field("mouth.enabled"));
-        content.addView(text(s("start_steps_title"), 18, TEXT, true)); gap(content, 10);
+        content.addView(serif(s("start_steps_title"), 20)); gap(content, 10);
         LinearLayout steps = card(content);
         TextView body = text(s("start_steps"), 14, TEXT, false); body.setLineSpacing(dp(7), 1); steps.addView(body);
     }
 
     private void masterToggle(LinearLayout into, ProcessingSettings.Field field) {
         Switch toggle = control(new Switch(this)); toggle.setTag(field.key); toggle.setText(s(field.resource()));
-        toggle.setTextColor(TEXT); toggle.setTextSize(17); toggle.setMinHeight(dp(52));
-        int[][] states = {new int[]{android.R.attr.state_checked}, new int[]{}};
-        toggle.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xffa4b0c3}));
-        toggle.setTrackTintList(new ColorStateList(states, new int[]{0xff438e78, 0xff4a566b}));
+        toggle.setTextColor(TEXT); toggle.setTextSize(17); toggle.setTypeface(MEDIUM); toggle.setMinHeight(dp(52)); tint(toggle);
         into.addView(toggle); gap(into, 5); into.addView(text(s(field.resource() + "_hint"), 13, MUTED, false));
-        if (pro) { gap(into, 6); into.addView(text(field.key + " · " + s(field.resource() + "_tech"), 12, TECH, false)); }
+        if (pro) { gap(into, 6); TextView tech = text(field.key + " · " + s(field.resource() + "_tech"), 12, TECH, false); tech.setTypeface(MONO); into.addView(tech); }
         toggle.setOnCheckedChangeListener((button, checked) -> {
             if (rendering) return;
             state.draft.set(field.key, checked ? 1 : 0); edited();
@@ -346,8 +390,8 @@ abstract class ProcessingActivity extends Activity {
             left = pageColumn(halves, 1.05f); right = pageColumn(halves, 1);
         } else { left = pageColumn(host, 0); right = left; }
 
-        left.addView(text(s("part_" + moment.part()), 13, MUTED, true)); gap(left, 6);
-        left.addView(text(s("m_" + moment.id), 24, TEXT, true)); gap(left, 10);
+        left.addView(text(s("part_" + moment.part()).toUpperCase(Locale.ROOT), 12, FAINT, true)); gap(left, 6);
+        left.addView(serif(s("m_" + moment.id), 26)); gap(left, 10);
         left.addView(text(s("m_" + moment.id + "_look"), 14, TEXT, false)); gap(left, 14);
         TextView off = text(s(moment.master().equals("eye.enabled") ? "off_eye" : "off_mouth"), 13, AMBER, false);
         off.setPadding(0, 0, 0, dp(10)); left.addView(off);
@@ -357,7 +401,7 @@ abstract class ProcessingActivity extends Activity {
         LinearLayout readings = column(); left.addView(readings);
         List<TextView> lines = new ArrayList<>();
         for (int i = 0; i < scenario.metrics.length; ++i) {
-            TextView reading = text("", 15, TEXT, false); reading.setTag("reading_" + scenario.id + "_" + scenario.metrics[i]);
+            TextView reading = text("", 15, TEXT, false); reading.setTypeface(MEDIUM); reading.setTag("reading_" + scenario.id + "_" + scenario.metrics[i]);
             readings.addView(reading); gap(readings, 8); lines.add(reading);
         }
         gap(left, 6);
@@ -365,7 +409,7 @@ abstract class ProcessingActivity extends Activity {
         if (pro) { gap(left, 14); left.addView(principle(s("m_" + moment.id + "_pro"))); }
         if (split) gap(left, 20); else gap(left, 26);
 
-        right.addView(text(s("settings_for"), 18, TEXT, true)); gap(right, 4);
+        right.addView(serif(s("settings_for"), 20)); gap(right, 4);
         right.addView(text(s("settings_for_hint"), 13, MUTED, false));
         LinearLayout box = card(right); box.setPadding(dp(22), dp(4), dp(22), dp(18));
         for (String field : moment.fields) fieldControl(box, ProcessingSettings.field(field), moment.id);
@@ -401,12 +445,12 @@ abstract class ProcessingActivity extends Activity {
         gap(box, 16);
         LinearLayout names = row(); TextView name = text(s(field.resource()), 15, TEXT, false);
         names.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-        Button value = control(button("", false)); value.setTag(field.key + ".value"); value.setTextSize(14);
+        Button value = control(button("", false)); value.setTag(field.key + ".value"); value.setTextSize(14); value.setTypeface(MONO);
         value.setOnClickListener(v -> exactValue(field)); names.addView(value); box.addView(names);
         LinearLayout adjustments = row();
         adjustments.addView(fineButton(field, -1), new LinearLayout.LayoutParams(dp(48), dp(48)));
         SeekBar slider = control(new SeekBar(this)); slider.setTag(field.key); slider.setMax(1000);
-        slider.setProgressTintList(ColorStateList.valueOf(ACCENT)); slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        tint(slider);
         slider.setContentDescription(s(field.resource()));
         LinearLayout.LayoutParams sliderParams = new LinearLayout.LayoutParams(0, dp(48), 1);
         sliderParams.leftMargin = dp(6); sliderParams.rightMargin = dp(6);
@@ -427,7 +471,7 @@ abstract class ProcessingActivity extends Activity {
             shared.setPadding(0, dp(6), 0, 0); box.addView(shared);
         }
         if (pro) {
-            TextView tech = text(field.key + " · " + s(field.resource() + "_tech"), 12, TECH, false);
+            TextView tech = text(field.key + " · " + s(field.resource() + "_tech"), 12, TECH, false); tech.setTypeface(MONO);
             tech.setPadding(0, dp(6), 0, 0); box.addView(tech);
         }
         TextView note = text("", 12, AMBER, false); note.setPadding(0, dp(6), 0, 0); box.addView(note);
@@ -460,7 +504,7 @@ abstract class ProcessingActivity extends Activity {
         heading(content, s("nav_all"), s("all_hint"));
         for (String group : Catalog.STEPS) {
             LinearLayout box = card(content); box.setTag("step_" + group);
-            box.addView(text(s("step_" + group), 17, TEXT, true)); gap(box, 6);
+            box.addView(serif(s("step_" + group), 19)); gap(box, 6);
             box.addView(text(s("step_" + group + "_hint"), 13, MUTED, false));
             List<ProcessingSettings.Field> fields = Catalog.step(group);
             if (fields.get(0).toggle) { gap(box, 10); masterToggle(box, fields.get(0)); continue; }
@@ -471,8 +515,8 @@ abstract class ProcessingActivity extends Activity {
             gap(box, 12);
             LinearLayout links = row(); links.addView(text(s("see_effect"), 12, MUTED, false));
             for (String moment : seen) {
-                Button link = button(s("m_" + moment), false); link.setTextSize(12); link.setMinHeight(dp(36));
-                link.setPadding(dp(10), dp(4), dp(10), dp(4)); link.setTag("link_" + group + "_" + moment);
+                Button link = button(s("m_" + moment), false); link.setTextSize(13); link.setMinHeight(dp(48));
+                link.setPadding(dp(12), dp(4), dp(12), dp(4)); link.setTag("link_" + group + "_" + moment);
                 link.setOnClickListener(v -> go(moment));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = dp(8); links.addView(link, lp);
             }
@@ -485,7 +529,7 @@ abstract class ProcessingActivity extends Activity {
         heading(content, s("nav_guide"), "");
         for (String name : GUIDE) {
             LinearLayout box = card(content);
-            box.addView(text(s("guide_" + name + "_title"), 17, TEXT, true)); gap(box, 10);
+            box.addView(serif(s("guide_" + name + "_title"), 19)); gap(box, 10);
             TextView body = text(s("guide_" + name), 14, TEXT, false); body.setTag("guide_" + name);
             body.setLineSpacing(dp(6), 1); body.setTextIsSelectable(true); box.addView(body);
             if (pro && name.equals("time")) { gap(box, 12); box.addView(principle(s("guide_" + name + "_pro"))); }
@@ -495,6 +539,7 @@ abstract class ProcessingActivity extends Activity {
     private AlertDialog exactValue(ProcessingSettings.Field field) {
         LinearLayout content = column(); content.setPadding(dp(24), dp(12), dp(24), 0);
         EditText number = new EditText(this); number.setSingleLine(true); number.setTag("exact_value"); number.setTextColor(TEXT);
+        number.setTypeface(MONO); number.setBackgroundTintList(ColorStateList.valueOf(ACCENT));
         number.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         String shown = field.percent ? field.display(state.draft.get(field.key)).replace("%", "") : ProcessingSettings.number(state.draft.get(field.key));
         number.setText(shown); number.selectAll(); content.addView(number);
@@ -502,10 +547,10 @@ abstract class ProcessingActivity extends Activity {
         gap(content, 14);
         content.addView(text(s("direction_less") + s(field.resource() + "_less"), 14, TEXT, false)); gap(content, 6);
         content.addView(text(s("direction_more") + s(field.resource() + "_more"), 14, TEXT, false));
-        if (pro) { gap(content, 12); content.addView(text(field.key + " · " + s(field.resource() + "_tech"), 13, TECH, false)); }
+        if (pro) { gap(content, 12); TextView tech = text(field.key + " · " + s(field.resource() + "_tech"), 13, TECH, false); tech.setTypeface(MONO); content.addView(tech); }
         gap(content, 16);
         ScrollView scroller = new ScrollView(this); scroller.addView(content);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(s(field.resource())).setView(scroller)
+        AlertDialog dialog = new AlertDialog.Builder(this).setCustomTitle(dialogTitle(s(field.resource()))).setView(scroller)
                 .setNegativeButton(android.R.string.cancel, null).setNeutralButton(s("reset_value"), null)
                 .setPositiveButton(s("done"), null).create();
         dialog.setOnShowListener(ignored -> {
@@ -538,7 +583,7 @@ abstract class ProcessingActivity extends Activity {
     }
     private void replaceDraft(String action) {
         if (!state.dirty()) { request(action); return; }
-        new AlertDialog.Builder(this).setTitle(s("discard_title")).setMessage(s("discard_hint"))
+        new AlertDialog.Builder(this).setCustomTitle(dialogTitle(s("discard_title"))).setMessage(s("discard_hint"))
                 .setNegativeButton(android.R.string.cancel, null).setPositiveButton(s("replace"), (dialog, which) -> request(action)).show();
     }
     private void request(String action) {
@@ -576,11 +621,11 @@ abstract class ProcessingActivity extends Activity {
         reloadButton.setEnabled(!busy); saveButton.setEnabled(!busy && state.canSave()); applyButton.setEnabled(!busy && state.canApply());
         saveButton.setAlpha(saveButton.isEnabled() ? 1 : .4f); applyButton.setAlpha(applyButton.isEnabled() ? 1 : .4f);
         chip.setText(busy ? s("state_waiting") : state.dirty() ? fmt("state_unsaved_count", state.draft.differences(state.saved)) : s("state_" + state.phase()));
-        chip.setTextColor(state.dirty() ? AMBER : ACCENT);
+        chip.setTextColor(state.dirty() ? AMBER : OK);
         footerHint.setText(s(busy ? "waiting" : "hint_" + state.phase()));
     }
     private void message(String text, boolean error) {
-        notice.setText(text); notice.setTextColor(error ? 0xffffa7a7 : MUTED); notice.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        notice.setText(text); notice.setTextColor(error ? ERROR : MUTED); notice.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
     private final Runnable poll = new Runnable() {
         @Override public void run() {

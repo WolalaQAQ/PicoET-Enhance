@@ -194,9 +194,9 @@ impl FrameHeader {
                     "Expected one JPEG or RAW payload type".into(),
                 ));
             }
-            if (result.width, result.height, result.quality) != (400, 400, 95) {
+            if result.width != 400 || result.height != 400 || result.quality == 0 || result.quality > 100 {
                 return Err(WireError::Invalid(
-                    "Expected 400x400 JPEG95 source".into(),
+                    "Expected 400x400 JPEG source with quality in 1..100".into(),
                 ));
             }
             if result.payload_bytes == 0 || result.payload_bytes > 2_000_000 {
@@ -368,7 +368,8 @@ pub fn poll_readable(
     if stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err(WireError::Cancelled);
     }
-    let _ = stream.set_read_timeout(Some(timeout));
+    let slice = timeout.min(Duration::from_millis(200)).max(Duration::from_millis(10));
+    let _ = stream.set_read_timeout(Some(slice));
     Ok(true)
 }
 
@@ -381,11 +382,18 @@ pub fn read_exact_stream(
 ) -> Result<Vec<u8>, WireError> {
     let mut buf = vec![0u8; size];
     let mut filled = 0usize;
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
+    let mut extended_mid_header = false;
 
     while filled < size {
         if stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err(WireError::Cancelled);
+        }
+        if part == Some("header") && filled > 0 && !extended_mid_header {
+            // Once a header has started arriving, tolerate brief Wi-Fi stalls up to 6s instead of
+            // tearing down the connection on the 1s idle-between-frames timeout.
+            deadline = deadline.max(Instant::now() + Duration::from_secs(6));
+            extended_mid_header = true;
         }
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
@@ -414,8 +422,15 @@ pub fn read_exact_stream(
             )));
         }
 
-        // Socket is ready (or errored/EOF); perform read without SO_RCVTIMEO ambiguity.
+        // Socket is ready (or on non-Windows, bounded to a <=200ms cancellable slice).
+        #[cfg(windows)]
         let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(50))));
+        #[cfg(not(windows))]
+        let _ = stream.set_read_timeout(Some(
+            remaining
+                .min(Duration::from_millis(200))
+                .max(Duration::from_millis(10)),
+        ));
         match stream.read(&mut buf[filled..]) {
             Ok(0) => {
                 if part == Some("header") && filled == 0 {
@@ -434,6 +449,25 @@ pub fn read_exact_stream(
                 filled += n;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(WireError::Cancelled);
+                }
+                if Instant::now() < deadline {
+                    continue;
+                }
+                if part == Some("header") && filled == 0 {
+                    return Err(WireError::IdleTimeout(
+                        "Waiting for next PTJ1 frame".into(),
+                    ));
+                }
+                return Err(WireError::Io(err));
+            }
             Err(err) => return Err(WireError::Io(err)),
         }
     }
@@ -454,7 +488,7 @@ pub fn read_frame(
         read_exact_stream(
             stream,
             header.payload_bytes as usize,
-            timeout.max(Duration::from_secs(2)),
+            timeout.max(Duration::from_secs(6)),
             Some("payload"),
             stop_flag,
         )?
@@ -855,32 +889,101 @@ pub fn sync_clock(
     count: usize,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<ClockCalibration, WireError> {
+    let min_needed = if count >= 6 { 3 } else { 1 };
+    let batch_budget = if count >= 6 {
+        Duration::from_secs(6)
+    } else {
+        Duration::from_secs(4)
+    };
+    let batch_deadline = Instant::now() + batch_budget;
     let mut samples = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut last_err: Option<WireError> = None;
+    let mut consecutive_connect_failures: usize = 0;
+    for attempt in 0..count {
         if stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err(WireError::Cancelled);
         }
-        let mut sock = connect_cancellable(host, port, Duration::from_secs(3), stop_flag)?;
-        let _ = sock.set_nodelay(true);
-        let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
-        let start = monotonic_ns();
-        sock.write_all(b"PING\n")?;
-        let raw = read_exact_stream(&mut sock, 16, Duration::from_secs(3), None, stop_flag)?;
-        let end = monotonic_ns();
-        let received = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-        let sent = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        let low_ns = (sent as i128) - (end as i128);
-        let high_ns = (received as i128) - (start as i128);
-        let rtt_ns = ((end - start) as i128) - ((sent as i128) - (received as i128));
-        samples.push(ClockSample {
-            pc_send_ns: start,
-            device_recv_ns: received,
-            device_send_ns: sent,
-            pc_recv_ns: end,
-            low_ns,
-            high_ns,
-            rtt_ns,
-        });
+        let budget_left = batch_deadline.saturating_duration_since(Instant::now());
+        if budget_left.is_zero() {
+            break;
+        }
+        let attempt_timeout = budget_left.min(Duration::from_secs(2));
+        let mut sock = match connect_cancellable(host, port, attempt_timeout, stop_flag) {
+            Ok(s) => {
+                consecutive_connect_failures = 0;
+                s
+            }
+            Err(WireError::Cancelled) => return Err(WireError::Cancelled),
+            Err(err) => {
+                last_err = Some(err);
+                consecutive_connect_failures += 1;
+                if samples.is_empty() && consecutive_connect_failures >= 2 {
+                    // Fail fast when the endpoint never accepted TCP at all (e.g. black-holed IP).
+                    break;
+                }
+                let remaining = count - 1 - attempt;
+                if samples.len() + remaining < min_needed {
+                    break;
+                }
+                continue;
+            }
+        };
+        let sample_res: Result<ClockSample, WireError> = (|| {
+            let _ = sock.set_nodelay(true);
+            let write_timeout = batch_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+            if write_timeout.is_zero() {
+                return Err(WireError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "clock sync timed out",
+                )));
+            }
+            let _ = sock.set_write_timeout(Some(write_timeout));
+            let start = monotonic_ns();
+            sock.write_all(b"PING\n")?;
+            let read_timeout = batch_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+            if read_timeout.is_zero() {
+                return Err(WireError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "clock sync timed out",
+                )));
+            }
+            let raw = read_exact_stream(&mut sock, 16, read_timeout, None, stop_flag)?;
+            let end = monotonic_ns();
+            let received = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let sent = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            let low_ns = (sent as i128) - (end as i128);
+            let high_ns = (received as i128) - (start as i128);
+            let rtt_ns = ((end - start) as i128) - ((sent as i128) - (received as i128));
+            Ok(ClockSample {
+                pc_send_ns: start,
+                device_recv_ns: received,
+                device_send_ns: sent,
+                pc_recv_ns: end,
+                low_ns,
+                high_ns,
+                rtt_ns,
+            })
+        })();
+        match sample_res {
+            Ok(sample) => samples.push(sample),
+            Err(WireError::Cancelled) => return Err(WireError::Cancelled),
+            Err(err) => {
+                last_err = Some(err);
+                let remaining = count - 1 - attempt;
+                if samples.len() + remaining < min_needed {
+                    break;
+                }
+            }
+        }
+    }
+    if samples.len() < min_needed {
+        return Err(last_err.unwrap_or_else(|| {
+            WireError::Invalid("No clock sync samples collected".into())
+        }));
     }
     let best = select_best_clock_sample(&samples)
         .ok_or_else(|| WireError::Invalid("No clock sync samples collected".into()))?;
@@ -1163,6 +1266,42 @@ mod tests {
         let mut bad_size = h.clone();
         bad_size.width = 320;
         assert!(FrameHeader::unpack(&bad_size.pack()).is_err());
+
+        let mut q85 = h.clone();
+        q85.quality = 85;
+        assert_eq!(FrameHeader::unpack(&q85.pack()).unwrap().quality, 85);
+
+        let mut bad_q = h.clone();
+        bad_q.quality = 0;
+        assert!(FrameHeader::unpack(&bad_q.pack()).is_err());
+        bad_q.quality = 101;
+        assert!(FrameHeader::unpack(&bad_q.pack()).is_err());
+    }
+
+    #[test]
+    fn sync_clock_tolerates_transient_ping_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for i in 0..6 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 5];
+                let _ = conn.read_exact(&mut buf);
+                if i == 0 || i == 1 {
+                    // Simulate 2 leading post-connect dropped PINGs out of 6.
+                    continue;
+                }
+                let now = monotonic_ns().max(0) as u64;
+                let mut reply = [0u8; 16];
+                reply[0..8].copy_from_slice(&now.to_le_bytes());
+                reply[8..16].copy_from_slice(&(now + 1000).to_le_bytes());
+                let _ = conn.write_all(&reply);
+            }
+        });
+        let cal = sync_clock("127.0.0.1", port, 6, None).unwrap();
+        assert_eq!(cal.samples.len(), 4);
+        srv.join().unwrap();
     }
 
     #[test]

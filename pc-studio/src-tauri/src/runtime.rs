@@ -1,4 +1,5 @@
 use crate::config::write_text_atomic;
+use crate::discovery::discover_cameras_cancellable;
 use crate::face_capture::{BeginOptions, WholeMouthRecording};
 use crate::face_dataset::{f64_to_json, json_value as dataset_json_value};
 use crate::face_filter::{FaceFilter, FilterConfig};
@@ -329,12 +330,26 @@ impl ReplayState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureReadiness {
+    Retrying,
+    Ready { conn_gen: u64 },
+    Terminal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingBeginError {
+    GenerationChanged,
+    Fatal(String),
+}
+
 #[derive(Debug, Clone)]
 struct StockStatus {
     active: bool,
     records: u64,
     associated: u64,
     unassociated: u64,
+    mismatched_session: u64,
     error: Option<String>,
 }
 
@@ -345,6 +360,7 @@ impl Default for StockStatus {
             records: 0,
             associated: 0,
             unassociated: 0,
+            mismatched_session: 0,
             error: None,
         }
     }
@@ -357,6 +373,7 @@ impl StockStatus {
             "records": self.records,
             "associated": self.associated,
             "unassociated": self.unassociated,
+            "mismatched_session": self.mismatched_session,
             "error": self.error,
         })
     }
@@ -375,12 +392,18 @@ struct PendingFrame {
 }
 
 enum RecordItem {
-    Frame(FrameHeader, Vec<u8>),
+    Frame {
+        header: FrameHeader,
+        payload: Vec<u8>,
+        received_ns: i64,
+        capture_pc_ns: Option<i64>,
+    },
     Stock(StockRecord),
 }
 
 struct RecordQueueState {
     queue: VecDeque<RecordItem>,
+    started: bool,
     stopping: bool,
     cancelled: bool,
     worker_active: bool,
@@ -391,6 +414,7 @@ impl Default for RecordQueueState {
     fn default() -> Self {
         Self {
             queue: VecDeque::new(),
+            started: false,
             stopping: false,
             cancelled: false,
             worker_active: false,
@@ -639,6 +663,8 @@ struct RuntimeState {
     last_preview_ns: i64,
     replay: ReplayState,
     lifecycle: u64,
+    conn_gen: u64,
+    conn_verified: bool,
     psl_gen: u64,
     stop_flag: Arc<AtomicBool>,
     udp_target: Option<SocketAddr>,
@@ -648,6 +674,11 @@ struct RuntimeState {
     model_reset_pending: bool,
     profile_reload: bool,
     capture_context: Option<CaptureContextEvidence>,
+    verified_context: Option<CaptureContext>,
+    reselect_required: bool,
+    last_decode_error: Option<String>,
+    recording_starting: bool,
+    recording_active: bool,
     transport_bindings: HashMap<u64, TransportBinding>,
     active_socket: Option<TcpStream>,
     stock_socket: Option<TcpStream>,
@@ -955,6 +986,32 @@ fn parse_u64_json(value: Option<&Value>) -> u64 {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn effective_clock_uncertainty_ms(
+    clock: &ClockCalibration,
+    live_mode: bool,
+    pc_ns: i64,
+) -> Option<f64> {
+    if live_mode {
+        let since_cal_ns = (pc_ns - clock.calibrated_pc_ns).max(0);
+        if since_cal_ns > 600_000_000_000 {
+            return None;
+        }
+        if since_cal_ns > 60_000_000_000 {
+            let extra_s = ((since_cal_ns - 60_000_000_000) as f64) / 1e9;
+            return Some(clock.uncertainty_ms + extra_s * 0.2);
+        }
+    }
+    Some(clock.uncertainty_ms)
+}
+
 fn calc_age(
     clock: Option<&ClockCalibration>,
     mode: &str,
@@ -965,10 +1022,10 @@ fn calc_age(
         return (f64::INFINITY, f64::INFINITY);
     };
     let age = ((pc_ns as f64) + clock.offset_ns - (header.copy_mono_ns as f64)) / 1e6;
-    if mode == "live" && pc_ns - clock.calibrated_pc_ns > 60_000_000_000 {
+    let Some(uncertainty_ms) = effective_clock_uncertainty_ms(clock, mode == "live", pc_ns) else {
         return (age, f64::INFINITY);
-    }
-    (age, age + clock.uncertainty_ms)
+    };
+    (age, age + uncertainty_ms)
 }
 
 fn calc_hz(values: &VecDeque<i64>) -> f64 {
@@ -1134,6 +1191,17 @@ fn read_stock_record(
             }
             Ok(n) => filled += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if filled == 0
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                return Err(WireError::IdleTimeout(
+                    "Waiting for next PSL1 record".into(),
+                ));
+            }
             Err(err) => return Err(WireError::Io(err)),
         }
     }
@@ -1237,9 +1305,12 @@ fn stock_is_fresh(
     }
     if rec.produced_mono_ns > 0 {
         if let Some(clk) = clock {
+            let Some(uncertainty_ms) = effective_clock_uncertainty_ms(clk, true, now_pc_ns) else {
+                return false;
+            };
             let source_age = ((now_pc_ns as f64) + clk.offset_ns - (rec.produced_mono_ns as f64))
                 / 1e6
-                + clk.uncertainty_ms;
+                + uncertainty_ms;
             if source_age > config.stale_ms {
                 return false;
             }
@@ -1676,6 +1747,7 @@ impl RuntimeInner {
     fn set_clock(
         &self,
         lifecycle: u64,
+        expected_conn_gen: Option<u64>,
         stop_flag: &AtomicBool,
         calibrated: ClockCalibration,
         domain: Option<&str>,
@@ -1683,6 +1755,11 @@ impl RuntimeInner {
         let mut state = self.state.lock().unwrap();
         if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
             return;
+        }
+        if let Some(gen) = expected_conn_gen {
+            if state.conn_gen != gen {
+                return;
+            }
         }
         let mut row = serde_json::to_value(&calibrated).unwrap_or_else(|_| json!({}));
         if let (Some(d), Some(obj)) = (domain, row.as_object_mut()) {
@@ -1696,6 +1773,9 @@ impl RuntimeInner {
         }
         state.clock = Some(calibrated);
         state.clock_domain = domain.map(String::from);
+        if let Some(obj) = state.description.as_object_mut() {
+            obj.remove("clock_error");
+        }
     }
 }
 
@@ -1861,7 +1941,7 @@ impl RuntimeInner {
     ) -> bool {
         let mut cancel_wizard = false;
         let mut udp_pkt = None;
-        {
+        let capture_pc_ns = {
             let mut state = self.state.lock().unwrap();
             if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                 return false;
@@ -1903,20 +1983,35 @@ impl RuntimeInner {
             if state.pending.is_some() {
                 state.counts.pending_dropped += 1;
             }
+            let capture_pc_ns = state.clock.as_ref().and_then(|clk| {
+                effective_clock_uncertainty_ms(clk, state.mode == "live", received_ns)?;
+                let est = (header.copy_mono_ns as f64 - clk.offset_ns).round();
+                if est.is_finite() {
+                    Some((est as i64).min(received_ns))
+                } else {
+                    None
+                }
+            });
             state.pending = Some(PendingFrame {
                 header: header.clone(),
                 payload: payload.clone(),
                 received_ns,
             });
             self.frame_cond.notify_one();
-        }
+            capture_pc_ns
+        };
         self.send_udp_packet(udp_pkt);
         if cancel_wizard && self.personal.has_active_wizard() {
             self.personal.cancel();
             self.personal
                 .set_error("Camera session changed during calibration");
         }
-        self.record_enqueue(RecordItem::Frame(header, payload));
+        self.record_enqueue(RecordItem::Frame {
+            header,
+            payload,
+            received_ns,
+            capture_pc_ns,
+        });
         true
     }
 
@@ -2075,12 +2170,16 @@ impl RuntimeInner {
     }
 
     fn stock_receive(&self, psl_gen: u64, stock_stop: &AtomicBool, session_stop: &AtomicBool) {
-        let (host, port) = {
+        let (host, port, expected_conn_gen) = {
             let state = self.state.lock().unwrap();
-            if state.psl_gen != psl_gen {
+            if state.psl_gen != psl_gen || !state.connected {
                 return;
             }
-            (state.config.headset_host.trim().to_string(), state.config.headset_port)
+            (
+                state.config.headset_host.trim().to_string(),
+                state.config.headset_port,
+                state.conn_gen,
+            )
         };
         if host.is_empty() {
             return;
@@ -2098,7 +2197,7 @@ impl RuntimeInner {
             Err(err) => {
                 if !combined_stop() {
                     let mut state = self.state.lock().unwrap();
-                    if state.psl_gen == psl_gen {
+                    if state.psl_gen == psl_gen && state.conn_gen == expected_conn_gen {
                         state.stock_status.error = Some(err.to_string());
                     }
                 }
@@ -2112,7 +2211,13 @@ impl RuntimeInner {
 
         {
             let mut state = self.state.lock().unwrap();
-            if combined_stop() || state.psl_gen != psl_gen {
+            if combined_stop()
+                || state.psl_gen != psl_gen
+                || state.conn_gen != expected_conn_gen
+                || !state.connected
+                || state.config.headset_host.trim() != host
+                || state.config.headset_port != port
+            {
                 return;
             }
             state.stock_socket = sock.try_clone().ok();
@@ -2126,43 +2231,103 @@ impl RuntimeInner {
             while !combined_stop() {
                 match read_stock_record(&mut sock, Duration::from_secs(2), Some(stock_stop)) {
                     Ok(record) => {
-                        last_record = Instant::now();
                         let received_ns = wire::monotonic_ns();
-                        let (keep_going, wants_record) = {
+                        let (keep_going, endpoint_changed, session_matches, wants_record) = {
                             let mut state = self.state.lock().unwrap();
                             if combined_stop() || state.psl_gen != psl_gen {
-                                (false, false)
+                                (false, false, false, false)
+                            } else if state.conn_gen != expected_conn_gen
+                                || state.config.headset_host.trim() != host
+                                || state.config.headset_port != port
+                            {
+                                (false, true, false, false)
                             } else {
-                                state.latest_stock = Some((record.clone(), received_ns));
-                                state.stock_status.records += 1;
-                                if record.association_valid {
-                                    state.stock_status.associated += 1;
+                                let expected_sid = state
+                                    .source
+                                    .as_ref()
+                                    .map(|s| s.session_id)
+                                    .filter(|&sid| sid != 0)
+                                    .or_else(|| {
+                                        state
+                                            .verified_context
+                                            .as_ref()
+                                            .map(|c| c.capture_session_id)
+                                            .filter(|&sid| sid != 0)
+                                    })
+                                    .unwrap_or(0);
+                                let matches = expected_sid == 0
+                                    || record.capture_session_id == 0
+                                    || record.capture_session_id == expected_sid;
+                                if matches {
+                                    state.latest_stock = Some((record.clone(), received_ns));
+                                    state.stock_status.records += 1;
+                                    if record.association_valid {
+                                        state.stock_status.associated += 1;
+                                    } else {
+                                        state.stock_status.unassociated += 1;
+                                    }
+                                    state.stock_status.error = None;
+                                    (true, false, true, state.record_wants_stock)
                                 } else {
-                                    state.stock_status.unassociated += 1;
+                                    state.stock_status.mismatched_session += 1;
+                                    (true, false, false, false)
                                 }
-                                state.stock_status.error = None;
-                                (true, state.record_wants_stock)
                             }
                         };
+                        if endpoint_changed {
+                            return Err("Headset endpoint changed; reconnecting PSL1".to_string());
+                        }
                         if !keep_going {
                             break;
                         }
-                        if wants_record {
-                            self.record_enqueue(RecordItem::Stock(record));
+                        if session_matches {
+                            last_record = Instant::now();
+                            if wants_record {
+                                self.record_enqueue(RecordItem::Stock(record));
+                            }
+                        } else if last_record.elapsed() >= Duration::from_secs(8) {
+                            return Err(
+                                "PSL1 records do not match active video session; reconnecting"
+                                    .to_string(),
+                            );
                         }
                     }
                     Err(WireError::IdleTimeout(_)) => {
                         if combined_stop() {
                             break;
                         }
-                        if last_record.elapsed() >= Duration::from_secs(3) {
+                        let (endpoint_changed, video_live) = {
                             let mut state = self.state.lock().unwrap();
-                            if state.psl_gen == psl_gen {
+                            let ep_changed = state.conn_gen != expected_conn_gen
+                                || state.config.headset_host.trim() != host
+                                || state.config.headset_port != port;
+                            let elapsed = last_record.elapsed();
+                            if !ep_changed
+                                && elapsed >= Duration::from_secs(3)
+                                && state.psl_gen == psl_gen
+                            {
                                 state.stock_status.error = Some(
-                                    "Timed out waiting for headset mouth results (PSL1)"
-                                        .to_string(),
+                                    "Timed out waiting for headset mouth results (PSL1)".to_string(),
                                 );
                             }
+                            let now_ns = wire::monotonic_ns();
+                            let v_live = state.connected
+                                && state
+                                    .received_times
+                                    .back()
+                                    .is_some_and(|t| now_ns - *t < 2_000_000_000);
+                            (ep_changed, v_live)
+                        };
+                        if endpoint_changed {
+                            return Err("Headset endpoint changed; reconnecting PSL1".to_string());
+                        }
+                        let elapsed = last_record.elapsed();
+                        // If video is actively flowing while PSL1 has been silent for >= 8s,
+                        // reconnect the LABELS socket instead of waiting forever on a stalled pipe.
+                        if video_live && elapsed >= Duration::from_secs(8) {
+                            return Err(
+                                "PSL1 stream stalled while video active; reconnecting".to_string(),
+                            );
                         }
                     }
                     Err(WireError::Cancelled) => break,
@@ -2175,14 +2340,14 @@ impl RuntimeInner {
         if let Err(err) = res {
             if !combined_stop() {
                 let mut state = self.state.lock().unwrap();
-                if state.psl_gen == psl_gen {
+                if state.psl_gen == psl_gen && state.conn_gen == expected_conn_gen {
                     state.stock_status.error = Some(err);
                 }
             }
         }
 
         let mut state = self.state.lock().unwrap();
-        if state.psl_gen == psl_gen {
+        if state.psl_gen == psl_gen && state.conn_gen == expected_conn_gen {
             state.stock_status.active = false;
             state.latest_stock = None;
             state.stock_socket = None;
@@ -2191,7 +2356,7 @@ impl RuntimeInner {
 
     fn record_enqueue(&self, item: RecordItem) {
         let mut q = self.record_queue.lock().unwrap();
-        if !q.worker_active || q.stopping {
+        if !q.worker_active || !q.started || q.stopping {
             return;
         }
         if q.queue.len() >= RECORD_QUEUE_LIMIT {
@@ -2212,6 +2377,18 @@ impl RuntimeInner {
 
     fn record_worker_loop(self: Arc<Self>, recorder: Arc<WholeMouthRecording>) {
         let mut last_status = Instant::now() - Duration::from_secs(1);
+        let mut consecutive_invalid_images: u32 = 0;
+        {
+            let guard = self.record_queue.lock().unwrap();
+            let guard = self
+                .record_cond
+                .wait_while(guard, |q| !q.started && !q.stopping)
+                .unwrap();
+            if !guard.started {
+                // Recording startup rolled back before commit; leave rollback cleanup to RecordingStartGuard.
+                return;
+            }
+        }
         let run_err: Result<(), String> = (|| {
             loop {
                 let item = {
@@ -2230,8 +2407,31 @@ impl RuntimeInner {
 
                 if let Some(ev) = item {
                     match ev {
-                        RecordItem::Frame(hdr, payload) => {
-                            recorder.on_frame(&hdr, &payload)?;
+                        RecordItem::Frame {
+                            header: hdr,
+                            payload,
+                            received_ns,
+                            capture_pc_ns,
+                        } => {
+                            let before_invalid = recorder.invalid_image_count();
+                            let accepted = recorder.on_frame_at(
+                                &hdr,
+                                &payload,
+                                Some(received_ns),
+                                capture_pc_ns,
+                            )?;
+                            if accepted {
+                                consecutive_invalid_images = 0;
+                            } else if recorder.invalid_image_count() > before_invalid {
+                                consecutive_invalid_images =
+                                    consecutive_invalid_images.saturating_add(1);
+                                if consecutive_invalid_images >= 30 {
+                                    return Err(
+                                        "Too many consecutive corrupt JPEG images during recording"
+                                            .to_string(),
+                                    );
+                                }
+                            }
                         }
                         RecordItem::Stock(rec) => {
                             recorder.on_stock(&rec)?;
@@ -2246,7 +2446,10 @@ impl RuntimeInner {
 
                 if last_status.elapsed() >= Duration::from_millis(200) {
                     let st = recorder.status();
-                    self.state.lock().unwrap().record_status = st;
+                    let mut state = self.state.lock().unwrap();
+                    if state.recording_active {
+                        state.record_status = st;
+                    }
                     last_status = Instant::now();
                 }
             }
@@ -2278,12 +2481,23 @@ impl RuntimeInner {
             let mut state = self.state.lock().unwrap();
             state.record_status = final_status;
             state.record_wants_stock = false;
+            state.recording_active = false;
         }
         self.sync_psl_worker();
     }
 
     fn finish_recording(self: &Arc<Self>, cancel: bool) {
+        self.finish_recording_with_error(cancel, None);
+    }
+
+    fn finish_recording_with_error(self: &Arc<Self>, cancel: bool, disconnect_err: Option<String>) {
         let _ctrl = self.record_control.lock().unwrap();
+        if let Some(err) = disconnect_err {
+            let mut q = self.record_queue.lock().unwrap();
+            if q.worker_active && q.error.is_none() {
+                q.error = Some(err);
+            }
+        }
         self.finish_recording_locked(cancel);
     }
 
@@ -2366,8 +2580,8 @@ impl RuntimeInner {
         if !self.wait_inference_ready(&stop_flag) {
             return;
         }
-        let mut had_connected = false;
         let mut backoff_ms: u64 = 500;
+        let mut consecutive_failures: u32 = 0;
         loop {
             if stop_flag.load(Ordering::Acquire) {
                 break;
@@ -2385,25 +2599,32 @@ impl RuntimeInner {
                 Ok(()) => break,
                 Err(err) => {
                     if got_frame_this_run {
-                        had_connected = true;
                         backoff_ms = 500;
-                    } else if subscribed_this_run && remote_clean_end {
-                        had_connected = true;
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
                     }
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let recording_active = self.record_queue.lock().unwrap().worker_active;
-                    let (can_reconnect, udp_pkt) = {
+                    let (can_reconnect, udp_pkt, current_host, verified_ctx, stale_stock_sock) = {
                         let mut state = self.state.lock().unwrap();
                         if state.lifecycle != lifecycle {
-                            (false, None)
+                            (false, None, String::new(), None, None)
                         } else {
+                            state.conn_gen = state.conn_gen.wrapping_add(1);
+                            state.conn_verified = false;
                             state.last_error = Some(err);
-                            let allow = had_connected && !state.capture_only && !recording_active;
+                            state.last_decode_error = None;
+                            let recording_busy = state.recording_starting || state.recording_active;
+                            let allow = !recording_busy && !state.reselect_required;
+                            let host = state.config.headset_host.trim().to_string();
+                            let vctx = state.verified_context.clone();
                             if allow {
                                 state.connected = false;
                                 state.active_socket = None;
+                                state.clock = None;
+                                state.latest_stock = None;
                                 state.model_version += 1;
                                 state.pending = None;
                                 state.source = None;
@@ -2423,16 +2644,71 @@ impl RuntimeInner {
                                 let pkt = state.last_header.take().and_then(|last_hdr| {
                                     Self::build_result_packet(&state, &last_hdr, &inv, 0.0)
                                 });
-                                (true, pkt)
+                                let stale_stock = state.stock_socket.take();
+                                state.stock_status.active = false;
+                                (true, pkt, host, vctx, stale_stock)
                             } else {
-                                (false, None)
+                                (false, None, host, vctx, None)
                             }
                         }
                     };
+                    if let Some(s) = stale_stock_sock {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
                     if !can_reconnect {
                         break;
                     }
                     self.send_udp_packet(udp_pkt);
+                    if consecutive_failures >= 2 && !is_loopback_host(&current_host) {
+                        if let Some(ref expected_ctx) = verified_ctx {
+                            let expected_sid = expected_ctx.capture_session_id.to_string();
+                            let expected_gen = expected_ctx.service_generation.to_string();
+                            let found = discover_cameras_cancellable(
+                                Duration::from_millis(800),
+                                None,
+                                Some(&stop_flag),
+                            );
+                            if let Some(dev) = found.devices.iter().find(|d| {
+                                d.session_id == expected_sid
+                                    && d.service_generation == expected_gen
+                                    && !d.host.trim().is_empty()
+                            }) {
+                                let new_host = dev.host.trim();
+                                let new_port = dev
+                                    .streams
+                                    .as_deref()
+                                    .unwrap_or(&[])
+                                    .iter()
+                                    .find(|s| s.id == "mouth")
+                                    .map(|s| s.port)
+                                    .unwrap_or(dev.port);
+                                let old_stock_sock = {
+                                    let mut state = self.state.lock().unwrap();
+                                    if state.lifecycle == lifecycle {
+                                        state.config.headset_host = new_host.to_string();
+                                        if new_port > 0 {
+                                            state.config.headset_port = new_port;
+                                        }
+                                        state.stock_socket.take()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(s) = old_stock_sock {
+                                    let _ = s.shutdown(Shutdown::Both);
+                                }
+                            } else if !found.devices.is_empty() {
+                                let mut state = self.state.lock().unwrap();
+                                if state.lifecycle == lifecycle {
+                                    state.reselect_required = true;
+                                    state.last_error = Some(
+                                        "Headset session changed or another headset responded on LAN; re-select the headset to reconnect".to_string(),
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
                     let wait_until = Instant::now() + Duration::from_millis(backoff_ms);
                     while !stop_flag.load(Ordering::Acquire) && Instant::now() < wait_until {
                         std::thread::sleep(Duration::from_millis(100));
@@ -2442,20 +2718,33 @@ impl RuntimeInner {
             }
         }
 
+        let user_stopped = stop_flag.load(Ordering::Acquire);
         stop_flag.store(true, Ordering::SeqCst);
         self.wake_clock_thread();
-        let (should_stop_recording, udp_pkt) = {
+        let (should_stop_recording, disconnect_err, udp_pkt) = {
             let mut state = self.state.lock().unwrap();
             if state.lifecycle == lifecycle {
                 if let Some(mut stream) = state.input_stream.take() {
                     let _ = stream.flush();
                 }
+                let disc_err = if !user_stopped
+                    && (state.recording_active || state.recording_starting)
+                {
+                    state
+                        .last_error
+                        .clone()
+                        .or_else(|| Some("Camera stream disconnected during recording".to_string()))
+                } else {
+                    None
+                };
                 state.running = false;
                 state.connected = false;
+                state.conn_verified = false;
                 state.mode = "idle".to_string();
                 state.config.enabled = false;
                 state.source_closed = true;
                 state.active_socket = None;
+                state.stock_status.active = false;
                 state.model_version += 1;
                 state.pending = None;
                 let kind = state.config.model_kind.clone();
@@ -2468,14 +2757,15 @@ impl RuntimeInner {
                     .take()
                     .and_then(|last_hdr| Self::build_result_packet(&state, &last_hdr, &inv, 0.0));
                 self.frame_cond.notify_all();
-                (true, pkt)
+                (true, disc_err, pkt)
             } else {
-                (false, None)
+                (false, None, None)
             }
         };
+        self.sync_psl_worker();
         self.send_udp_packet(udp_pkt);
         if should_stop_recording {
-            self.finish_recording(false);
+            self.finish_recording_with_error(false, disconnect_err);
             self.notify_state_change();
         }
     }
@@ -2488,15 +2778,21 @@ impl RuntimeInner {
         got_frame_this_run: &mut bool,
         remote_clean_end: &mut bool,
     ) -> Result<(), String> {
-        let (host, port, model_kind) = {
-            let state = self.state.lock().unwrap();
+        let (host, port, model_kind, conn_gen, prior_verified_ctx) = {
+            let mut state = self.state.lock().unwrap();
             if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
+            state.conn_gen = state.conn_gen.wrapping_add(1);
+            state.conn_verified = false;
+            state.clock = None;
+            state.last_decode_error = None;
             (
                 state.config.headset_host.trim().to_string(),
                 state.config.headset_port,
                 state.config.model_kind.clone(),
+                state.conn_gen,
+                state.verified_context.clone(),
             )
         };
         if stop_flag.load(Ordering::Acquire) {
@@ -2504,7 +2800,7 @@ impl RuntimeInner {
         }
 
         match wire::sync_clock(&host, port, 12, Some(stop_flag)) {
-            Ok(calibrated) => self.set_clock(lifecycle, stop_flag, calibrated, None),
+            Ok(calibrated) => self.set_clock(lifecycle, Some(conn_gen), stop_flag, calibrated, None),
             Err(WireError::Cancelled) => return Ok(()),
             Err(err) => return Err(err.to_string()),
         }
@@ -2532,6 +2828,18 @@ impl RuntimeInner {
             if stop_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
+            if let Some(ref prior) = prior_verified_ctx {
+                if *prior != ctx {
+                    let mut state = self.state.lock().unwrap();
+                    if state.lifecycle == lifecycle {
+                        state.reselect_required = true;
+                    }
+                    return Err(
+                        "Headset session changed at target address; re-select the headset to reconnect"
+                            .to_string(),
+                    );
+                }
+            }
             let evidence = ctx.evidence();
             let evidence_val = serde_json::to_value(&evidence).unwrap_or(Value::Null);
             let bound = self.bind_capture_inner(
@@ -2549,6 +2857,9 @@ impl RuntimeInner {
                     return Ok(());
                 }
                 state.capture_context = Some(evidence);
+                if state.verified_context.is_none() {
+                    state.verified_context = Some(ctx.clone());
+                }
             }
             context = Some(ctx);
         }
@@ -2633,6 +2944,7 @@ impl RuntimeInner {
                 }
                 if !*got_frame_this_run {
                     state.connected = true;
+                    state.conn_verified = true;
                     state.last_error = None;
                     *got_frame_this_run = true;
                 }
@@ -2687,7 +2999,7 @@ impl RuntimeInner {
             }
             last_sync_mono = Some(Instant::now());
 
-            let (host, port) = {
+            let (host, port, conn_gen, connected) = {
                 let state = self.state.lock().unwrap();
                 if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                     break;
@@ -2695,17 +3007,24 @@ impl RuntimeInner {
                 (
                     state.config.headset_host.trim().to_string(),
                     state.config.headset_port,
+                    state.conn_gen,
+                    state.connected,
                 )
             };
-            if host.is_empty() {
+            if !connected || host.is_empty() {
                 continue;
             }
             match wire::sync_clock(&host, port, 3, Some(&stop_flag)) {
-                Ok(calibrated) => self.set_clock(lifecycle, &stop_flag, calibrated, None),
+                Ok(calibrated) => {
+                    self.set_clock(lifecycle, Some(conn_gen), &stop_flag, calibrated, None)
+                }
                 Err(WireError::Cancelled) => break,
                 Err(err) => {
                     let mut state = self.state.lock().unwrap();
-                    if state.lifecycle == lifecycle && !stop_flag.load(Ordering::Acquire) {
+                    if state.lifecycle == lifecycle
+                        && state.conn_gen == conn_gen
+                        && !stop_flag.load(Ordering::Acquire)
+                    {
                         if let Some(obj) = state.description.as_object_mut() {
                             obj.insert("clock_error".to_string(), json!(err.to_string()));
                         }
@@ -2734,7 +3053,7 @@ impl RuntimeInner {
                 calibrated_pc_ns: wire::monotonic_ns(),
                 samples: Vec::new(),
             };
-            self.set_clock(lifecycle, &stop_flag, replay_clock, Some("pc-replay"));
+            self.set_clock(lifecycle, None, &stop_flag, replay_clock, Some("pc-replay"));
             {
                 let mut state = self.state.lock().unwrap();
                 if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
@@ -3043,6 +3362,9 @@ impl RuntimeInner {
                     let mut state = self.state.lock().unwrap();
                     if state.lifecycle == lifecycle {
                         state.counts.stale += 1;
+                        if reset_model && model_version == state.model_version {
+                            state.model_reset_pending = true;
+                        }
                     }
                     continue;
                 }
@@ -3180,32 +3502,57 @@ impl RuntimeInner {
                     }
                 }
 
-                let decode_and_predict: Result<(Vec<u8>, i64, Option<ModelOutput>), String> = (|| {
-                    let gray400 = decode_frame_gray400(&pending.header, &pending.payload)?;
-                    let decoded = wire::monotonic_ns();
-                    if capture_only {
-                        Ok((gray400, decoded, None))
-                    } else {
-                        let ctx = PredictContext {
-                            stale_ms: config.stale_ms,
-                            session_id: Some(pending.header.session_id),
-                            source_ns: Some(pending.header.mouth_sensor_ns),
-                        };
-                        let mut model_guard = self.model.lock().unwrap();
-                        let model = model_guard
-                            .as_mut()
-                            .ok_or_else(|| "Model is not loaded".to_string())?;
-                        if reset_model {
-                            model.reset_state();
+                let gray400 = match decode_frame_gray400(&pending.header, &pending.payload) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle != lifecycle
+                            || stop_flag.load(Ordering::Acquire)
+                            || state.order.session != Some(pending.header.session_id)
+                            || model_version != state.model_version
+                        {
+                            if state.lifecycle == lifecycle {
+                                state.counts.superseded += 1;
+                            }
+                            continue;
                         }
-                        let out = model.predict(&gray400, ctx)?;
-                        self.personal_collecting
-                            .store(model.is_personal_collecting(), Ordering::Relaxed);
-                        Ok((gray400, decoded, Some(out)))
+                        // Drop a single corrupt JPEG frame instead of killing the live session
+                        // or poisoning last_error (which would abort managed recordings).
+                        state.counts.decode_errors += 1;
+                        state.last_decode_error = Some(format!("DecodeError: {err}"));
+                        if reset_model {
+                            state.model_reset_pending = true;
+                        }
+                        continue;
                     }
-                })();
+                };
+                let decoded = wire::monotonic_ns();
+                let predict_res: Result<Option<ModelOutput>, String> = if capture_only {
+                    Ok(None)
+                } else {
+                    let ctx = PredictContext {
+                        stale_ms: config.stale_ms,
+                        session_id: Some(pending.header.session_id),
+                        source_ns: Some(pending.header.mouth_sensor_ns),
+                    };
+                    let mut model_guard = self.model.lock().unwrap();
+                    match model_guard.as_mut() {
+                        None => Err("Model is not loaded".to_string()),
+                        Some(model) => {
+                            if reset_model {
+                                model.reset_state();
+                            }
+                            let res = model.predict(&gray400, ctx);
+                            if res.is_ok() {
+                                self.personal_collecting
+                                    .store(model.is_personal_collecting(), Ordering::Relaxed);
+                            }
+                            res.map(Some)
+                        }
+                    }
+                };
 
-                let (gray400, decoded, model_output) = match decode_and_predict {
+                let model_output = match predict_res {
                     Ok(v) => v,
                     Err(err) => {
                         let mut state = self.state.lock().unwrap();
@@ -3266,6 +3613,7 @@ impl RuntimeInner {
                     let (_age1, upper1) =
                         calc_age(state.clock.as_ref(), &state.mode, &pending.header, finished);
                     state.counts.decoded += 1;
+                    state.last_decode_error = None;
                     if !state.capture_only {
                         state.counts.inferred += 1;
                         if state.inferred_times.len() >= 900 {
@@ -3631,6 +3979,10 @@ impl RuntimeInner {
         };
         let predict_ms = latency_percentiles(&state.latencies, |l| l.predict_ms);
         metrics.insert(
+            "last_decode_error".to_string(),
+            json!(state.last_decode_error),
+        );
+        metrics.insert(
             "received_hz".to_string(),
             json!(calc_hz(&state.received_times)),
         );
@@ -3668,12 +4020,21 @@ impl RuntimeInner {
                 "pc_total_ms": latency_percentiles(&state.latencies, |l| l.pc_total_ms),
             }),
         );
+        let live_mode = state.mode == "live";
         metrics.insert(
             "clock_uncertainty_ms".to_string(),
             json!(state
                 .clock
                 .as_ref()
-                .map(|c| c.uncertainty_ms)
+                .and_then(|c| effective_clock_uncertainty_ms(c, live_mode, now))
+                .filter(|v| v.is_finite())),
+        );
+        metrics.insert(
+            "clock_age_s".to_string(),
+            json!(state
+                .clock
+                .as_ref()
+                .map(|c| ((now - c.calibrated_pc_ns).max(0) as f64) / 1e9)
                 .filter(|v| v.is_finite())),
         );
 
@@ -3730,6 +4091,7 @@ impl RuntimeInner {
             "recording": state.record_status,
             "stock": state.stock_status.to_json(),
             "capture_context": state.capture_context,
+            "reselect_required": state.reselect_required,
             "training": training_status,
             "last_error": state.last_error,
             "replay": state.replay.to_json(),
@@ -4071,6 +4433,8 @@ impl Runtime {
             last_preview_ns: 0,
             replay: ReplayState::default(),
             lifecycle: 0,
+            conn_gen: 0,
+            conn_verified: false,
             psl_gen: 0,
             stop_flag: Arc::new(AtomicBool::new(true)),
             udp_target: init_udp_target,
@@ -4080,6 +4444,11 @@ impl Runtime {
             model_reset_pending: false,
             profile_reload: false,
             capture_context: None,
+            verified_context: None,
+            reselect_required: false,
+            last_decode_error: None,
+            recording_starting: false,
+            recording_active: false,
             transport_bindings: HashMap::new(),
             active_socket: None,
             stock_socket: None,
@@ -4272,6 +4641,41 @@ impl Runtime {
 
     pub fn is_connected(&self) -> bool {
         self.inner.state.lock().unwrap().connected
+    }
+
+    pub fn capture_readiness(&self) -> CaptureReadiness {
+        let state = self.inner.state.lock().unwrap();
+        if !state.running || state.source_closed {
+            return CaptureReadiness::Terminal(
+                state
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Capture input stopped".to_string()),
+            );
+        }
+        if state.connected && state.conn_verified && state.last_error.is_none() {
+            return CaptureReadiness::Ready {
+                conn_gen: state.conn_gen,
+            };
+        }
+        CaptureReadiness::Retrying
+    }
+
+    pub fn active_recording_error(&self, started_conn_gen: u64) -> Option<String> {
+        let state = self.inner.state.lock().unwrap();
+        if state.conn_gen != started_conn_gen
+            || !state.connected
+            || !state.running
+            || state.source_closed
+        {
+            return Some(
+                state
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Camera stream disconnected".to_string()),
+            );
+        }
+        state.last_error.clone()
     }
 
     pub fn source_mode(&self) -> String {
@@ -4646,6 +5050,8 @@ impl Runtime {
                     return Err("Runtime is already running".to_string());
                 }
                 state.lifecycle += 1;
+                state.conn_gen = state.conn_gen.wrapping_add(1);
+                state.conn_verified = false;
                 state.psl_gen = state.psl_gen.wrapping_add(1);
                 state.udp_target = resolved_udp_target;
                 let session_lifecycle = state.lifecycle;
@@ -4657,6 +5063,7 @@ impl Runtime {
                 state.mode = actual_mode.to_string();
                 state.config.enabled = true;
                 state.last_error = None;
+                state.last_decode_error = None;
                 state.pending = None;
                 state.source = None;
                 state.prediction_source = None;
@@ -4680,6 +5087,8 @@ impl Runtime {
                 state.stock_status = StockStatus::default();
                 state.transport_bindings.clear();
                 state.capture_context = None;
+                state.verified_context = None;
+                state.reselect_required = false;
                 state.output_session_id = unix_time_ns();
                 state.last_result_ns = 0;
                 state.last_preview_ns = 0;
@@ -4785,109 +5194,255 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn recording_begin_verified(
+        &self,
+        options: RecordingActionOptions,
+        expected_conn_gen: u64,
+    ) -> Result<(Value, u64), RecordingBeginError> {
+        self.recording_begin_inner(options, Some(expected_conn_gen))
+    }
+
+    fn recording_begin_inner(
+        &self,
+        options: RecordingActionOptions,
+        required_conn_gen: Option<u64>,
+    ) -> Result<(Value, u64), RecordingBeginError> {
+        if !options.confirmed {
+            return Err(RecordingBeginError::Fatal(
+                "Confirm local image/stock recording and local training first".to_string(),
+            ));
+        }
+        if options.person_id.trim().is_empty() {
+            return Err(RecordingBeginError::Fatal(
+                "person_id must be a nonempty anonymous string".to_string(),
+            ));
+        }
+        if options.stage == "instant" && !options.receive_results {
+            return Err(RecordingBeginError::Fatal(
+                "Instant labels require receiving mouth results".to_string(),
+            ));
+        }
+        let _rec_ctrl = self.inner.record_control.lock().unwrap();
+        {
+            let is_active = self.inner.record_queue.lock().unwrap().worker_active;
+            if !is_active && self.inner.record_thread.lock().unwrap().is_some() {
+                self.inner.finish_recording_locked(false);
+            }
+            if self.inner.record_thread.lock().unwrap().is_some() {
+                return Err(RecordingBeginError::Fatal(
+                    "Stop the active recording before beginning another".to_string(),
+                ));
+            }
+        }
+        struct RecordingStartGuard<'a> {
+            inner: &'a Arc<RuntimeInner>,
+            recorder: Option<Arc<WholeMouthRecording>>,
+            prev_recorder: Option<Arc<WholeMouthRecording>>,
+            installed_recorder: bool,
+            armed: bool,
+        }
+        impl Drop for RecordingStartGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut had_prev = false;
+                if self.installed_recorder {
+                    {
+                        let mut q = self.inner.record_queue.lock().unwrap();
+                        q.queue.clear();
+                        q.started = false;
+                        q.stopping = true;
+                        q.cancelled = true;
+                        q.worker_active = false;
+                    }
+                    let prev = self.prev_recorder.take();
+                    had_prev = prev.is_some();
+                    *self.inner.recorder.lock().unwrap() = prev;
+                }
+                let cancelled_status = self
+                    .recorder
+                    .take()
+                    .and_then(|rec| rec.cancel().ok().or_else(|| Some(rec.status())));
+                {
+                    let mut state = self.inner.state.lock().unwrap();
+                    state.recording_starting = false;
+                    if self.installed_recorder {
+                        state.recording_active = false;
+                        state.record_wants_stock = false;
+                        if !had_prev {
+                            if let Some(st) = cancelled_status {
+                                state.record_status = st;
+                            }
+                        }
+                    }
+                }
+                if self.installed_recorder {
+                    self.inner.sync_psl_worker();
+                }
+            }
+        }
+        let (expected_lifecycle, expected_conn_gen, bindings) = {
+            let mut state = self.inner.state.lock().unwrap();
+            if !state.running
+                || !state.connected
+                || state.source_closed
+                || state.mode != "live"
+                || state.config.model_kind != "face50"
+            {
+                if required_conn_gen.is_some() && state.running && !state.source_closed {
+                    return Err(RecordingBeginError::GenerationChanged);
+                }
+                return Err(RecordingBeginError::Fatal(
+                    "Start capture-only or live whole-mouth input explicitly before recording"
+                        .to_string(),
+                ));
+            }
+            if let Some(req_gen) = required_conn_gen {
+                if !state.conn_verified || state.conn_gen != req_gen || state.last_error.is_some() {
+                    return Err(RecordingBeginError::GenerationChanged);
+                }
+            }
+            state.recording_starting = true;
+            (
+                state.lifecycle,
+                state.conn_gen,
+                state.transport_bindings.clone(),
+            )
+        };
+        let mut start_guard = RecordingStartGuard {
+            inner: &self.inner,
+            recorder: None,
+            prev_recorder: None,
+            installed_recorder: false,
+            armed: true,
+        };
+
+        let rec_root = self
+            .inner
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("recordings");
+        let recorder = Arc::new(WholeMouthRecording::new(rec_root));
+        recorder
+            .set_label_stage(&options.stage)
+            .map_err(RecordingBeginError::Fatal)?;
+        let rec_status = recorder
+            .begin(BeginOptions {
+                person_id: options.person_id,
+                confirmed: true,
+                guide: options.guide,
+                role: options.role,
+                evaluation_only: options.evaluation_only,
+                preset_id: options.preset_id,
+                automatic: options.automatic,
+                continuation: options.continuation,
+                step_index: options.step_index.unwrap_or(0),
+                prepare_seconds: options.prepare_seconds,
+            })
+            .map_err(RecordingBeginError::Fatal)?;
+        start_guard.recorder = Some(Arc::clone(&recorder));
+        for (cid, binding) in bindings {
+            recorder
+                .bind_capture(cid, binding.service_generation, binding.evidence)
+                .map_err(RecordingBeginError::Fatal)?;
+        }
+
+        // Install queue/recorder and spawn worker paused (`started = false`) before commit.
+        start_guard.prev_recorder = self.inner.recorder.lock().unwrap().replace(Arc::clone(&recorder));
+        start_guard.installed_recorder = true;
+        {
+            let mut q = self.inner.record_queue.lock().unwrap();
+            q.queue.clear();
+            q.started = false;
+            q.stopping = false;
+            q.cancelled = false;
+            q.worker_active = true;
+            q.error = None;
+        }
+
+        let inner_rec = Arc::clone(&self.inner);
+        let rec_for_worker = Arc::clone(&recorder);
+        let handle = thread::Builder::new()
+            .name("mouth-recording".to_string())
+            .spawn(move || inner_rec.record_worker_loop(rec_for_worker))
+            .map_err(|e| RecordingBeginError::Fatal(format!("Failed to start recording worker: {e}")))?;
+        *self.inner.record_thread.lock().unwrap() = Some(handle);
+
+        // Atomically verify the connection generation stayed intact before releasing the worker.
+        let committed = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.lifecycle != expected_lifecycle
+                || state.conn_gen != expected_conn_gen
+                || !state.running
+                || !state.connected
+                || state.source_closed
+                || (required_conn_gen.is_some()
+                    && (!state.conn_verified || state.last_error.is_some()))
+            {
+                false
+            } else {
+                let psl_active = state.stock_status.active;
+                state.recording_active = true;
+                state.recording_starting = false;
+                state.record_status = rec_status.clone();
+                state.record_wants_stock = options.receive_results;
+                state.stock_status = StockStatus {
+                    active: psl_active,
+                    records: 0,
+                    associated: 0,
+                    unassociated: 0,
+                    mismatched_session: 0,
+                    error: None,
+                };
+                true
+            }
+        };
+        if !committed {
+            {
+                let mut q = self.inner.record_queue.lock().unwrap();
+                q.stopping = true;
+                q.cancelled = true;
+                self.inner.record_cond.notify_all();
+            }
+            if let Some(worker) = self.inner.record_thread.lock().unwrap().take() {
+                let _ = worker.join();
+            }
+            // Let start_guard drop to cancel the uncommitted archive and restore any previous recorder.
+            return Err(if required_conn_gen.is_some() {
+                RecordingBeginError::GenerationChanged
+            } else {
+                RecordingBeginError::Fatal(
+                    "Camera stream disconnected while starting recording".to_string(),
+                )
+            });
+        }
+        start_guard.armed = false;
+        {
+            let mut q = self.inner.record_queue.lock().unwrap();
+            q.started = true;
+            self.inner.record_cond.notify_all();
+        }
+        self.inner.sync_psl_worker();
+        Ok((rec_status, expected_conn_gen))
+    }
+
     pub fn recording(
         &self,
         action: &str,
         options: RecordingActionOptions,
     ) -> Result<Value, String> {
         match action {
-            "begin" => {
-                if !options.confirmed {
-                    return Err(
-                        "Confirm local image/stock recording and local training first".to_string(),
-                    );
-                }
-                if options.person_id.trim().is_empty() {
-                    return Err("person_id must be a nonempty anonymous string".to_string());
-                }
-                if options.stage == "instant" && !options.receive_results {
-                    return Err("Instant labels require receiving mouth results".to_string());
-                }
-                let _rec_ctrl = self.inner.record_control.lock().unwrap();
-                {
-                    let is_active = self.inner.record_queue.lock().unwrap().worker_active;
-                    if !is_active && self.inner.record_thread.lock().unwrap().is_some() {
-                        self.inner.finish_recording_locked(false);
+            "begin" => self
+                .recording_begin_inner(options, None)
+                .map(|(st, _)| st)
+                .map_err(|e| match e {
+                    RecordingBeginError::GenerationChanged => {
+                        "Camera stream disconnected while starting recording".to_string()
                     }
-                    if self.inner.record_thread.lock().unwrap().is_some() {
-                        return Err(
-                            "Stop the active recording before beginning another".to_string()
-                        );
-                    }
-                }
-                let bindings = {
-                    let state = self.inner.state.lock().unwrap();
-                    if !state.running
-                        || !state.connected
-                        || state.source_closed
-                        || state.mode != "live"
-                        || state.config.model_kind != "face50"
-                    {
-                        return Err(
-                            "Start capture-only or live whole-mouth input explicitly before recording"
-                                .to_string(),
-                        );
-                    }
-                    state.transport_bindings.clone()
-                };
-
-                let rec_root = self
-                    .inner
-                    .config_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("recordings");
-                let recorder = Arc::new(WholeMouthRecording::new(rec_root));
-                recorder.set_label_stage(&options.stage)?;
-                let rec_status = recorder.begin(BeginOptions {
-                    person_id: options.person_id,
-                    confirmed: true,
-                    guide: options.guide,
-                    role: options.role,
-                    evaluation_only: options.evaluation_only,
-                    preset_id: options.preset_id,
-                    automatic: options.automatic,
-                    continuation: options.continuation,
-                    step_index: options.step_index.unwrap_or(0),
-                    prepare_seconds: options.prepare_seconds,
-                })?;
-                for (cid, binding) in bindings {
-                    recorder.bind_capture(cid, binding.service_generation, binding.evidence)?;
-                }
-
-                *self.inner.recorder.lock().unwrap() = Some(Arc::clone(&recorder));
-                {
-                    let mut q = self.inner.record_queue.lock().unwrap();
-                    q.queue.clear();
-                    q.stopping = false;
-                    q.cancelled = false;
-                    q.worker_active = true;
-                    q.error = None;
-                }
-                {
-                    let psl_active = self.inner.state.lock().unwrap().stock_status.active;
-                    let mut state = self.inner.state.lock().unwrap();
-                    state.record_status = rec_status.clone();
-                    state.record_wants_stock = options.receive_results;
-                    state.stock_status = StockStatus {
-                        active: psl_active,
-                        records: 0,
-                        associated: 0,
-                        unassociated: 0,
-                        error: None,
-                    };
-                }
-
-                let inner_rec = Arc::clone(&self.inner);
-                let rec_for_worker = Arc::clone(&recorder);
-                let handle = thread::Builder::new()
-                    .name("mouth-recording".to_string())
-                    .spawn(move || inner_rec.record_worker_loop(rec_for_worker))
-                    .map_err(|e| format!("Failed to start recording worker: {e}"))?;
-                *self.inner.record_thread.lock().unwrap() = Some(handle);
-                self.inner.sync_psl_worker();
-                Ok(rec_status)
-            }
+                    RecordingBeginError::Fatal(msg) => msg,
+                }),
             "ready" | "finish" | "confirm" | "skip" | "pause" | "resume" | "select_step" => {
                 let recorder = self
                     .inner
