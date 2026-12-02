@@ -1,10 +1,12 @@
 use crate::stock::{read_capture_context, CaptureContext};
-use crate::wire::connect_cancellable;
+use crate::wire::{connect_cancellable, poll_readable};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const DISCOVER_MSG: &[u8] = b"PICO_MOUTH_DISCOVER_V1\n";
@@ -115,18 +117,30 @@ fn parse_catalog(data: &[u8]) -> Option<CameraCatalog> {
     Some(value)
 }
 
-fn local_ipv4_interfaces() -> Vec<Ipv4Addr> {
-    let mut found: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+fn local_ipv4_interfaces() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
+    let mut found: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|iface| match iface.addr.ip() {
-            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_unspecified() => {
+                let bcast = v4.broadcast.or_else(|| {
+                    let ip_u = u32::from(v4.ip);
+                    let mask_u = u32::from(v4.netmask);
+                    if mask_u != 0 && mask_u != u32::MAX {
+                        Some(Ipv4Addr::from(ip_u | !mask_u))
+                    } else {
+                        None
+                    }
+                });
+                let directed = bcast.filter(|b| !b.is_unspecified() && *b != Ipv4Addr::BROADCAST);
+                Some((v4.ip, directed))
+            }
             _ => None,
         })
         .collect();
-    found.sort();
-    found.dedup();
-    found.push(Ipv4Addr::UNSPECIFIED);
+    found.sort_by_key(|(ip, b)| (*ip, *b));
+    found.dedup_by_key(|(ip, _)| *ip);
+    found.push((Ipv4Addr::UNSPECIFIED, None));
     found
 }
 
@@ -188,14 +202,25 @@ pub(crate) fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> ChunkedStatus
     }
 }
 
-fn fetch_http_cameras_catalog(host: &str, port: u16, timeout: Duration) -> Option<CameraCatalog> {
+fn fetch_http_cameras_catalog(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
+) -> Option<CameraCatalog> {
     const MAX_HTTP_BYTES: usize = 16384;
     const MAX_BODY_BYTES: usize = 8192;
 
-    let deadline = Instant::now() + timeout;
-    let mut stream = connect_cancellable(host, port, timeout, None).ok()?;
+    if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return None;
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
+        return None;
+    }
+    let mut stream = connect_cancellable(host, port, remaining, stop_flag).ok()?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
         return None;
     }
     let _ = stream.set_write_timeout(Some(remaining));
@@ -209,11 +234,28 @@ fn fetch_http_cameras_catalog(host: &str, port: u16, timeout: Duration) -> Optio
     let mut is_chunked = false;
 
     while raw.len() < MAX_HTTP_BYTES {
+        if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        if !poll_readable(&stream, remaining, stop_flag).ok()? {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        #[cfg(windows)]
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(50))));
+        #[cfg(not(windows))]
+        let _ = stream.set_read_timeout(Some(
+            remaining
+                .min(Duration::from_millis(200))
+                .max(Duration::from_millis(10)),
+        ));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -221,6 +263,18 @@ fn fetch_http_cameras_catalog(host: &str, port: u16, timeout: Duration) -> Optio
                 raw.extend_from_slice(&buf[..take]);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() < deadline && !stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+                {
+                    continue;
+                }
+                break;
+            }
             Err(_) => break,
         }
 
@@ -303,28 +357,34 @@ pub fn discover_sources(
     timeout: Duration,
     explicit_targets: Option<Vec<(String, u16)>>,
 ) -> DiscoveryResult {
-    let interfaces = if explicit_targets.is_some() {
-        vec![Ipv4Addr::UNSPECIFIED]
+    discover_sources_cancellable(timeout, explicit_targets, None)
+}
+
+pub fn discover_sources_cancellable(
+    timeout: Duration,
+    explicit_targets: Option<Vec<(String, u16)>>,
+    stop_flag: Option<&AtomicBool>,
+) -> DiscoveryResult {
+    if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return DiscoveryResult { devices: Vec::new() };
+    }
+    let interfaces: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = if explicit_targets.is_some() {
+        vec![(Ipv4Addr::UNSPECIFIED, None)]
     } else {
         local_ipv4_interfaces()
     };
 
-    let targets: Vec<SocketAddr> = match explicit_targets {
-        Some(list) => list
-            .into_iter()
+    let explicit_target_addrs: Option<Vec<SocketAddr>> = explicit_targets.map(|list| {
+        list.into_iter()
             .filter_map(|(h, p)| {
                 use std::net::ToSocketAddrs;
                 (h.as_str(), p).to_socket_addrs().ok()?.find(|a| a.is_ipv4())
             })
-            .collect(),
-        None => vec![
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT)),
-            SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DEFAULT_PORT)),
-        ],
-    };
+            .collect()
+    });
 
     let mut sockets: Vec<UdpSocket> = Vec::new();
-    for iface in interfaces {
+    for (iface, directed_bcast) in interfaces {
         let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
             continue;
         };
@@ -339,8 +399,21 @@ pub fn discover_sources(
         }
         let udp: UdpSocket = sock.into();
         let _ = udp.set_nonblocking(true);
+        let mut iface_targets: Vec<SocketAddr> = match &explicit_target_addrs {
+            Some(list) => list.clone(),
+            None => {
+                let mut t = Vec::with_capacity(3);
+                if let Some(bcast) = directed_bcast {
+                    t.push(SocketAddr::V4(SocketAddrV4::new(bcast, DEFAULT_PORT)));
+                }
+                t.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT)));
+                t.push(SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DEFAULT_PORT)));
+                t
+            }
+        };
+        iface_targets.dedup();
         let mut sent = 0usize;
-        for target in &targets {
+        for target in &iface_targets {
             if udp.send_to(DISCOVER_MSG, target).is_ok() {
                 let _ = udp.send_to(CAMERA_DISCOVER_MSG, target);
                 sent += 1;
@@ -354,23 +427,65 @@ pub fn discover_sources(
     let mut candidates: BTreeMap<(String, u16), CaptureContext> = BTreeMap::new();
     let mut catalogs: HashMap<(String, u16), CameraCatalog> = HashMap::new();
 
-    let deadline = Instant::now() + timeout;
+    const MAX_DISCOVERY_PACKETS: usize = 4096;
+    const MAX_PACKETS_PER_PASS: usize = 64;
+    const MAX_DISCOVERY_CANDIDATES: usize = 128;
+    const MAX_VERIFY_WORKERS: usize = 8;
+
+    let start = Instant::now();
+    let (collect_deadline, verify_deadline) = if stop_flag.is_some() {
+        let total = start + timeout;
+        let collect_budget = (timeout / 2).max(Duration::from_millis(200)).min(timeout);
+        (start + collect_budget, total)
+    } else {
+        (start + timeout, start + timeout + Duration::from_secs(1))
+    };
+
     let mut buf = [0u8; 8192];
-    while !sockets.is_empty() && Instant::now() < deadline {
+    let mut total_packets = 0usize;
+    let mut last_rx_at: Option<Instant> = None;
+    while !sockets.is_empty()
+        && Instant::now() < collect_deadline
+        && total_packets < MAX_DISCOVERY_PACKETS
+        && !stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+    {
         let mut got_any = false;
         for sock in &sockets {
-            loop {
+            if Instant::now() >= collect_deadline
+                || total_packets >= MAX_DISCOVERY_PACKETS
+                || stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                break;
+            }
+            for _ in 0..MAX_PACKETS_PER_PASS {
+                if Instant::now() >= collect_deadline
+                    || total_packets >= MAX_DISCOVERY_PACKETS
+                    || stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+                {
+                    break;
+                }
                 match sock.recv_from(&mut buf) {
                     Ok((n, endpoint)) => {
+                        total_packets += 1;
                         got_any = true;
+                        last_rx_at = Some(Instant::now());
                         let data = &buf[..n];
                         let key = (endpoint.ip().to_string(), endpoint.port());
                         if data.starts_with(b"{") {
-                            if let Some(cat) = parse_catalog(data) {
-                                catalogs.insert(key, cat);
+                            if catalogs.len() < MAX_DISCOVERY_CANDIDATES
+                                || catalogs.contains_key(&key)
+                            {
+                                if let Some(cat) = parse_catalog(data) {
+                                    catalogs.insert(key, cat);
+                                }
                             }
-                        } else if let Ok(ctx) = CaptureContext::unpack(data) {
-                            candidates.insert(key, ctx);
+                        } else if (candidates.len() < MAX_DISCOVERY_CANDIDATES
+                            || candidates.contains_key(&key))
+                            && !data.is_empty()
+                        {
+                            if let Ok(ctx) = CaptureContext::unpack(data) {
+                                candidates.insert(key, ctx);
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -378,64 +493,162 @@ pub fn discover_sources(
                 }
             }
         }
+        if stop_flag.is_some()
+            && (!catalogs.is_empty() || !candidates.is_empty())
+            && last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            break;
+        }
         if !got_any {
-            let remain = deadline.saturating_duration_since(Instant::now());
+            let remain = collect_deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remain.min(Duration::from_millis(15)));
         }
     }
 
-    let mut verified_catalogs: HashMap<(String, u16), CameraCatalog> = HashMap::new();
-    for ((host, port), advertised) in catalogs {
-        if let Some(fetched) = fetch_http_cameras_catalog(&host, port, Duration::from_secs(1)) {
-            if fetched == advertised {
-                let mouth_port = advertised.streams[0].port;
-                let key = (host, mouth_port);
-                candidates.insert(
-                    key.clone(),
-                    CaptureContext {
-                        capture_session_id: advertised.session_id,
-                        service_generation: advertised.service_generation,
-                    },
-                );
-                verified_catalogs.insert(key, advertised);
-            }
+    if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return DiscoveryResult { devices: Vec::new() };
+    }
+
+    // Merge catalogs and bare context candidates per (host, mouth_port) so each candidate
+    // runs HTTP -> CONTEXT end-to-end independently in a small bounded worker pool.
+    struct VerifyTask {
+        host: String,
+        mouth_port: u16,
+        catalog: Option<(u16, CameraCatalog)>,
+        bare_context: Option<CaptureContext>,
+    }
+
+    let mut merged: BTreeMap<(String, u16), VerifyTask> = BTreeMap::new();
+    for ((host, udp_port), cat) in catalogs {
+        let mouth_port = cat.streams[0].port;
+        let key = (host.clone(), mouth_port);
+        let entry = merged.entry(key).or_insert_with(|| VerifyTask {
+            host,
+            mouth_port,
+            catalog: None,
+            bare_context: None,
+        });
+        entry.catalog = Some((udp_port, cat));
+    }
+    for ((host, port), ctx) in candidates {
+        let key = (host.clone(), port);
+        if merged.len() < MAX_DISCOVERY_CANDIDATES || merged.contains_key(&key) {
+            let entry = merged.entry(key).or_insert_with(|| VerifyTask {
+                host,
+                mouth_port: port,
+                catalog: None,
+                bare_context: None,
+            });
+            entry.bare_context = Some(ctx);
         }
     }
 
-    let mut devices = Vec::new();
-    for ((host, port), advertised) in candidates {
-        let Ok(mut sock) = connect_cancellable(&host, port, Duration::from_secs(1), None) else {
-            continue;
-        };
-        let Ok(verified) = read_capture_context(&mut sock, Duration::from_secs(1), None) else {
-            continue;
-        };
-        if verified != advertised {
-            continue;
+    let verify_one = |task: VerifyTask| -> Option<DiscoveredDevice> {
+        if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
+        let mut verified_cat: Option<CameraCatalog> = None;
+        let mut expected_ctx: Option<CaptureContext> = None;
+        if let Some((cat_port, advertised)) = task.catalog {
+            if let Some(fetched) =
+                fetch_http_cameras_catalog(&task.host, cat_port, verify_deadline, stop_flag)
+            {
+                if fetched == advertised {
+                    expected_ctx = Some(CaptureContext {
+                        capture_session_id: advertised.session_id,
+                        service_generation: advertised.service_generation,
+                    });
+                    verified_cat = Some(advertised);
+                }
+            }
+        }
+        if expected_ctx.is_none() {
+            expected_ctx = task.bare_context;
+        }
+        let advertised_ctx = expected_ctx?;
+        if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
+        let rem = verify_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let mut sock = connect_cancellable(&task.host, task.mouth_port, rem, stop_flag).ok()?;
+        let rem = verify_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let verified = read_capture_context(&mut sock, rem, stop_flag).ok()?;
+        if verified != advertised_ctx {
+            return None;
         }
         let mut device = DiscoveredDevice {
-            host: host.clone(),
-            port,
+            host: task.host.clone(),
+            port: task.mouth_port,
             name: "PICO Mouth".to_string(),
             session_id: verified.capture_session_id.to_string(),
             service_generation: verified.service_generation.to_string(),
             streams: None,
         };
-        if let Some(cat) = verified_catalogs.get(&(host.clone(), port)) {
+        if let Some(cat) = verified_cat {
             device.name = "PICO Cameras".to_string();
             device.streams = Some(
                 cat.streams
-                    .iter()
-                    .map(|s| {
-                        let mut cloned = s.clone();
-                        cloned.url = Some(format!("http://{host}:{}{}", s.port, s.path));
-                        cloned
+                    .into_iter()
+                    .map(|mut s| {
+                        s.url = Some(format!("http://{}:{}{}", task.host, s.port, s.path));
+                        s
                     })
                     .collect(),
             );
         }
-        devices.push(device);
+        Some(device)
+    };
+
+    let tasks: VecDeque<VerifyTask> = merged.into_values().take(MAX_DISCOVERY_CANDIDATES).collect();
+    let worker_count = tasks.len().min(MAX_VERIFY_WORKERS);
+    let queue = Mutex::new(tasks);
+    let results: Mutex<Vec<DiscoveredDevice>> = Mutex::new(Vec::new());
+
+    if worker_count > 0 {
+        std::thread::scope(|scope| {
+            let mut spawned = 0usize;
+            for _ in 0..worker_count {
+                let res = std::thread::Builder::new()
+                    .name("discovery-verify".to_string())
+                    .spawn_scoped(scope, || loop {
+                        if stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+                            || Instant::now() >= verify_deadline
+                        {
+                            break;
+                        }
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some(task) = next else { break };
+                        if let Some(dev) = verify_one(task) {
+                            results.lock().unwrap().push(dev);
+                        }
+                    });
+                if res.is_ok() {
+                    spawned += 1;
+                }
+            }
+            if spawned == 0 {
+                while let Some(task) = queue.lock().unwrap().pop_front() {
+                    if stop_flag.is_some_and(|s| s.load(Ordering::Acquire))
+                        || Instant::now() >= verify_deadline
+                    {
+                        break;
+                    }
+                    if let Some(dev) = verify_one(task) {
+                        results.lock().unwrap().push(dev);
+                    }
+                }
+            }
+        });
     }
+
+    let mut devices = results.into_inner().unwrap();
+    devices.sort_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
 
     DiscoveryResult { devices }
 }
@@ -444,7 +657,15 @@ pub fn discover_cameras(
     timeout: Duration,
     explicit_targets: Option<Vec<(String, u16)>>,
 ) -> DiscoveryResult {
-    let all = discover_sources(timeout, explicit_targets);
+    discover_cameras_cancellable(timeout, explicit_targets, None)
+}
+
+pub fn discover_cameras_cancellable(
+    timeout: Duration,
+    explicit_targets: Option<Vec<(String, u16)>>,
+    stop_flag: Option<&AtomicBool>,
+) -> DiscoveryResult {
+    let all = discover_sources_cancellable(timeout, explicit_targets, stop_flag);
     DiscoveryResult {
         devices: all
             .devices
@@ -538,7 +759,7 @@ mod tests {
         });
 
         let t0 = Instant::now();
-        let cat = fetch_http_cameras_catalog("127.0.0.1", port, Duration::from_secs(2))
+        let cat = fetch_http_cameras_catalog("127.0.0.1", port, t0 + Duration::from_secs(2), None)
             .expect("catalog should parse");
         assert!(
             t0.elapsed() < Duration::from_millis(500),
@@ -580,7 +801,7 @@ mod tests {
         });
 
         let t0 = Instant::now();
-        let cat = fetch_http_cameras_catalog("127.0.0.1", port, Duration::from_secs(2))
+        let cat = fetch_http_cameras_catalog("127.0.0.1", port, t0 + Duration::from_secs(2), None)
             .expect("chunked catalog should parse");
         assert!(
             t0.elapsed() < Duration::from_millis(500),
@@ -612,6 +833,45 @@ mod tests {
         assert_eq!(
             decode_chunked_body(b"5;ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", 64 * 1024),
             ChunkedStatus::Complete(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn discover_sources_bounds_continuous_udp_flood() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let responder_port = responder.local_addr().unwrap().port();
+        responder
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let flooder = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            if let Ok((_, peer)) = responder.recv_from(&mut buf) {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let _ = responder.send_to(b"noise-packet", peer);
+                }
+            }
+        });
+
+        let t0 = Instant::now();
+        let res = discover_sources(
+            Duration::from_millis(150),
+            Some(vec![("127.0.0.1".to_string(), responder_port)]),
+        );
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = flooder.join();
+
+        assert!(res.devices.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "discover_sources stalled for {elapsed:?} under continuous UDP traffic"
         );
     }
 }

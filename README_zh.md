@@ -138,8 +138,8 @@ PICO 原厂固件在表情神经网络输出之后内置了多层后处理（眉
 
 [`pc-studio`](pc-studio) 是原生 Windows 桌面工具（Rust + Tauri v2 单文件可执行程序），用于局域网实时预览头显相机并将双眼画面转发给 **Cymple**。运行环境需 **Windows 10/11（x64）** 与 **Microsoft Edge WebView2 Runtime**（Windows 11 与大多数已更新的 Windows 10 默认内置；LTSC 或精简系统如缺失可从微软官网下载）。
 
-- **安装程序（推荐）**：从 [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases) 下载 `PicoET-PC-Studio-Setup-v2.8.0.exe`。默认装至 `%LOCALAPPDATA%\Programs\PicoET PC Studio`（无需管理员权限），并创建开始菜单快捷方式。
-- **绿色便携包**：解压 `picoet-pc-studio-v2.8.0.zip` 后直接运行 `PicoET-PC-Studio.exe`。便携版配置保存在程序同级的 `user-data/` 目录（安装版保存在 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`）。
+- **安装程序（推荐）**：从 [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases) 下载 `PicoET-PC-Studio-Setup-v<版本>.exe`。默认装至 `%LOCALAPPDATA%\Programs\PicoET PC Studio`（无需管理员权限），并创建开始菜单快捷方式。
+- **绿色便携包**：解压 `picoet-pc-studio-v<版本>.zip` 后运行 `PicoET-PC-Studio\PicoET-PC-Studio.exe`。便携版配置保存在程序同级的 `user-data/` 目录（安装版保存在 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`）。若从旧版无顶层目录的绿色包就地升级，请将 `PicoET-PC-Studio\` 目录内的文件覆盖到旧目录并保留原有 `user-data\`。
 - **源码运行**（需 Rust `>= 1.90`、MSVC Build Tools 与 Edge WebView2 Runtime）：
 
   ```powershell
@@ -147,10 +147,10 @@ PICO 原厂固件在表情神经网络输出之后内置了多层后处理（眉
   ```
 
 主要功能：
-- 自动发现局域网内的头显（即使 PC 默认路由指向 VPN 也能发现），或手动输入地址。
+- **局域网自动发现**：向各物理网卡子网定向广播，即使开启 VPN TUN 路由也能发现头显；也支持手动输入地址。
 - 切换实时预览嘴部、左眼、右眼画面，并直接复制各路 MJPEG 地址供 VLC、FFmpeg、OBS 或自研脚本使用。
 - **Cymple 眼部转发**：将左右眼 `PTJ1` 画面转发至 Cymple 原生 UDP 入口（`127.0.0.1:23303`），支持自定义端口及每只眼睛独立的旋转与镜像。
-- **系统托盘与完整退出**：关闭主窗口时最小化到 Windows 系统托盘，保持眼部转发在后台运行；通过托盘右键菜单或应用内 **退出** 按钮即可停止转发并完整退出。
+- **系统托盘与完整退出**：空闲时点关闭直接退出；相机预览或眼动转发运行期间点关闭会隐藏到系统托盘保持后台工作，通过托盘右键菜单或应用内 **退出** 按钮即可停止转发并完整退出。
 - 内置 GitHub Releases 更新检查（直达新版 PC Studio 与头显模块下载链接）。
 
 ## 关闭与卸载

@@ -2,6 +2,18 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.8.2] - 2026-12-03
+
+### Fixed
+- **Headset LAN streaming resilience under heavy Wi-Fi load**: Prevented false disconnects during high-bitrate Virtual Desktop streaming (300–500 Mbps). `ptj_ipc_daemon` now monitors kernel send-queue depth (`TIOCOUTQ`), drops superseded frames before writing to a congested socket, expands `SO_SNDBUF` to 256 KB with a 5 s send timeout, offloads `LABELS`/`EYES` writes to a dedicated writer thread, polls closed stock subscribers immediately while preserving healthy incumbents, and holds the tracking lease for a 5 s grace period on disconnects so fast reconnects avoid cold-restarting the headset cameras.
+- **PC Studio automatic reconnection & Cymple eye relay hardening**: `Runtime` and `CympleEyeRelay` now automatically reconnect with exponential backoff (0.5–5 s) and cancellable, identity-verified LAN rediscovery (strictly matching session identity without switching to a different headset). Single corrupt JPEG frames no longer terminate the live preview session, `sync_clock` tolerates transient `PING` drops while failing fast on unreachable hosts, and Cymple eye streams coordinate endpoint migration under a shared generation with persistent UDP error recovery.
+- **LAN discovery, update checker, tray behavior & portable packaging**: Added directed subnet broadcast per physical network interface with bounded UDP flood protection so headset discovery works reliably alongside VPN TUN routes; hardened the GitHub Releases update checker with SemVer build-metadata handling, HTTPS-only URL validation, 2 MB response caps, and bounded pagination; updated window close to exit cleanly when idle and minimize to the system tray only while preview or Cymple eye relay is active (with main-thread dynamic tray state); and wrapped portable ZIP releases in a top-level `PicoET-PC-Studio/` folder.
+- **Warm-dark UI & icon refresh across headset panel and PC Studio**: Unified both the on-headset **PicoET-Enhance** companion app and **PicoET PC Studio** on the warm-dark visual language and updated app icon, and cleared PICO Dock's icon cache during Magisk installation so upgrades display the new icon immediately.
+
+### Notes & Caveats
+- `versionCode` is 34. The `PTJIPC5` shared-memory layout, `PTJ1` / `PSL1` / `PSE1` wire protocols, eye/mouth hooks, and companion app settings are unchanged; existing preferences survive upgrades.
+- Both the headset Magisk module and PC Studio are updated in `v2.8.2`; update both sides for full Wi-Fi jitter tolerance and automatic reconnect recovery.
+
 ## [2.8.1] - 2026-11-30
 
 ### Fixed

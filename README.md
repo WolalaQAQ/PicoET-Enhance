@@ -138,8 +138,8 @@ Turn on **Enable broadcast** to expose the headset's three IR cameras (`400×400
 
 [`pc-studio`](pc-studio) is a native Windows desktop app (Rust + Tauri v2, single executable) for previewing the headset's LAN camera feeds and forwarding both eye feeds into **Cymple**. Requires **Windows 10/11 (x64)** and the **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and most updated Windows 10 systems; available from Microsoft if missing on LTSC or minimal installs).
 
-- **Installer (recommended)**: Download `PicoET-PC-Studio-Setup-v2.8.0.exe` from [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases). Installs per-user to `%LOCALAPPDATA%\Programs\PicoET PC Studio` (no admin rights needed) and creates a Start Menu shortcut.
-- **Portable**: Unpack `picoet-pc-studio-v2.8.0.zip` and run `PicoET-PC-Studio.exe`. Settings are stored in `user-data/` next to the executable (installed copies store settings under `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`).
+- **Installer (recommended)**: Download `PicoET-PC-Studio-Setup-v<version>.exe` from [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases). Installs per-user to `%LOCALAPPDATA%\Programs\PicoET PC Studio` (no admin rights needed) and creates a Start Menu shortcut.
+- **Portable**: Unpack `picoet-pc-studio-v<version>.zip` and run `PicoET-PC-Studio\PicoET-PC-Studio.exe`. Settings stay in `user-data/` next to the executable (installed copies store settings under `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`). To upgrade an older flat portable folder in place, copy the **contents** of `PicoET-PC-Studio\` over the old folder while keeping your existing `user-data\`.
 - **From source** (Rust `>= 1.90`, MSVC Build Tools, Edge WebView2 Runtime):
 
   ```powershell
@@ -147,10 +147,10 @@ Turn on **Enable broadcast** to expose the headset's three IR cameras (`400×400
   ```
 
 Key features:
-- Automatic LAN headset discovery (works even when your default PC route points at a VPN) or manual IP entry.
+- **Automatic LAN headset discovery**: Finds headsets across physical LAN subnets even behind VPN TUN routes, or connect by manual IP entry.
 - Live camera preview switching between Mouth, Left eye, and Right eye, with copyable MJPEG URLs for VLC, FFmpeg, OBS, or custom scripts.
 - **Cymple eye relay**: Forwards both eye streams (`PTJ1`) to Cymple's native UDP input (`127.0.0.1:23303`) with configurable ports and per-eye rotation/flip.
-- **System tray & clean exit**: Closing the window hides PC Studio to the Windows system tray so an active Cymple eye relay keeps running; right-click the tray icon or click the in-app **Quit** button to stop the relay and exit cleanly.
+- **System tray & clean exit**: Closing the window exits cleanly when idle, or minimizes to the Windows system tray while camera preview or Cymple eye relay is active (with **Stop Eye Relay** and **Quit** actions in the tray menu).
 - Built-in GitHub Releases update checker (links directly to new PC Studio and headset module packages).
 
 ## Disabling & Uninstalling

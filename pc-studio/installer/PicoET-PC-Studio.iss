@@ -78,9 +78,11 @@ end;
 function InitializeSetup(): Boolean;
 begin
   Result := True;
-  if (not WizardSilent()) and (not IsWebView2Installed()) then
+  if not IsWebView2Installed() then
   begin
-    if MsgBox(
+    if WizardSilent() then
+      Log('Prerequisite warning: Microsoft Edge WebView2 Runtime was not detected.')
+    else if MsgBox(
       'Microsoft Edge WebView2 Runtime was not detected on this PC.' + #13#10 + #13#10 +
       'PicoET PC Studio requires the Evergreen Microsoft Edge WebView2 Runtime to run.' + #13#10 +
       'Download it from: https://developer.microsoft.com/en-us/microsoft-edge/webview2/' + #13#10 + #13#10 +

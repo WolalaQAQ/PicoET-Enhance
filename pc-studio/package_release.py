@@ -184,8 +184,9 @@ def build_packages(version=None, *, output_dir=None, work_dir=None, iscc=None, s
     version = version or default_version()
     verify_version_parity(version)
     out_dir = Path(output_dir or (REPO_ROOT / 'artifacts' / 'pc-studio-release')).resolve()
-    wk_dir = Path(work_dir).resolve() if work_dir else Path(tempfile.mkdtemp(prefix='picoet-pc-studio-build-')).resolve()
-    if work_dir and wk_dir.exists():
+    auto_work_dir = work_dir is None
+    wk_dir = Path(tempfile.mkdtemp(prefix='picoet-pc-studio-build-')).resolve() if auto_work_dir else Path(work_dir).resolve()
+    if not auto_work_dir and wk_dir.exists():
         shutil.rmtree(wk_dir)
     wk_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -222,11 +223,12 @@ def build_packages(version=None, *, output_dir=None, work_dir=None, iscc=None, s
         portable_zip = out_dir / f'picoet-pc-studio-v{version}.zip'
         if portable_zip.exists():
             portable_zip.unlink()
+        zip_root = 'PicoET-PC-Studio'
         with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
             for file_path in sorted(bundle_dir.rglob('*')):
                 if file_path.is_file():
-                    zf.write(file_path, file_path.relative_to(bundle_dir).as_posix())
-            zf.writestr('user-data/.portable', '')
+                    zf.write(file_path, f'{zip_root}/{file_path.relative_to(bundle_dir).as_posix()}')
+            zf.writestr(f'{zip_root}/user-data/.portable', '')
         portable_sha, _ = write_sha256(portable_zip)
 
         result = {
@@ -260,7 +262,8 @@ def build_packages(version=None, *, output_dir=None, work_dir=None, iscc=None, s
 
         return result
     finally:
-        shutil.rmtree(wk_dir, ignore_errors=True)
+        if auto_work_dir:
+            shutil.rmtree(wk_dir, ignore_errors=True)
 
 
 def main(argv=None):

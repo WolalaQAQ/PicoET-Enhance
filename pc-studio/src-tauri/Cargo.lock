@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "picoet-pc-studio"
-version = "2.8.1"
+version = "2.8.2"
 dependencies = [
  "if-addrs",
  "image",

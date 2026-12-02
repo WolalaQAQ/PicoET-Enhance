@@ -330,6 +330,16 @@ export function createApp(doc, options = {}) {
     const formMouth = Number(get("headset_port").value) || 45681;
     const formLeft = Number(get("eye_left_port").value) || 45682;
     const formRight = Number(get("eye_right_port").value) || 45683;
+    const liveTarget = state.status?.running ? state.status?.active_target : null;
+    if (liveTarget?.headset_host) {
+      return {
+        kind: "active",
+        host: liveTarget.headset_host,
+        mouthPort: liveTarget.headset_port || formMouth,
+        leftPort: liveTarget.eye_left_port || formLeft,
+        rightPort: liveTarget.eye_right_port || formRight,
+      };
+    }
     const selected = state.selectedHeadset;
     if (selected && selected !== "manual") {
       const device = state.discovered.find(d => `${d.host}:${d.port}` === selected);
@@ -461,7 +471,7 @@ export function createApp(doc, options = {}) {
     get("discover").disabled = state.discovering || !current.current || Boolean(state.busy) || current.running;
     get("headset-select").disabled = state.discovering || Boolean(state.busy) || current.running || !current.current;
     get("discovery-badge").textContent = t(
-      target.kind === "discovered" ? "headsetFound" : target.kind === "manual" ? "manualHeadset" : "autoDiscovery"
+      target.kind === "active" || target.kind === "discovered" ? "headsetFound" : target.kind === "manual" ? "manualHeadset" : "autoDiscovery"
     );
     get("discovery-info").textContent = state.discoveryError ? errorMessage(state.language, state.discoveryError) :
       t(state.discovering ? "discoverySearching" : state.discovered.length ? "discoveryFound" : state.discoveryDone ? "discoveryEmpty" : "discoveryHelp");
@@ -502,12 +512,13 @@ export function createApp(doc, options = {}) {
   }
 
   function readCympleRelayOptions() {
+    const target = activeTarget();
     return {
-      headset_host: activeTarget().host,
+      headset_host: target.host,
       cymple_host: get("cymple-host").value.trim(),
       cymple_port: Number(get("cymple-port").value),
-      left_port: Number(get("cymple-left-port").value),
-      right_port: Number(get("cymple-right-port").value),
+      left_port: state.relayPortsManual ? Number(get("cymple-left-port").value) : target.leftPort,
+      right_port: state.relayPortsManual ? Number(get("cymple-right-port").value) : target.rightPort,
       left_rotate: Number(get("cymple-left-rotate").value),
       left_hflip: get("cymple-left-hflip").checked === true,
       left_vflip: get("cymple-left-vflip").checked === true,
@@ -647,6 +658,7 @@ export function createApp(doc, options = {}) {
     state.polling = true;
     const generation = state.generation;
     const wasOnline = state.online;
+    const wasConnected = Boolean(state.status?.running && state.status?.connected);
     const promise = (async () => {
       try {
         const status = await requestJson(fetcher, "/api/status");
@@ -657,7 +669,8 @@ export function createApp(doc, options = {}) {
         state.online = true;
         state.at = now();
         state.pollError = "";
-        if (!wasOnline || (status.running && status.connected && !status.last_error)) state.error = "";
+        const isConnected = Boolean(status.running && status.connected && !status.last_error);
+        if (!wasOnline || (!wasConnected && isConnected)) state.error = "";
       } catch (error) {
         if (generation === state.generation && !state.destroyed) { state.online = false; state.pollError = error.message; }
       } finally {

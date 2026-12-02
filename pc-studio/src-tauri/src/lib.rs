@@ -13,7 +13,9 @@ use crate::updater::{UpdateChecker, UpdateInfo};
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
@@ -28,10 +30,12 @@ const LEGACY_HTTP_PORT: u16 = 8787;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const LEGACY_STATUS_MAX_BYTES: usize = 64 * 1024;
 
+#[cfg(not(test))]
 struct TrayMenuItems {
     show: MenuItem<tauri::Wry>,
     stop_relay: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
+    relay_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,14 @@ impl Drop for AtomicFlagReset<'_> {
     }
 }
 
+struct AtomicDecReset<'a>(&'a AtomicUsize);
+
+impl Drop for AtomicDecReset<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 struct SyncHandles {
@@ -106,6 +118,12 @@ pub struct AppState {
     exiting: AtomicBool,
     allow_exit: AtomicBool,
     relay_stopping: AtomicBool,
+    active_relay_starts: AtomicUsize,
+    #[cfg(not(test))]
+    app_handle: Mutex<Option<AppHandle>>,
+    #[cfg(not(test))]
+    last_tray_flags: AtomicU8,
+    #[cfg(not(test))]
     tray_items: Mutex<Option<TrayMenuItems>>,
     _sync_handles: Mutex<Option<SyncHandles>>,
 }
@@ -123,12 +141,69 @@ impl AppState {
             exiting: AtomicBool::new(false),
             allow_exit: AtomicBool::new(false),
             relay_stopping: AtomicBool::new(false),
+            active_relay_starts: AtomicUsize::new(0),
+            #[cfg(not(test))]
+            app_handle: Mutex::new(None),
+            #[cfg(not(test))]
+            last_tray_flags: AtomicU8::new(u8::MAX),
+            #[cfg(not(test))]
             tray_items: Mutex::new(None),
             _sync_handles: Mutex::new(None),
         }
     }
 
+    fn has_background_work_unlocked(&self) -> bool {
+        self.runtime.is_active_or_starting()
+            || self.relay.is_active_or_starting()
+            || self.active_relay_starts.load(Ordering::Acquire) > 0
+    }
+
+    fn try_claim_idle_shutdown(&self) -> bool {
+        let Ok(_guard) = self.runtime_control.try_lock() else {
+            return false;
+        };
+        if self.has_background_work_unlocked() {
+            return false;
+        }
+        !self.exiting.swap(true, Ordering::SeqCst)
+    }
+
+    #[cfg(not(test))]
+    fn compute_tray_flags(&self) -> (bool, u8) {
+        let relay_can_stop =
+            self.relay.is_active_or_starting() && !self.relay_stopping.load(Ordering::SeqCst);
+        (relay_can_stop, relay_can_stop as u8)
+    }
+
+    fn sync_tray_enabled(&self) {
+        #[cfg(not(test))]
+        {
+            let (_, bits) = self.compute_tray_flags();
+            if self.last_tray_flags.swap(bits, Ordering::AcqRel) == bits {
+                return;
+            }
+            let handle = self.app_handle.lock().ok().and_then(|g| g.clone());
+            if let Some(app) = handle {
+                let app_for_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(state) = app_for_ui.try_state::<Arc<AppState>>() {
+                        let (relay_can_stop, _) = state.compute_tray_flags();
+                        if let Ok(mut guard) = state.tray_items.lock() {
+                            if let Some(items) = guard.as_mut() {
+                                if items.relay_enabled != relay_can_stop {
+                                    let _ = items.stop_relay.set_enabled(relay_can_stop);
+                                    items.relay_enabled = relay_can_stop;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     fn combined_status(&self) -> Value {
+        self.sync_tray_enabled();
         let mut status = self.runtime.status();
         if let Some(obj) = status.as_object_mut() {
             obj.insert("cymple_relay".to_string(), self.relay.status());
@@ -425,11 +500,8 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn initiate_shutdown(app: &AppHandle) {
+fn finish_claimed_shutdown(app: &AppHandle) {
     let state = app.state::<Arc<AppState>>().inner().clone();
-    if state.exiting.swap(true, Ordering::SeqCst) {
-        return;
-    }
     state.relay.close();
     {
         let _guard = state.runtime_control.lock();
@@ -437,6 +509,14 @@ fn initiate_shutdown(app: &AppHandle) {
     }
     state.allow_exit.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+fn initiate_shutdown(app: &AppHandle) {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    if state.exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    finish_claimed_shutdown(app);
 }
 
 fn validate_external_url(url: &str) -> Result<String, String> {
@@ -668,15 +748,25 @@ async fn cymple_relay_action(
         if state.exiting.load(Ordering::SeqCst) {
             return Err("Application is shutting down".to_string());
         }
-        match action.as_str() {
+        let res = match action.as_str() {
             "start" => {
-                let fallback_host = state.runtime.current_headset_host();
+                let fallback_host = {
+                    let _guard = state.runtime_control.lock().map_err(|e| e.to_string())?;
+                    if state.exiting.load(Ordering::SeqCst) {
+                        return Err("Application is shutting down".to_string());
+                    }
+                    state.active_relay_starts.fetch_add(1, Ordering::SeqCst);
+                    state.runtime.current_headset_host()
+                };
+                let _start_reset = AtomicDecReset(&state.active_relay_starts);
                 state.relay.start(body, &fallback_host)
             }
             "stop" => Ok(state.relay.stop()),
             "configure" => state.relay.configure(body),
             _ => Err("Unknown Cymple relay action".to_string()),
-        }
+        };
+        state.sync_tray_enabled();
+        res
     })
     .await
     .map_err(|e| e.to_string())?
@@ -700,16 +790,32 @@ fn get_preview_frame(state: State<'_, Arc<AppState>>) -> tauri::ipc::Response {
 }
 
 #[tauri::command]
-fn set_tray_language(language: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+fn set_tray_language(
+    language: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     let labels = TrayLabels::for_language(&language);
-    let guard = state.tray_items.lock().map_err(|e| e.to_string())?;
-    if let Some(items) = guard.as_ref() {
-        items.show.set_text(labels.show).map_err(|e| e.to_string())?;
-        items
-            .stop_relay
-            .set_text(labels.stop_relay)
-            .map_err(|e| e.to_string())?;
-        items.quit.set_text(labels.quit).map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
+    {
+        let _ = state;
+        let app_for_ui = app.clone();
+        app.run_on_main_thread(move || {
+            if let Some(st) = app_for_ui.try_state::<Arc<AppState>>() {
+                if let Ok(guard) = st.tray_items.lock() {
+                    if let Some(items) = guard.as_ref() {
+                        let _ = items.show.set_text(labels.show);
+                        let _ = items.stop_relay.set_text(labels.stop_relay);
+                        let _ = items.quit.set_text(labels.quit);
+                    }
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(test)]
+    {
+        let _ = (labels, app, state);
     }
     Ok(())
 }
@@ -735,18 +841,22 @@ fn quit_app(app: AppHandle) -> Value {
 fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     let labels = TrayLabels::for_language(default_tray_language());
     let show = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
-    let stop_relay = MenuItem::with_id(app, "stop_relay", labels.stop_relay, true, None::<&str>)?;
+    let stop_relay = MenuItem::with_id(app, "stop_relay", labels.stop_relay, false, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &stop_relay, &separator, &quit])?;
 
+    #[cfg(not(test))]
     if let Ok(mut guard) = state.tray_items.lock() {
         *guard = Some(TrayMenuItems {
             show,
             stop_relay,
             quit,
+            relay_enabled: false,
         });
     }
+    #[cfg(test)]
+    let _ = state;
 
     let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
     TrayIconBuilder::with_id("main-tray")
@@ -759,11 +869,15 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
             "stop_relay" => {
                 let state = app.state::<Arc<AppState>>().inner().clone();
                 if !state.relay_stopping.swap(true, Ordering::SeqCst) {
+                    state.sync_tray_enabled();
                     let _ = std::thread::Builder::new()
                         .name("tray-stop-relay".to_string())
                         .spawn(move || {
-                            let _reset = AtomicFlagReset(&state.relay_stopping);
-                            let _ = state.relay.stop();
+                            {
+                                let _reset = AtomicFlagReset(&state.relay_stopping);
+                                let _ = state.relay.stop();
+                            }
+                            state.sync_tray_enabled();
                         });
                 }
             }
@@ -810,18 +924,38 @@ pub fn run() {
         }))
         .setup(move |app| {
             let handle = app.handle();
+            #[cfg(not(test))]
+            if let Ok(mut guard) = setup_state.app_handle.lock() {
+                *guard = Some(handle.clone());
+            }
             setup_instance_sync(handle, &setup_state);
             setup_tray(handle, &setup_state)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::Focused(true) => {
+                if let Some(state) = window.try_state::<Arc<AppState>>() {
+                    state.sync_tray_enabled();
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<Arc<AppState>>();
                 if !state.allow_exit.load(Ordering::SeqCst) {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if state.exiting.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if state.try_claim_idle_shutdown() {
+                        let app_handle = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            finish_claimed_shutdown(&app_handle);
+                        });
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_status,

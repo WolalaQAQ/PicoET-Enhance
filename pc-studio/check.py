@@ -32,7 +32,7 @@ def main():
     )
     for js in ('web/app.mjs', 'web/i18n.mjs'):
         subprocess.run(['node', '--check', str(ROOT / js)], cwd=ROOT, check=True)
-    subprocess.run(['node', '--test', str(ROOT / 'web/checks/app.test.mjs')], cwd=ROOT, check=True)
+    subprocess.run(['node', '--test', str(ROOT / 'web-checks/app.test.mjs')], cwd=ROOT, check=True)
     print('PC Studio checks passed.')
 
 

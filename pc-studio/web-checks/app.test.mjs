@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {createApp, createTauriFetcher, deriveView, requestJson, PAGES, routePage} from "../app.mjs";
-import {messages, preferredLanguage, initialLanguage, errorMessage, LANGUAGE_KEY} from "../i18n.mjs";
+import {createApp, createTauriFetcher, deriveView, requestJson, PAGES, routePage} from "../web/app.mjs";
+import {messages, preferredLanguage, initialLanguage, errorMessage, LANGUAGE_KEY} from "../web/i18n.mjs";
 
-const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const css = readFileSync(new URL("../web/styles.css", import.meta.url), "utf8");
 
 class Element {
   value = "";

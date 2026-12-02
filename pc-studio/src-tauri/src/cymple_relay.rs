@@ -1,5 +1,5 @@
 use crate::config::write_text_atomic;
-use crate::discovery::{discover_cameras, DiscoveryResult};
+use crate::discovery::{discover_cameras_cancellable, DiscoveryResult};
 use crate::wire::{self, WireError, END, JPEG};
 use image::codecs::jpeg::JpegEncoder;
 use image::{imageops, ExtendedColorType, ImageFormat};
@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CYMPLE_UDP_HOST: &str = "127.0.0.1";
 pub const CYMPLE_UDP_PORT: u16 = 23303;
@@ -284,6 +284,11 @@ struct RelayState {
     starting_gen: Option<u64>,
     closed: bool,
     generation: u64,
+    endpoint_gen: u64,
+    verified_session_id: Option<u64>,
+    reselect_required: bool,
+    discover_in_flight: bool,
+    last_discover_at: Option<Instant>,
     stop_flag: Arc<AtomicBool>,
     error: String,
     source_host: String,
@@ -356,6 +361,7 @@ impl RelayState {
             "cymple_port": self.config.cymple_port,
             "config": self.config,
             "error": self.error,
+            "reselect_required": self.reselect_required,
             "eyes": {
                 "eye_left": eye_json(&self.eyes[0]),
                 "eye_right": eye_json(&self.eyes[1]),
@@ -366,15 +372,32 @@ impl RelayState {
 
 struct RelayInner {
     config_path: Option<PathBuf>,
-    discover: DiscoverFn,
+    custom_discover: Option<DiscoverFn>,
     config_write_lock: Mutex<()>,
     state: Mutex<RelayState>,
+    endpoint_gen: AtomicU64,
     backoff_lock: Mutex<()>,
     backoff_cond: Condvar,
     threads: Mutex<Vec<wire::BoundedThread>>,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl RelayInner {
+    fn run_discover(&self, timeout: Duration, stop_flag: Option<&AtomicBool>) -> DiscoveryResult {
+        if let Some(ref f) = self.custom_discover {
+            f(timeout)
+        } else {
+            discover_cameras_cancellable(timeout, None, stop_flag)
+        }
+    }
+
     fn save_config(&self, cfg: &RelayConfig) -> Result<(), String> {
         let Some(ref path) = self.config_path else {
             return Ok(());
@@ -387,11 +410,11 @@ impl RelayInner {
         &self,
         explicit_host: &str,
         cfg: &RelayConfig,
-    ) -> Result<(String, u16, u16), String> {
+    ) -> Result<(String, u16, u16, Option<u64>), String> {
         if !explicit_host.is_empty() {
-            return Ok((explicit_host.to_string(), cfg.left_port, cfg.right_port));
+            return Ok((explicit_host.to_string(), cfg.left_port, cfg.right_port, None));
         }
-        let found = (self.discover)(Duration::from_millis(1500));
+        let found = self.run_discover(Duration::from_millis(1500), None);
         if found.devices.is_empty() {
             return Err(
                 "No PICO camera service found; enable LAN cameras on the headset or select a headset first"
@@ -413,8 +436,9 @@ impl RelayInner {
             .iter()
             .find(|s| s.id == "eye_right")
             .map(|s| s.port);
+        let session_id = device.session_id.parse::<u64>().ok().filter(|&v| v != 0);
         match (left_port, right_port) {
-            (Some(lp), Some(rp)) => Ok((device.host.clone(), lp, rp)),
+            (Some(lp), Some(rp)) => Ok((device.host.clone(), lp, rp, session_id)),
             _ => Err(
                 "No PICO camera service found; enable LAN cameras on the headset or select a headset first"
                     .to_string(),
@@ -422,11 +446,93 @@ impl RelayInner {
         }
     }
 
-    fn wait_backoff(&self, duration: Duration, stop_flag: &AtomicBool) {
+    fn maybe_rediscover_shared_endpoint(
+        &self,
+        generation: u64,
+        eye_idx: usize,
+        stop_flag: &AtomicBool,
+    ) {
+        let expected_sid = {
+            let mut state = self.state.lock().unwrap();
+            if state.generation != generation || stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            if is_loopback_host(&state.source_host) || state.discover_in_flight {
+                return;
+            }
+            if state
+                .last_discover_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
+                return;
+            }
+            let Some(sid) = state.verified_session_id else {
+                return;
+            };
+            state.discover_in_flight = true;
+            state.last_discover_at = Some(Instant::now());
+            sid
+        };
+
+        let found = self.run_discover(Duration::from_millis(800), Some(stop_flag));
+
+        let other_socket_to_close = {
+            let mut state = self.state.lock().unwrap();
+            state.discover_in_flight = false;
+            if state.generation != generation || stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let matched = found.devices.iter().find(|dev| {
+                dev.session_id.parse::<u64>().ok() == Some(expected_sid)
+                    && !dev.host.trim().is_empty()
+            });
+            let Some(dev) = matched else {
+                return;
+            };
+            let streams = dev.streams.as_deref().unwrap_or(&[]);
+            let Some(left_port) = streams.iter().find(|s| s.id == "eye_left").map(|s| s.port)
+            else {
+                return;
+            };
+            let Some(right_port) = streams.iter().find(|s| s.id == "eye_right").map(|s| s.port)
+            else {
+                return;
+            };
+            let new_host = dev.host.trim().to_string();
+            let changed = state.source_host != new_host
+                || state.active_left_port != Some(left_port)
+                || state.active_right_port != Some(right_port);
+            if !changed {
+                return;
+            }
+            state.source_host = new_host;
+            state.active_left_port = Some(left_port);
+            state.active_right_port = Some(right_port);
+            state.eyes[0].port = left_port;
+            state.eyes[1].port = right_port;
+            state.endpoint_gen = state.endpoint_gen.wrapping_add(1);
+            let next_ep_gen = state.endpoint_gen;
+            self.endpoint_gen.store(next_ep_gen, Ordering::Release);
+            // Move the sibling eye onto the new shared endpoint generation immediately.
+            state.sockets[1 - eye_idx].take()
+        };
+        if let Some(sock) = other_socket_to_close {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        {
+            let _wake = self.backoff_lock.lock().unwrap();
+            self.backoff_cond.notify_all();
+        }
+    }
+
+    fn wait_backoff(&self, duration: Duration, stop_flag: &AtomicBool, expected_ep_gen: u64) {
         let guard = self.backoff_lock.lock().unwrap();
         let _ = self
             .backoff_cond
-            .wait_timeout_while(guard, duration, |_| !stop_flag.load(Ordering::Acquire))
+            .wait_timeout_while(guard, duration, |_| {
+                !stop_flag.load(Ordering::Acquire)
+                    && self.endpoint_gen.load(Ordering::Acquire) == expected_ep_gen
+            })
             .unwrap();
     }
 
@@ -437,8 +543,7 @@ impl RelayInner {
         stop_flag: Arc<AtomicBool>,
         eye_idx: usize,
         channel: u8,
-        src_host: String,
-        src_port: u16,
+        default_port: u16,
         cymple_host: String,
         cymple_port: u16,
         rotate_cw: u16,
@@ -448,6 +553,7 @@ impl RelayInner {
         let mut udp_sock: Option<UdpSocket> = None;
         let mut seq: u8 = 0;
         let mut backoff_ms: u64 = 500;
+        let mut consecutive_failures: u32 = 0;
 
         while !stop_flag.load(Ordering::Acquire) {
             if udp_sock.is_none() {
@@ -467,7 +573,11 @@ impl RelayInner {
                             eye.state = "reconnecting";
                             eye.error = Some(err.to_string());
                         }
-                        self.wait_backoff(Duration::from_millis(backoff_ms), &stop_flag);
+                        self.wait_backoff(
+                            Duration::from_millis(backoff_ms),
+                            &stop_flag,
+                            self.endpoint_gen.load(Ordering::Acquire),
+                        );
                         backoff_ms = (backoff_ms * 2).min(5000);
                         continue;
                     }
@@ -475,7 +585,8 @@ impl RelayInner {
             }
 
             let mut wait_after = false;
-            {
+            let mut got_frame = false;
+            let (src_host, src_port, endpoint_gen) = {
                 let mut state = self.state.lock().unwrap();
                 if state.generation != generation || stop_flag.load(Ordering::Acquire) {
                     break;
@@ -484,10 +595,17 @@ impl RelayInner {
                 if eye.frames == 0 && eye.error.is_none() {
                     eye.state = "connecting";
                 }
-            }
+                let port = if eye_idx == 0 {
+                    state.active_left_port.unwrap_or(default_port)
+                } else {
+                    state.active_right_port.unwrap_or(default_port)
+                };
+                (state.source_host.clone(), port, state.endpoint_gen)
+            };
 
             let step_result = self.run_eye_connection(
                 generation,
+                endpoint_gen,
                 &stop_flag,
                 eye_idx,
                 channel,
@@ -498,25 +616,48 @@ impl RelayInner {
                 rotate_cw,
                 hflip,
                 vflip,
-                udp_sock.as_ref().unwrap(),
+                &mut udp_sock,
                 &mut seq,
                 &mut backoff_ms,
                 &mut wait_after,
+                &mut got_frame,
             );
 
-            // Drop tracked socket clone only if this session still owns state.
+            // Drop tracked socket clone only if this session and endpoint generation still own state.
             {
                 let mut state = self.state.lock().unwrap();
-                if state.generation == generation {
+                if state.generation == generation && state.endpoint_gen == endpoint_gen {
                     state.sockets[eye_idx] = None;
                 }
+            }
+
+            if self.endpoint_gen.load(Ordering::Acquire) != endpoint_gen {
+                // Shared endpoint migrated while this eye was active/connecting: reset status and retry immediately.
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.generation == generation && !stop_flag.load(Ordering::Acquire) {
+                        let eye = &mut state.eyes[eye_idx];
+                        eye.connected = false;
+                        eye.state = "connecting";
+                        eye.error = None;
+                    }
+                }
+                backoff_ms = 500;
+                consecutive_failures = 0;
+                continue;
+            }
+
+            if got_frame {
+                consecutive_failures = 0;
+            } else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
             }
 
             if let Err(err_msg) = step_result {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                {
+                let stop_for_reselect = {
                     let mut state = self.state.lock().unwrap();
                     if state.generation != generation || stop_flag.load(Ordering::Acquire) {
                         break;
@@ -525,13 +666,30 @@ impl RelayInner {
                     eye.connected = false;
                     eye.state = "reconnecting";
                     eye.error = Some(err_msg);
+                    state.reselect_required
+                };
+                if stop_for_reselect {
+                    break;
                 }
                 wait_after = true;
             }
 
             if wait_after && !stop_flag.load(Ordering::Acquire) {
-                self.wait_backoff(Duration::from_millis(backoff_ms), &stop_flag);
-                backoff_ms = (backoff_ms * 2).min(5000);
+                if consecutive_failures >= 2 {
+                    self.maybe_rediscover_shared_endpoint(generation, eye_idx, &stop_flag);
+                    if self.endpoint_gen.load(Ordering::Acquire) != endpoint_gen {
+                        backoff_ms = 500;
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                }
+                self.wait_backoff(Duration::from_millis(backoff_ms), &stop_flag, endpoint_gen);
+                if self.endpoint_gen.load(Ordering::Acquire) != endpoint_gen {
+                    backoff_ms = 500;
+                    consecutive_failures = 0;
+                } else {
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                }
             }
         }
     }
@@ -540,6 +698,7 @@ impl RelayInner {
     fn run_eye_connection(
         &self,
         generation: u64,
+        endpoint_gen: u64,
         stop_flag: &AtomicBool,
         eye_idx: usize,
         channel: u8,
@@ -550,10 +709,11 @@ impl RelayInner {
         rotate_cw: u16,
         hflip: bool,
         vflip: bool,
-        udp_sock: &UdpSocket,
+        udp_sock: &mut Option<UdpSocket>,
         seq: &mut u8,
         backoff_ms: &mut u64,
         wait_after: &mut bool,
+        got_frame: &mut bool,
     ) -> Result<(), String> {
         let dst_addr = match wire::resolve_host_cancellable(
             cymple_host,
@@ -588,7 +748,10 @@ impl RelayInner {
 
         {
             let mut state = self.state.lock().unwrap();
-            if state.generation != generation || stop_flag.load(Ordering::Acquire) {
+            if state.generation != generation
+                || state.endpoint_gen != endpoint_gen
+                || stop_flag.load(Ordering::Acquire)
+            {
                 return Ok(());
             }
             state.sockets[eye_idx] = tcp_sock.try_clone().ok();
@@ -601,6 +764,7 @@ impl RelayInner {
         }
 
         tcp_sock.write_all(b"JPEG\n").map_err(|e| e.to_string())?;
+        let mut consecutive_udp_errors: u32 = 0;
 
         while !stop_flag.load(Ordering::Acquire) {
             let (header, payload) = match wire::read_frame(
@@ -629,28 +793,109 @@ impl RelayInner {
                 return Err("Cymple relay received a non-JPEG frame".to_string());
             }
 
-            let jpeg = prepare_jpeg(&payload, rotate_cw, hflip, vflip)?;
-            let packets = encode_cymple_packets(&jpeg, channel, *seq)?;
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.generation != generation
+                    || state.endpoint_gen != endpoint_gen
+                    || stop_flag.load(Ordering::Acquire)
+                {
+                    return Ok(());
+                }
+                match state.verified_session_id {
+                    Some(expected_sid) => {
+                        if header.session_id != expected_sid {
+                            let msg = "Headset session changed; stop and re-select the headset to reconnect".to_string();
+                            state.reselect_required = true;
+                            state.error = msg.clone();
+                            return Err(msg);
+                        }
+                    }
+                    None => {
+                        if header.session_id != 0 {
+                            state.verified_session_id = Some(header.session_id);
+                        }
+                    }
+                }
+            }
+
+            let jpeg = match prepare_jpeg(&payload, rotate_cw, hflip, vflip) {
+                Ok(j) => j,
+                Err(err) => {
+                    let mut state = self.state.lock().unwrap();
+                    if state.generation == generation
+                        && state.endpoint_gen == endpoint_gen
+                        && !stop_flag.load(Ordering::Acquire)
+                    {
+                        state.eyes[eye_idx].error = Some(err);
+                    }
+                    continue;
+                }
+            };
+            let frame_seq = *seq;
+            let packets = match encode_cymple_packets(&jpeg, channel, frame_seq) {
+                Ok(pkts) => pkts,
+                Err(err) => {
+                    let mut state = self.state.lock().unwrap();
+                    if state.generation == generation
+                        && state.endpoint_gen == endpoint_gen
+                        && !stop_flag.load(Ordering::Acquire)
+                    {
+                        state.eyes[eye_idx].error = Some(err);
+                    }
+                    continue;
+                }
+            };
             {
                 let state = self.state.lock().unwrap();
-                if state.generation != generation || stop_flag.load(Ordering::Acquire) {
+                if state.generation != generation
+                    || state.endpoint_gen != endpoint_gen
+                    || stop_flag.load(Ordering::Acquire)
+                {
                     return Ok(());
                 }
             }
-            for pkt in &packets {
-                if stop_flag.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                udp_sock
-                    .send_to(pkt, dst_addr)
-                    .map_err(|e| e.to_string())?;
-            }
+            // Consume sequence ID before transmitting any chunk so partial sends never reuse a frame ID.
             *seq = seq.wrapping_add(1);
+            let sock_ref = udp_sock
+                .as_ref()
+                .ok_or_else(|| "UDP output socket unavailable".to_string())?;
+            let mut udp_err: Option<String> = None;
+            for pkt in &packets {
+                if stop_flag.load(Ordering::Acquire)
+                    || self.endpoint_gen.load(Ordering::Acquire) != endpoint_gen
+                {
+                    return Ok(());
+                }
+                if let Err(e) = sock_ref.send_to(pkt, dst_addr) {
+                    udp_err = Some(e.to_string());
+                    break;
+                }
+            }
+            if let Some(err) = udp_err {
+                consecutive_udp_errors = consecutive_udp_errors.saturating_add(1);
+                if consecutive_udp_errors >= 5 {
+                    *udp_sock = None;
+                    return Err(err);
+                }
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation
+                    && state.endpoint_gen == endpoint_gen
+                    && !stop_flag.load(Ordering::Acquire)
+                {
+                    state.eyes[eye_idx].error = Some(err);
+                }
+                continue;
+            }
+            consecutive_udp_errors = 0;
             *backoff_ms = 500;
+            *got_frame = true;
             let now_ns = wire::monotonic_ns();
 
             let mut state = self.state.lock().unwrap();
-            if state.generation != generation || stop_flag.load(Ordering::Acquire) {
+            if state.generation != generation
+                || state.endpoint_gen != endpoint_gen
+                || stop_flag.load(Ordering::Acquire)
+            {
                 return Ok(());
             }
             let eye = &mut state.eyes[eye_idx];
@@ -684,13 +929,14 @@ impl Drop for CympleEyeRelay {
 
 impl CympleEyeRelay {
     pub fn new(config_path: Option<PathBuf>) -> Self {
-        Self::new_with_discover(
-            config_path,
-            Box::new(|timeout| discover_cameras(timeout, None)),
-        )
+        Self::new_inner(config_path, None)
     }
 
     pub fn new_with_discover(config_path: Option<PathBuf>, discover: DiscoverFn) -> Self {
+        Self::new_inner(config_path, Some(discover))
+    }
+
+    fn new_inner(config_path: Option<PathBuf>, custom_discover: Option<DiscoverFn>) -> Self {
         let mut config = RelayConfig::default();
         if let Some(ref path) = config_path {
             if let Ok(raw) = std::fs::read_to_string(path) {
@@ -718,7 +964,7 @@ impl CympleEyeRelay {
         Self {
             inner: Arc::new(RelayInner {
                 config_path,
-                discover,
+                custom_discover,
                 config_write_lock: Mutex::new(()),
                 state: Mutex::new(RelayState {
                     config,
@@ -726,6 +972,11 @@ impl CympleEyeRelay {
                     starting_gen: None,
                     closed: false,
                     generation: 0,
+                    endpoint_gen: 0,
+                    verified_session_id: None,
+                    reselect_required: false,
+                    discover_in_flight: false,
+                    last_discover_at: None,
                     stop_flag: Arc::new(AtomicBool::new(true)),
                     error: String::new(),
                     source_host: String::new(),
@@ -734,11 +985,17 @@ impl CympleEyeRelay {
                     eyes,
                     sockets: [None, None],
                 }),
+                endpoint_gen: AtomicU64::new(0),
                 backoff_lock: Mutex::new(()),
                 backoff_cond: Condvar::new(),
                 threads: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    pub fn is_active_or_starting(&self) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        state.running || state.starting_gen.is_some()
     }
 
     pub fn configure(&self, changes: Value) -> Result<Value, String> {
@@ -842,7 +1099,7 @@ impl CympleEyeRelay {
         };
 
         let resolved = self.inner.resolve_endpoint(&explicit_host, &updated_cfg);
-        let (src_host, left_port, right_port) = match resolved {
+        let (src_host, left_port, right_port, initial_session_id) = match resolved {
             Ok(ep) => ep,
             Err(err) => {
                 let mut state = self.inner.state.lock().unwrap();
@@ -872,6 +1129,12 @@ impl CympleEyeRelay {
         }
 
         state.generation += 1;
+        state.endpoint_gen = 0;
+        self.inner.endpoint_gen.store(0, Ordering::Release);
+        state.verified_session_id = initial_session_id;
+        state.reselect_required = false;
+        state.discover_in_flight = false;
+        state.last_discover_at = None;
         let session_gen = state.generation;
         let session_stop = Arc::new(AtomicBool::new(false));
         state.stop_flag = Arc::clone(&session_stop);
@@ -890,8 +1153,6 @@ impl CympleEyeRelay {
         let right_inner = Arc::clone(&self.inner);
         let left_stop = Arc::clone(&session_stop);
         let right_stop = Arc::clone(&session_stop);
-        let src_host_l = src_host.clone();
-        let src_host_r = src_host;
         let cymple_host_l = updated_cfg.cymple_host.clone();
         let cymple_host_r = updated_cfg.cymple_host.clone();
         let cymple_port = updated_cfg.cymple_port;
@@ -904,7 +1165,6 @@ impl CympleEyeRelay {
                     left_stop,
                     0,
                     0,
-                    src_host_l,
                     left_port,
                     cymple_host_l,
                     cymple_port,
@@ -922,7 +1182,6 @@ impl CympleEyeRelay {
                     right_stop,
                     1,
                     1,
-                    src_host_r,
                     right_port,
                     cymple_host_r,
                     cymple_port,
@@ -1485,7 +1744,7 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: 45681,
                     name: "PICO Cameras".into(),
-                    session_id: "10".into(),
+                    session_id: "80001".into(),
                     service_generation: "20".into(),
                     streams: Some(vec![
                         CatalogStream {
@@ -1741,7 +2000,6 @@ mod tests {
             Arc::clone(&stale_stop),
             0,
             0,
-            "127.0.0.1".to_string(),
             cam_l.port,
             "127.0.0.1".to_string(),
             sink_stale.port,
@@ -1754,7 +2012,6 @@ mod tests {
             Arc::clone(&forged_false),
             0,
             0,
-            "127.0.0.1".to_string(),
             cam_l.port,
             "127.0.0.1".to_string(),
             sink_stale.port,

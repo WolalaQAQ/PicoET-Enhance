@@ -213,6 +213,16 @@ class StockNativeTests(ipc.IPCTests):
         seqs = [read_stock(second).label_seq for _ in range(4)]
         self.assertEqual(seqs, [1, 2, 3, 4])
 
+    def test_stock_duplicate_subscriber_rejected_while_incumbent_healthy(self):
+        rt = self.runtime(); source = rt.source()
+        incumbent = self.labels(rt)
+        incumbent_sub = rt.module.probe()['stock_subscription']
+        duplicate = rt.connect(b'LABELS\n', wait_subscription=False)
+        self.assertEqual(duplicate.recv(1), b'')
+        self.assertEqual(rt.module.probe()['stock_subscription'], incumbent_sub)
+        self.assertEqual(self.submit(source, stock(seq=7, session=source.session)), 0)
+        self.assertEqual(read_stock(incumbent).label_seq, 7)
+
     def test_stock_eyes_fast_reconnect_and_stalled_handshake_isolation(self):
         rt = self.runtime(daemon=False)
         rt.launch('results-on', 'eyes-on')
@@ -229,8 +239,22 @@ class StockNativeTests(ipc.IPCTests):
         raw = EYE_WIRE.pack(b'PSE1', 1, 64, EYE_WIRE.size, 7, 0, 0, 1, 100, 101, 1000, *([.25] * 64))
         ipc.wait(lambda: submit_eye(source.handle, C.create_string_buffer(raw)) == 0)
         self.assertEqual(read_eye(eye1).sequence, 1)
+        def eye_sub():
+            try:
+                return json.loads((rt.module.root / 'ipc-daemon-status.json').read_text())['eye_subscription']
+            except (OSError, ValueError, KeyError):
+                return 0
+        eye1_sub = [0]
+        def capture_eye1_sub():
+            v = eye_sub()
+            if v > 0:
+                eye1_sub[0] = v
+                return True
+            return False
+        ipc.wait(capture_eye1_sub)
         eye1.close()
         eye2 = rt.connect(b'EYES\n', wait_subscription=False, stream=1)
+        ipc.wait(lambda: eye_sub() > eye1_sub[0])
         for seq in range(2, 6):
             pkt = EYE_WIRE.pack(b'PSE1', 1, 64, EYE_WIRE.size, 7, 0, 0, seq, 100 + seq, 101 + seq, 1000 + seq, *([.25] * 64))
             ipc.wait(lambda pkt=pkt: submit_eye(source.handle, C.create_string_buffer(pkt)) == 0)

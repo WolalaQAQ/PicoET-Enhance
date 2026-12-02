@@ -1,4 +1,5 @@
 use crate::config::write_text_atomic;
+use crate::discovery::discover_cameras_cancellable;
 use crate::stock::{read_capture_context, CaptureContext, CaptureContextEvidence};
 use crate::updater::APP_VERSION;
 use crate::wire::{
@@ -124,13 +125,18 @@ struct RuntimeState {
     counts: MetricsCounts,
     received_times: VecDeque<i64>,
     decoded_times: VecDeque<i64>,
+    last_decoded_ns: Option<i64>,
     last_header: Option<FrameHeader>,
     last_preview_ns: i64,
     lifecycle: u64,
+    conn_gen: u64,
     stop_flag: Arc<AtomicBool>,
     output_session_id: u128,
     model_version: u64,
     capture_context: Option<CaptureContextEvidence>,
+    verified_context: Option<CaptureContext>,
+    reselect_required: bool,
+    last_decode_error: Option<String>,
     session_target: Option<SessionTarget>,
     active_socket: Option<TcpStream>,
 }
@@ -285,6 +291,14 @@ fn encode_raw_gray_jpeg90(raw_gray: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl RuntimeInner {
     fn request_clock_resync(&self) {
         let mut req = self.clock_state.lock().unwrap();
@@ -297,9 +311,18 @@ impl RuntimeInner {
         self.clock_cond.notify_all();
     }
 
-    fn set_clock(&self, lifecycle: u64, stop_flag: &AtomicBool, calibrated: ClockCalibration) {
+    fn set_clock(
+        &self,
+        lifecycle: u64,
+        conn_gen: u64,
+        stop_flag: &AtomicBool,
+        calibrated: ClockCalibration,
+    ) {
         let mut state = self.state.lock().unwrap();
-        if state.lifecycle == lifecycle && !stop_flag.load(Ordering::Acquire) {
+        if state.lifecycle == lifecycle
+            && state.conn_gen == conn_gen
+            && !stop_flag.load(Ordering::Acquire)
+        {
             state.clock = Some(calibrated);
         }
     }
@@ -351,6 +374,7 @@ impl RuntimeInner {
         true
     }
 
+    #[cfg(test)]
     fn interrupt_active_socket_for_session(&self, lifecycle: u64) {
         let sock = {
             let mut state = self.state.lock().unwrap();
@@ -391,7 +415,7 @@ impl RuntimeInner {
     }
 
     fn receive_loop(self: Arc<Self>, lifecycle: u64, stop_flag: Arc<AtomicBool>) {
-        let Some(target) = ({
+        let Some(mut target) = ({
             let state = self.state.lock().unwrap();
             if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                 None
@@ -413,12 +437,94 @@ impl RuntimeInner {
             return;
         };
 
-        let run_result = self.run_receive(lifecycle, &stop_flag, &target);
-        if let Err(err) = run_result {
-            if !stop_flag.load(Ordering::Acquire) {
-                let mut state = self.state.lock().unwrap();
-                if state.lifecycle == lifecycle && !stop_flag.load(Ordering::Acquire) {
-                    state.last_error = Some(err);
+        let mut backoff_ms: u64 = 500;
+        let mut consecutive_failures: u32 = 0;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut got_frame_this_run = false;
+            match self.run_receive(lifecycle, &stop_flag, &target, &mut got_frame_this_run) {
+                Ok(()) => break,
+                Err(err) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if got_frame_this_run {
+                        backoff_ms = 500;
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                    }
+                    let (active_session, verified_ctx, reselect_required) = {
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
+                            (false, None, false)
+                        } else {
+                            state.conn_gen = state.conn_gen.wrapping_add(1);
+                            state.last_error = Some(err);
+                            state.last_decode_error = None;
+                            state.connected = false;
+                            state.active_socket = None;
+                            state.clock = None;
+                            state.capture_context = None;
+                            state.last_decoded_ns = None;
+                            state.last_header = None;
+                            state.order = SourceOrder::new();
+                            state.source = None;
+                            state.pending = None;
+                            state.preview = None;
+                            state.model_version += 1;
+                            (true, state.verified_context.clone(), state.reselect_required)
+                        }
+                    };
+                    if !active_session || reselect_required {
+                        break;
+                    }
+                    if consecutive_failures >= 2 && !is_loopback_host(&target.headset_host) {
+                        if let Some(ref expected_ctx) = verified_ctx {
+                            let expected_sid = expected_ctx.capture_session_id.to_string();
+                            let expected_gen = expected_ctx.service_generation.to_string();
+                            let found = discover_cameras_cancellable(
+                                Duration::from_millis(800),
+                                None,
+                                Some(&stop_flag),
+                            );
+                            if let Some(dev) = found.devices.iter().find(|d| {
+                                d.session_id == expected_sid
+                                    && d.service_generation == expected_gen
+                                    && !d.host.trim().is_empty()
+                            }) {
+                                target.headset_host = dev.host.trim().to_string();
+                                if let Some(streams) = &dev.streams {
+                                    for s in streams {
+                                        match s.id.as_str() {
+                                            "mouth" => target.headset_port = s.port,
+                                            "eye_left" => target.eye_left_port = s.port,
+                                            "eye_right" => target.eye_right_port = s.port,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                let mut state = self.state.lock().unwrap();
+                                if state.lifecycle == lifecycle {
+                                    state.session_target = Some(target.clone());
+                                }
+                            } else if !found.devices.is_empty() {
+                                let mut state = self.state.lock().unwrap();
+                                if state.lifecycle == lifecycle {
+                                    state.reselect_required = true;
+                                    state.last_error = Some(
+                                        "Headset session changed or another headset responded on LAN; re-select the headset to reconnect".to_string(),
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let wait_until = Instant::now() + Duration::from_millis(backoff_ms);
+                    while !stop_flag.load(Ordering::Acquire) && Instant::now() < wait_until {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    backoff_ms = (backoff_ms * 2).min(5000);
                 }
             }
         }
@@ -445,15 +551,29 @@ impl RuntimeInner {
         lifecycle: u64,
         stop_flag: &AtomicBool,
         target: &SessionTarget,
+        got_frame_this_run: &mut bool,
     ) -> Result<(), String> {
         let host = target.headset_host.trim();
         let port = target.active_port();
         if stop_flag.load(Ordering::Acquire) {
             return Ok(());
         }
+        let (conn_gen, prior_verified_ctx) = {
+            let mut state = self.state.lock().unwrap();
+            if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            state.conn_gen = state.conn_gen.wrapping_add(1);
+            state.clock = None;
+            state.capture_context = None;
+            state.last_decoded_ns = None;
+            state.last_header = None;
+            state.last_decode_error = None;
+            (state.conn_gen, state.verified_context.clone())
+        };
 
         if let Ok(calibrated) = wire::sync_clock(host, port, 12, Some(stop_flag)) {
-            self.set_clock(lifecycle, stop_flag, calibrated);
+            self.set_clock(lifecycle, conn_gen, stop_flag, calibrated);
         }
         if stop_flag.load(Ordering::Acquire) {
             return Ok(());
@@ -466,6 +586,18 @@ impl RuntimeInner {
             if let Ok(ctx) =
                 read_capture_context(&mut control, Duration::from_secs(3), Some(stop_flag))
             {
+                if let Some(ref prior) = prior_verified_ctx {
+                    if *prior != ctx {
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle == lifecycle {
+                            state.reselect_required = true;
+                        }
+                        return Err(
+                            "Headset session changed at target address; re-select the headset to reconnect"
+                                .to_string(),
+                        );
+                    }
+                }
                 let evidence = ctx.evidence();
                 {
                     let mut state = self.state.lock().unwrap();
@@ -473,6 +605,9 @@ impl RuntimeInner {
                         return Ok(());
                     }
                     state.capture_context = Some(evidence);
+                    if state.verified_context.is_none() {
+                        state.verified_context = Some(ctx.clone());
+                    }
                 }
                 context = Some(ctx);
             }
@@ -544,14 +679,32 @@ impl RuntimeInner {
             if let Some(ref ctx) = context {
                 ctx.require_session(header.session_id)
                     .map_err(|e| e.to_string())?;
+            } else if let Some(ref prior) = prior_verified_ctx {
+                if header.session_id != prior.capture_session_id {
+                    let mut state = self.state.lock().unwrap();
+                    if state.lifecycle == lifecycle {
+                        state.verified_context = None;
+                        state.reselect_required = true;
+                    }
+                    return Err(
+                        "Headset session changed without matching CONTEXT; re-select the headset to reconnect"
+                            .to_string(),
+                    );
+                }
             }
             if (header.flags & END) != 0 {
-                break;
+                return Err("PTJ1 stream closed by headset".to_string());
             }
             if (header.flags & (JPEG | RAW)) == 0 {
                 return Err("Subscription returned a non-image frame".to_string());
             }
-            self.publish(lifecycle, stop_flag, header, payload, received_ns);
+            if self.publish(lifecycle, stop_flag, header, payload, received_ns) && !*got_frame_this_run {
+                *got_frame_this_run = true;
+                let mut state = self.state.lock().unwrap();
+                if state.lifecycle == lifecycle {
+                    state.last_error = None;
+                }
+            }
         }
         Ok(())
     }
@@ -597,12 +750,12 @@ impl RuntimeInner {
             }
             last_sync_mono = Some(Instant::now());
 
-            let (host, port) = {
+            let (host, port, conn_gen, connected) = {
                 let state = self.state.lock().unwrap();
                 if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(ref target) = state.session_target {
+                let (h, p) = if let Some(ref target) = state.session_target {
                     (target.headset_host.trim().to_string(), target.active_port())
                 } else {
                     let port = match state.config.preview_camera.as_str() {
@@ -611,13 +764,14 @@ impl RuntimeInner {
                         _ => state.config.headset_port,
                     };
                     (state.config.headset_host.trim().to_string(), port)
-                }
+                };
+                (h, p, state.conn_gen, state.connected)
             };
-            if host.is_empty() {
+            if !connected || host.is_empty() {
                 continue;
             }
             if let Ok(calibrated) = wire::sync_clock(&host, port, 3, Some(&stop_flag)) {
-                self.set_clock(lifecycle, &stop_flag, calibrated);
+                self.set_clock(lifecycle, conn_gen, &stop_flag, calibrated);
             }
         }
     }
@@ -703,32 +857,18 @@ impl RuntimeInner {
             };
 
             if let Err(err_msg) = validate_res {
-                let mut fatal = false;
-                {
-                    let mut state = self.state.lock().unwrap();
-                    if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if state.order.session != Some(pending.header.session_id)
-                        || model_version != state.model_version
-                    {
-                        state.counts.superseded += 1;
-                    } else {
-                        state.counts.decode_errors += 1;
-                        state.last_error = Some(format!("DecodeError: {err_msg}"));
-                        state.running = false;
-                        state.connected = false;
-                        state.mode = "idle".to_string();
-                        state.config.enabled = false;
-                        fatal = true;
-                    }
-                }
-                if fatal {
-                    stop_flag.store(true, Ordering::SeqCst);
-                    self.wake_clock_thread();
-                    self.interrupt_active_socket_for_session(lifecycle);
-                    self.frame_cond.notify_all();
+                let mut state = self.state.lock().unwrap();
+                if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                     break;
+                }
+                if state.order.session != Some(pending.header.session_id)
+                    || model_version != state.model_version
+                {
+                    state.counts.superseded += 1;
+                } else {
+                    // Drop the single corrupt frame instead of killing the live preview session.
+                    state.counts.decode_errors += 1;
+                    state.last_decode_error = Some(format!("DecodeError: {err_msg}"));
                 }
                 continue;
             }
@@ -746,10 +886,12 @@ impl RuntimeInner {
                     continue;
                 }
                 state.counts.decoded += 1;
+                state.last_decode_error = None;
                 if state.decoded_times.len() >= 900 {
                     state.decoded_times.pop_front();
                 }
                 state.decoded_times.push_back(decoded);
+                state.last_decoded_ns = Some(decoded);
                 state.last_header = Some(pending.header.clone());
                 let min_interval_ns = 1e9 / (preview_fps as f64);
                 let due = state.last_preview_ns == 0
@@ -762,33 +904,17 @@ impl RuntimeInner {
                     match encode_raw_gray_jpeg90(&pending.payload) {
                         Ok(bytes) => bytes,
                         Err(err_msg) => {
-                            let mut fatal = false;
-                            {
-                                let mut state = self.state.lock().unwrap();
-                                if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire)
-                                {
-                                    break;
-                                }
-                                if state.order.session != Some(pending.header.session_id)
-                                    || preview_version != state.model_version
-                                {
-                                    state.counts.superseded += 1;
-                                } else {
-                                    state.counts.decode_errors += 1;
-                                    state.last_error = Some(format!("DecodeError: {err_msg}"));
-                                    state.running = false;
-                                    state.connected = false;
-                                    state.mode = "idle".to_string();
-                                    state.config.enabled = false;
-                                    fatal = true;
-                                }
-                            }
-                            if fatal {
-                                stop_flag.store(true, Ordering::SeqCst);
-                                self.wake_clock_thread();
-                                self.interrupt_active_socket_for_session(lifecycle);
-                                self.frame_cond.notify_all();
+                            let mut state = self.state.lock().unwrap();
+                            if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if state.order.session != Some(pending.header.session_id)
+                                || preview_version != state.model_version
+                            {
+                                state.counts.superseded += 1;
+                            } else {
+                                state.counts.decode_errors += 1;
+                                state.last_decode_error = Some(format!("DecodeError: {err_msg}"));
                             }
                             continue;
                         }
@@ -889,13 +1015,18 @@ impl Runtime {
             counts: MetricsCounts::default(),
             received_times: VecDeque::with_capacity(900),
             decoded_times: VecDeque::with_capacity(900),
+            last_decoded_ns: None,
             last_header: None,
             last_preview_ns: 0,
             lifecycle: 0,
+            conn_gen: 0,
             stop_flag: Arc::new(AtomicBool::new(true)),
             output_session_id: unix_time_ns(),
             model_version: 0,
             capture_context: None,
+            verified_context: None,
+            reselect_required: false,
+            last_decode_error: None,
             session_target: None,
             active_socket: None,
         };
@@ -1075,6 +1206,7 @@ impl Runtime {
                 }
                 let prev_camera = state.config.preview_camera.clone();
                 state.lifecycle += 1;
+                state.conn_gen = state.conn_gen.wrapping_add(1);
                 let session_lifecycle = state.lifecycle;
                 let session_stop = Arc::new(AtomicBool::new(false));
                 state.stop_flag = Arc::clone(&session_stop);
@@ -1085,6 +1217,7 @@ impl Runtime {
                 state.mode = "live".to_string();
                 state.config.enabled = true;
                 state.last_error = None;
+                state.last_decode_error = None;
                 state.pending = None;
                 state.source = None;
                 state.order = SourceOrder::new();
@@ -1092,8 +1225,11 @@ impl Runtime {
                 state.clock = None;
                 state.received_times.clear();
                 state.decoded_times.clear();
+                state.last_decoded_ns = None;
                 state.last_header = None;
                 state.capture_context = None;
+                state.verified_context = None;
+                state.reselect_required = false;
                 state.output_session_id = unix_time_ns();
                 state.last_preview_ns = 0;
                 state.counts = MetricsCounts::default();
@@ -1210,6 +1346,10 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn is_active_or_starting(&self) -> bool {
+        self.inner.state.lock().unwrap().running
+    }
+
     pub fn close(&self) {
         let _ = self.stop();
     }
@@ -1234,13 +1374,25 @@ impl Runtime {
             .received_times
             .back()
             .map(|&last| (now - last) as f64 / 1e6);
+        let decoded_age_ms = state
+            .last_decoded_ns
+            .map(|last| (now - last) as f64 / 1e6);
         let video_fresh = state.connected
-            && receive_age_ms.is_some_and(|age| age <= state.config.stale_ms.max(1500.0));
+            && decoded_age_ms.is_some_and(|age| age <= state.config.stale_ms.max(1500.0));
         let clock_uncertainty_ms = state
             .clock
             .as_ref()
             .map(|c| c.uncertainty_ms)
             .filter(|v| v.is_finite());
+        let active_target = state.session_target.as_ref().map(|t| {
+            json!({
+                "headset_host": t.headset_host,
+                "headset_port": t.headset_port,
+                "eye_left_port": t.eye_left_port,
+                "eye_right_port": t.eye_right_port,
+                "preview_camera": t.preview_camera,
+            })
+        });
 
         json!({
             "version": APP_VERSION,
@@ -1250,6 +1402,7 @@ impl Runtime {
             "connected": state.connected,
             "capture_only": true,
             "preview_camera": state.config.preview_camera,
+            "active_target": active_target,
             "source": state.source.as_ref().map(|h| h.to_identity_json()),
             "output_session_id": state.output_session_id.to_string(),
             "metrics": {
@@ -1264,6 +1417,7 @@ impl Runtime {
                 "superseded": state.counts.superseded,
                 "stale": state.counts.stale,
                 "decode_errors": state.counts.decode_errors,
+                "last_decode_error": state.last_decode_error,
                 "received_hz": calc_hz(&state.received_times),
                 "decoded_hz": calc_hz(&state.decoded_times),
                 "source_age_ms": source_age_ms,
@@ -1274,6 +1428,7 @@ impl Runtime {
             },
             "config": state.config,
             "capture_context": state.capture_context,
+            "reselect_required": state.reselect_required,
             "last_error": state.last_error,
             "run_directory": Value::Null,
             "source_directory": self.inner.source_directory,
@@ -1571,11 +1726,12 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_jpeg_increments_decode_errors_and_stops_cleanly() {
+    fn corrupt_jpeg_increments_decode_errors_and_recovers_on_next_frame() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
+        let good = make_test_jpeg(120);
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             while !stop_srv.load(Ordering::Relaxed) {
@@ -1591,10 +1747,16 @@ mod tests {
                     }
                     if cmd == b"JPEG\n" {
                         let bad = b"not-a-valid-jpeg-payload".to_vec();
-                        let hdr = make_header(1, 55, JPEG, bad.len() as u32);
-                        let _ = s.write_all(&hdr.pack());
+                        let hdr1 = make_header(1, 55, JPEG, bad.len() as u32);
+                        let _ = s.write_all(&hdr1.pack());
                         let _ = s.write_all(&bad);
-                        thread::sleep(Duration::from_millis(200));
+                        thread::sleep(Duration::from_millis(60));
+                        let hdr2 = make_header(2, 55, JPEG, good.len() as u32);
+                        let _ = s.write_all(&hdr2.pack());
+                        let _ = s.write_all(&good);
+                        while !stop_srv.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(20));
+                        }
                     }
                 } else {
                     thread::sleep(Duration::from_millis(10));
@@ -1612,10 +1774,91 @@ mod tests {
         })
         .unwrap();
 
-        wait_for(|| rt.status()["running"] == false, Duration::from_secs(4));
+        wait_for(
+            || {
+                let st = rt.status();
+                st["metrics"]["decode_errors"].as_u64().unwrap_or(0) == 1
+                    && st["metrics"]["decoded"].as_u64().unwrap_or(0) >= 1
+            },
+            Duration::from_secs(4),
+        );
         let st = rt.status();
-        assert_eq!(st["metrics"]["decode_errors"].as_u64().unwrap_or(0), 1);
-        assert!(st["last_error"].as_str().is_some());
+        assert_eq!(st["running"], true);
+        assert_eq!(st["connected"], true);
+
+        rt.stop().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn live_stream_reconnects_after_remote_disconnect_and_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let jpeg = make_test_jpeg(90);
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&connects);
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let mut cmd = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !cmd.ends_with(b"\n") {
+                        if s.read(&mut b).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        cmd.push(b[0]);
+                    }
+                    if cmd == b"JPEG\n" {
+                        let attempt = connects_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let session = 700 + attempt as u64;
+                        let hdr = make_header(1, session, JPEG, jpeg.len() as u32);
+                        let _ = s.write_all(&hdr.pack());
+                        let _ = s.write_all(&jpeg);
+                        if attempt == 1 {
+                            let end = make_header(2, session, END, 0);
+                            let _ = s.write_all(&end.pack());
+                        } else {
+                            let mut seq = 2u64;
+                            while !stop_srv.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(20));
+                                let hdr = make_header(seq, session, JPEG, jpeg.len() as u32);
+                                if s.write_all(&hdr.pack()).is_err() || s.write_all(&jpeg).is_err() {
+                                    break;
+                                }
+                                seq += 1;
+                            }
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(dir.path().join("config.json"));
+        rt.start(StartRequest {
+            mode: Some("capture".into()),
+            headset_host: Some("127.0.0.1".into()),
+            headset_port: Some(json!(port)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        wait_for(
+            || {
+                connects.load(Ordering::SeqCst) >= 2
+                    && rt.status()["connected"] == true
+                    && rt.status()["metrics"]["decoded"].as_u64().unwrap_or(0) >= 3
+            },
+            Duration::from_secs(6),
+        );
+        assert_eq!(rt.status()["running"], true);
 
         rt.stop().unwrap();
         stop.store(true, Ordering::SeqCst);
