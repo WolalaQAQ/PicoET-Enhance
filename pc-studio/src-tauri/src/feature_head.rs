@@ -513,6 +513,7 @@ pub struct FeatureHead {
     skipped_steps: BTreeSet<String>,
     current_step: Option<String>,
     last_ns: Option<u64>,
+    recovery_warning: Option<String>,
 }
 
 impl FeatureHead {
@@ -577,54 +578,98 @@ impl FeatureHead {
     }
 
     pub fn load(dir: PathBuf, id: String, hash: String) -> Result<Self, String> {
+        Self::load_inner(dir, id, hash, None, false)
+    }
+
+    pub fn load_lenient(
+        dir: PathBuf,
+        id: String,
+        hash: String,
+        expected_dim: usize,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, id, hash, Some(expected_dim), true)
+    }
+
+    fn load_inner(
+        dir: PathBuf,
+        id: String,
+        hash: String,
+        expected_dim: Option<usize>,
+        recover_corrupt: bool,
+    ) -> Result<Self, String> {
         let path = dir.join(format!("tongue-head-{hash}.json"));
+        let parse_profile = |bytes: &[u8]| -> Result<ProfileV2, String> {
+            let stored: StoredProfile =
+                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let p = match stored {
+                StoredProfile::V2(p) => {
+                    if p.version != PROFILE_VERSION
+                        || p.model_id != id
+                        || p.sha256 != hash
+                        || p.dim == 0
+                        || p.channels.is_empty()
+                        || expected_dim.is_some_and(|d| p.dim != d)
+                    {
+                        return Err("Invalid personal head or model binding".into());
+                    }
+                    for (name, row) in &p.channels {
+                        if channel_index(name).is_none()
+                            || row.len() != p.dim + 1
+                            || !row.iter().all(|v| v.is_finite())
+                        {
+                            return Err("Invalid personal head or model binding".into());
+                        }
+                    }
+                    ProfileV2::from_channels(p.model_id, p.sha256, p.dim, p.channels)
+                }
+                StoredProfile::V1(p) => {
+                    if p.model_id != id || p.sha256 != hash || p.rows.len() != 6 {
+                        return Err("Invalid personal head or model binding".into());
+                    }
+                    let row_len = p.rows[0].len();
+                    if row_len < 2
+                        || !p
+                            .rows
+                            .iter()
+                            .all(|r| r.len() == row_len && r.iter().all(|v| v.is_finite()))
+                    {
+                        return Err("Invalid personal head or model binding".into());
+                    }
+                    let dim = row_len - 1;
+                    if expected_dim.is_some_and(|d| dim != d) {
+                        return Err("Invalid personal head or model binding".into());
+                    }
+                    let mut channels = BTreeMap::new();
+                    for (&name, row) in GROUP_TONGUE.iter().zip(p.rows) {
+                        channels.insert(name.to_string(), row);
+                    }
+                    ProfileV2::from_channels(p.model_id, p.sha256, dim, channels)
+                }
+            };
+            Ok(p)
+        };
+        let mut recovery_warning = None;
         let profile = match fs::read(&path) {
-            Ok(bytes) => {
-                let stored: StoredProfile =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                let p = match stored {
-                    StoredProfile::V2(p) => {
-                        if p.version != PROFILE_VERSION
-                            || p.model_id != id
-                            || p.sha256 != hash
-                            || p.dim == 0
-                            || p.channels.is_empty()
-                        {
-                            return Err("Invalid personal head or model binding".into());
-                        }
-                        for (name, row) in &p.channels {
-                            if channel_index(name).is_none()
-                                || row.len() != p.dim + 1
-                                || !row.iter().all(|v| v.is_finite())
-                            {
-                                return Err("Invalid personal head or model binding".into());
-                            }
-                        }
-                        ProfileV2::from_channels(p.model_id, p.sha256, p.dim, p.channels)
-                    }
-                    StoredProfile::V1(p) => {
-                        if p.model_id != id || p.sha256 != hash || p.rows.len() != 6 {
-                            return Err("Invalid personal head or model binding".into());
-                        }
-                        let row_len = p.rows[0].len();
-                        if row_len < 2
-                            || !p
-                                .rows
-                                .iter()
-                                .all(|r| r.len() == row_len && r.iter().all(|v| v.is_finite()))
-                        {
-                            return Err("Invalid personal head or model binding".into());
-                        }
-                        let dim = row_len - 1;
-                        let mut channels = BTreeMap::new();
-                        for (&name, row) in GROUP_TONGUE.iter().zip(p.rows) {
-                            channels.insert(name.to_string(), row);
-                        }
-                        ProfileV2::from_channels(p.model_id, p.sha256, dim, channels)
-                    }
-                };
-                Some(p)
-            }
+            Ok(bytes) => match parse_profile(&bytes) {
+                Ok(p) => Some(p),
+                Err(parse_err) if recover_corrupt => {
+                    let corrupt = path.with_extension("json.corrupt");
+                    let msg = match fs::rename(&path, &corrupt) {
+                        Ok(()) => format!(
+                            "Reset invalid personal calibration ({parse_err}); backed up to {}",
+                            corrupt.display()
+                        ),
+                        Err(rename_err) => format!(
+                            "Ignored invalid personal calibration ({parse_err}); failed to quarantine {}: {rename_err}",
+                            path.display()
+                        ),
+                    };
+                    eprintln!("[feature_head] {msg}");
+                    recovery_warning = Some(msg);
+                    None
+                }
+                Err(err) => return Err(err),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
@@ -643,6 +688,7 @@ impl FeatureHead {
             skipped_steps: BTreeSet::new(),
             current_step: None,
             last_ns: None,
+            recovery_warning,
         })
     }
 
@@ -1058,6 +1104,7 @@ impl FeatureHead {
             "active": self.active(),
             "collecting": self.collecting(),
             "dim": self.dim(),
+            "recovery_warning": self.recovery_warning,
             "frames_per_step": FRAMES,
             "calibrated_channels": self.calibrated_channels(),
             "calibrated_groups": self.calibrated_groups(),
@@ -1492,6 +1539,68 @@ mod tests {
                 row[1]
             );
         }
+    }
+
+    #[test]
+    fn load_lenient_recovers_from_corrupt_or_dim_mismatched_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tongue-head-badhash.json");
+        // 1. Malformed JSON.
+        fs::write(&path, b"{not-valid-json").unwrap();
+        let head = FeatureHead::load_lenient(dir.path().to_owned(), "id1".into(), "badhash".into(), 384).unwrap();
+        assert!(!head.active());
+        assert!(!path.exists());
+        assert!(path.with_extension("json.corrupt").is_file());
+        assert!(
+            head.recovery_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("backed up to")),
+            "expected backup recovery warning, got {:?}",
+            head.recovery_warning
+        );
+
+        // 2. Valid V1 profile with wrong feature dimension.
+        let v1_wrong_dim = json!({
+            "model_id": "id1",
+            "sha256": "badhash",
+            "rows": vec![vec![0.0f32; 129]; 6]
+        });
+        fs::write(&path, serde_json::to_vec(&v1_wrong_dim).unwrap()).unwrap();
+        let head = FeatureHead::load_lenient(dir.path().to_owned(), "id1".into(), "badhash".into(), 384).unwrap();
+        assert!(!head.active());
+        assert!(!path.exists());
+
+        // 3. Valid V2 profile with wrong feature dimension.
+        let v2_wrong_dim = json!({
+            "version": 2,
+            "model_id": "id1",
+            "sha256": "badhash",
+            "dim": 128,
+            "channels": {
+                "TongueOut": vec![0.0f32; 129]
+            },
+            "calibrated_groups": ["tongue"],
+            "calibrated_channels": ["TongueOut"]
+        });
+        fs::write(&path, serde_json::to_vec(&v2_wrong_dim).unwrap()).unwrap();
+        let head = FeatureHead::load_lenient(dir.path().to_owned(), "id1".into(), "badhash".into(), 384).unwrap();
+        assert!(!head.active());
+        assert!(!path.exists());
+
+        // 4. Failed quarantine (destination blocked by a directory) still falls back and records diagnostic.
+        let corrupt = path.with_extension("json.corrupt");
+        let _ = fs::remove_file(&corrupt);
+        fs::create_dir(&corrupt).unwrap();
+        fs::write(&path, serde_json::to_vec(&v2_wrong_dim).unwrap()).unwrap();
+        let head = FeatureHead::load_lenient(dir.path().to_owned(), "id1".into(), "badhash".into(), 384).unwrap();
+        assert!(!head.active());
+        assert!(
+            head.recovery_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("failed to quarantine")),
+            "expected quarantine warning, got {:?}",
+            head.recovery_warning
+        );
     }
 
     #[test]

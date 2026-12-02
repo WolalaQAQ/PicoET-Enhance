@@ -741,6 +741,11 @@ impl CympleEyeRelay {
         }
     }
 
+    pub fn is_active_or_starting(&self) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        state.running || state.starting_gen.is_some()
+    }
+
     pub fn configure(&self, changes: Value) -> Result<Value, String> {
         let _cfg_guard = self.inner.config_write_lock.lock().unwrap();
         let updated = {

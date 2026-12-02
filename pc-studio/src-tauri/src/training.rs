@@ -387,16 +387,17 @@ impl Default for TrainingState {
 }
 
 impl TrainingState {
-    fn snapshot(&self) -> Value {
+    fn snapshot(&self, available: bool) -> Value {
         json!({
             "state": self.state,
             "running": self.running,
+            "available": available,
             "operation": self.operation,
             "error": self.error,
             "result": self.result,
             "progress": self.progress,
             "log_tail": self.log_tail,
-            "operations": training_operations(),
+            "operations": if available { training_operations() } else { json!({}) },
         })
     }
 
@@ -454,7 +455,12 @@ impl TrainingRunner {
     }
 
     pub fn status(&self) -> Value {
-        self.inner.lock().unwrap().snapshot()
+        self.inner.lock().unwrap().snapshot(true)
+    }
+
+    pub fn status_for_root(&self, script_root: &Path) -> Value {
+        let available = script_root.join("face_train.py").is_file();
+        self.inner.lock().unwrap().snapshot(available)
     }
 
     /// Validate operation/args, resolve Python, and launch `face_train.py` in the background.
@@ -543,7 +549,7 @@ impl TrainingRunner {
             return Err("A local training job is already running".to_string());
         }
         if st.job_id != start_gen {
-            let snap = st.snapshot();
+            let snap = st.snapshot(true);
             drop(st);
             if let Ok(mut guard) = child_arc.lock() {
                 if let Some(mut c) = guard.take() {
@@ -693,7 +699,7 @@ impl TrainingRunner {
         };
 
         st.worker = Some(WorkerHandle { handle, done_rx });
-        Ok(st.snapshot())
+        Ok(st.snapshot(true))
     }
 
     fn terminate_child(child: &mut Child) {
@@ -760,7 +766,7 @@ impl TrainingRunner {
             st.child = None;
             st.error = None;
         }
-        Ok(st.snapshot())
+        Ok(st.snapshot(true))
     }
 }
 

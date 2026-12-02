@@ -88,7 +88,7 @@ function setup(t, options = {}) {
     if (path === "/api/config") {
       if (opts.method === "POST") {
         const changes = JSON.parse(opts.body);
-        if (server.status.running && ["headset_host", "model_path", "device", "output_port", "output_enabled"].some(key => changes[key] !== config[key])) Object.assign(server.status, {running: false, connected: false});
+        if (server.status.running && ["headset_host", "model_path", "device", "output_port"].some(key => changes[key] !== config[key])) Object.assign(server.status, {running: false, connected: false});
         Object.assign(config, changes);
       }
       return Response.json(config);
@@ -2615,4 +2615,176 @@ test("calibration auto-pauses on hide/navigate, redo returns to maxIndex, preset
   f.app.selectPreset("cheek_calib");
   assert.equal(f.app.state.calib.phase, "idle");
   assert.equal(f.el("capture-progress-count").textContent, "0 / 8");
+});
+
+test("external-user UX: distinct download/VC++ errors, missing model re-shows download, tracking notices, unavailable Train hidden, and discard settings", async t => {
+  // Download errors never misroute to headset Wi-Fi timeout/refused.
+  assert.equal(errorMessage("en", "Model download failed: operation timed out"), messages.en.modelDownloadFailed);
+  assert.equal(errorMessage("zh-CN", "Model download failed: Connection refused (os error 10061)"), messages["zh-CN"].modelDownloadFailed);
+  assert.equal(errorMessage("en", "ONNX Runtime DLL was found but failed to load (likely missing Microsoft Visual C++ 2015-2022 Redistributable x64)"), messages.en.ortVcRedist);
+  assert.equal(errorMessage("zh-CN", "All ONNX Runtime backends failed: []"), messages["zh-CN"].allBackendsFailed);
+
+  const f = setup(t);
+  f.server.config.model_path = "models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx";
+  f.server.config.output_enabled = false;
+  f.server.status.model_file_exists = false;
+  f.server.status.training = {state: "idle", running: false, available: false, operations: {}, log_tail: []};
+  f.server.status.default_model_download = {active: false, downloaded_bytes: 0, total_bytes: 0, source: ""};
+  await f.app.init();
+
+  // Deleted default model re-shows download button; unavailable Train tab is hidden; VRCFT-off notice shows on Tracking.
+  assert.equal(f.el("default-download").hidden, false);
+  assert.equal(f.el("nav-training").hidden, true);
+  assert.equal(f.el("tracking-notice").hidden, false);
+  assert.equal(f.el("tracking-notice").textContent, messages.en.trackingVrcftOff);
+
+  // Turning VRCFT on while live curated hybrid waits for headset mouth results surfaces hybridStockWaiting on Tracking.
+  f.server.config.output_enabled = true;
+  f.server.status.running = true;
+  f.server.status.connected = true;
+  f.server.status.source_mode = "live";
+  f.server.status.capture_only = false;
+  f.server.status.live_stock = {wanted: true, active: true, fresh: false, age_ms: null, error: null};
+  await f.app.pollStatus();
+  assert.equal(f.el("tracking-notice").hidden, false);
+  assert.equal(f.el("tracking-notice").textContent, messages.en.hybridStockWaiting);
+
+  // Dirty settings reveal Discard button and revert cleanly on click.
+  f.el("inference_fps").value = "60";
+  f.el("page-preferences").emit("input");
+  assert.equal(f.el("discard-settings").hidden, false);
+  f.el("discard-settings").emit("click");
+  assert.equal(f.app.state.dirty, false);
+  assert.equal(f.el("inference_fps").value, "45");
+  assert.equal(f.el("discard-settings").hidden, true);
+
+  // Calibration preset displays calibration title/help rather than raw recording instructions (even with managed_capture=true).
+  f.server.status.managed_capture = true;
+  f.app.openCalibGuide("curated_all");
+  assert.equal(f.el("title").textContent, messages.en.calibPageTitle);
+  assert.equal(f.el("page-intro").textContent, messages.en.calibPageIntro);
+  assert.equal(f.el("record-help").textContent, messages.en.calibPageHelp);
+
+  // Navigating to unavailable training route redirects to tracking.
+  f.app.navigate("training");
+  assert.equal(f.app.state.page, "tracking");
+
+  // Unsaved draft toggle of output_enabled does not mutate Tracking notice until saved.
+  f.el("output_enabled").checked = false;
+  f.el("page-preferences").emit("change");
+  assert.equal(f.el("tracking-notice").textContent, messages.en.hybridStockWaiting);
+
+  // Download button is disabled and sends NO /api/stop when capture is active or sealed.
+  f.server.status.capture_control = {state: "recording", sealed_c: false};
+  await f.app.pollStatus();
+  assert.equal(f.el("default-download").disabled, true);
+  const stopsBefore = f.server.calls.filter(c => c.path === "/api/stop").length;
+  await f.el("default-download").emit("click");
+  assert.equal(f.server.calls.filter(c => c.path === "/api/stop").length, stopsBefore);
+
+  // Save/incompatible ORT errors route distinctly.
+  assert.equal(errorMessage("en", "Model save failed: disk full"), messages.en.modelSaveFailed);
+  assert.equal(errorMessage("en", "ONNX Runtime DLL was found but failed to load (incompatible architecture or ORT API version; tried: x)"), messages.en.ortIncompatible);
+});
+
+test("default model download persists model_path even when status snapshot is stale and keeps clean form clean", async t => {
+  const f = setup(t);
+  f.server.config.model_path = "";
+  f.server.status.model_file_exists = false;
+  f.server.before = (path) => {
+    if (path === "/api/model/default") {
+      f.server.status.model_file_exists = true;
+      return Response.json("D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx");
+    }
+    return null;
+  };
+  await f.app.init();
+  assert.equal(f.app.state.dirty, false);
+
+  // Make snapshot older than 1.5s (simulating minimized window pausing polling during download).
+  f.app.state.at = -10_000;
+  await f.el("default-download").emit("click");
+
+  const cfgCalls = f.server.calls.filter(c => c.path === "/api/config" && c.method === "POST");
+  assert.equal(cfgCalls.length, 1);
+  assert.deepEqual(JSON.parse(cfgCalls[0].body), {model_path: "D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx"});
+  assert.equal(f.app.state.dirty, false);
+  assert.equal(f.el("head-progress").textContent, messages.en.v24aReady);
+
+  // Invalid custom mirror URL (including whitespace) fails locally without calling /api/stop or /api/model/default.
+  f.server.config.model_path = "models/v24a-fp16/vft_student_50_fp16.onnx";
+  f.server.status.running = true;
+  f.server.status.connected = true;
+  f.server.status.model_file_exists = true;
+  await f.app.pollStatus();
+  f.el("default-mirror").value = "https://bad host";
+  const dlBefore = f.server.calls.filter(c => c.path === "/api/model/default").length;
+  const stopsBefore = f.server.calls.filter(c => c.path === "/api/stop").length;
+  await f.el("default-download").emit("click");
+  assert.equal(f.server.calls.filter(c => c.path === "/api/model/default").length, dlBefore);
+  assert.equal(f.server.calls.filter(c => c.path === "/api/stop").length, stopsBefore);
+  assert.equal(f.server.status.running, true);
+  assert.equal(f.el("error").textContent, messages.en.invalidMirrorUrl);
+
+  // Failed download never stops an already-running session.
+  f.el("default-mirror").value = "https://mirror.example.com";
+  f.server.before = (path) => {
+    if (path === "/api/model/default") return Response.json({error: "Model download failed (mirror.example.com): timeout"}, {status: 400});
+    return null;
+  };
+  await f.el("default-download").emit("click");
+  assert.equal(f.server.calls.filter(c => c.path === "/api/stop").length, stopsBefore);
+  assert.equal(f.server.status.running, true);
+  assert.equal(f.el("error").textContent, messages.en.modelDownloadFailed);
+
+  // Editing an unrelated field during download/config save is preserved (not overwritten back to 45).
+  f.el("default-mirror").value = "";
+  let releaseConfig;
+  f.server.before = (path, opts) => {
+    if (path === "/api/model/default") return Response.json("D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx");
+    if (path === "/api/config" && opts.method === "POST") {
+      return new Promise(resolve => {
+        releaseConfig = () => {
+          Object.assign(f.server.config, JSON.parse(opts.body));
+          resolve(Response.json(f.server.config));
+        };
+      });
+    }
+    return null;
+  };
+  const dlPromise = f.el("default-download").emit("click");
+  await new Promise(r => setTimeout(r, 10));
+  f.el("inference_fps").value = "60";
+  f.el("page-preferences").emit("input");
+  assert.equal(f.app.state.dirty, true);
+  releaseConfig();
+  await dlPromise;
+  assert.equal(f.app.state.dirty, true);
+  assert.equal(f.el("inference_fps").value, "60");
+
+  // Failed /api/config after successful download keeps the confirmed backend model path visible.
+  f.app.state.dirty = false;
+  f.server.config.model_path = "models/v24a-fp16/vft_student_50_fp16.onnx";
+  f.server.before = (path, opts) => {
+    if (path === "/api/model/default") return Response.json("D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx");
+    if (path === "/api/config" && opts.method === "POST") return Response.json({error: "Disk full"}, {status: 400});
+    return null;
+  };
+  await f.app.pollStatus();
+  await f.el("default-download").emit("click");
+  assert.equal(f.el("model_path").value, "models/v24a-fp16/vft_student_50_fp16.onnx");
+  assert.equal(f.el("default-download").hidden, false);
+
+  // Corrupt calibration recovery warning surfaces in both Tracking head-progress and Diagnostics.
+  f.server.before = null;
+  f.app.state.headMessageKey = "";
+  f.server.status.model = {
+    ...f.server.status.model,
+    fonc_enabled: true,
+    personal_head: {active: false, calibrated_channels: [], recovery_warning: "Reset invalid personal calibration; backed up to x.json.corrupt"},
+  };
+  await f.app.pollStatus();
+  assert.equal(f.el("head-progress").hidden, false);
+  assert.equal(f.el("head-progress").textContent, messages.en.headRecovered);
+  assert.match(f.el("technical-error").textContent, /backed up to x\.json\.corrupt/);
 });

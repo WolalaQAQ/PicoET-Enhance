@@ -52,7 +52,7 @@
             <button id="head-reset" type="button" hidden></button>
             <a id="dinov3-license" class="subtle-link" target="_blank" rel="noopener" href="https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md">DINOv3 License</a>
           </div>
-          <details id="model-mirror-box" class="model-mirror-box"><summary id="model-mirror-summary">Custom download mirror</summary><input id="default-mirror" type="url"></details>
+          <details id="model-mirror-box" class="model-mirror-box"><summary id="model-mirror-summary">Custom download mirror</summary><p id="model-mirror-hint" class="hint"></p><input id="default-mirror" type="text" inputmode="url"></details>
           <output id="head-progress" class="hint" aria-live="polite" hidden></output>
           <p id="model-help" class="hint"></p>
         </section>
@@ -61,6 +61,7 @@
 
     <section id="page-tracking" class="task-page" aria-labelledby="title">
       <div class="run-toolbar"><div class="actions"><button id="start" form="settings" type="submit" disabled>Start tracking</button><button id="stop" type="button" disabled>Stop tracking</button></div><div class="run-toolbar-meta"><span id="run-help" class="hint"></span><a id="go-diagnostics" class="subtle-link" href="#/diagnostics">Expression diagnostics →</a></div></div>
+      <p id="tracking-notice" class="tracking-notice" role="status" hidden></p>
       <div id="camera-slot-tracking" class="camera-slot">
         <section id="camera-panel" class="camera-panel panel"><div class="panel-heading"><div><h2 id="camera-title">Camera preview</h2><span class="eyebrow" id="camera-eyebrow" hidden>LIVE INPUT</span></div><label class="check preview-switch"><input id="preview-enabled" type="checkbox" checked><span id="preview-label">Show preview</span></label></div>
           <div class="preview"><img id="preview" width="400" height="400" alt="Mouth camera image" hidden><div id="empty-camera"><svg class="camera-glyph" width="90" height="72" viewBox="0 0 90 72" fill="none" aria-hidden="true"><path d="M22 14H12v12m56-12h10v12M12 46v12h10m56-12v12H68" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M27 36c7-10 29-10 36 0-7 12-29 12-36 0Z" stroke="currentColor" stroke-width="2"/><path d="M29 36h32" stroke="currentColor" stroke-width="1.5"/></svg><strong id="placeholder">Waiting for camera images</strong><span id="camera-empty-help"></span></div></div>
@@ -146,7 +147,7 @@
             <label><span id="guide-mode-label">Step advance</span><select id="guide-mode"><option id="guide-auto-option" value="auto">Automatic</option><option id="guide-manual-option" value="manual">Manual</option></select></label>
             <label id="guide-prepare-field"><span id="guide-prepare-label">Preparation per step (seconds)</span><input id="guide-prepare" type="number" min="2" max="30" step="1" value="7" required></label>
           </div>
-          <label class="check"><input id="voice-enabled" type="checkbox"><span id="voice-label">Spoken instructions</span></label><p id="voice-info" class="hint"></p>
+          <label id="voice-toggle-row" class="check"><input id="voice-enabled" type="checkbox"><span id="voice-label">Spoken instructions</span></label><p id="voice-info" class="hint"></p>
           <label id="record-consent-row" class="check"><input id="record-consent" type="checkbox"><span id="consent-label">I agree to save mouth images on this PC, and I am ready to follow the guide.</span></label>
           <button id="record-continue" type="button" hidden>Continue last recording</button>
           <div class="actions"><button id="record-start" type="button" disabled>Start recording</button><button id="record-stop" type="button" disabled>Finish recording</button><button id="record-cancel" type="button" disabled>Cancel</button><button id="calib-reset-group" type="button" hidden>Reset this group</button><button id="calib-reset" type="button" hidden>Restore default head</button><span id="record-state" role="status"></span></div>
@@ -347,7 +348,7 @@
         <label><span id="model-path-label">Model path</span><input id="model_path" form="settings" autocomplete="off" spellcheck="false"></label>
         <div class="fields">
           <label><span id="inference-fps-label">Inference rate (fps)</span><div class="fps-slider-row"><input id="inference_fps_slider" type="range" min="15" max="90" step="1" value="45" aria-label="Inference rate slider"><input id="inference_fps" form="settings" type="number" min="0" max="90" step="1" required><span id="inference-fps-unit" class="fps-unit">fps</span></div><span id="inference-fps-help" class="field-hint"></span></label>
-          <label><span id="device-label">Inference device</span><select id="device" form="settings"><option value="auto">Auto</option><option value="dml">DirectML (GPU / iGPU)</option><option value="cuda">CUDA</option><option value="openvino">OpenVINO GPU</option><option value="cpu">CPU (0% GPU load)</option></select></label>
+          <label><span id="device-label">Inference device</span><select id="device" form="settings"><option id="device-auto" value="auto">Auto</option><option id="device-dml" value="dml">DirectML (GPU / iGPU)</option><option id="device-cpu" value="cpu">CPU (0% GPU load)</option><option id="device-cuda" value="cuda">CUDA (custom ORT DLL)</option><option id="device-openvino" value="openvino">OpenVINO GPU (custom ORT DLL)</option></select></label>
           <label><span id="gpu-device-label">DirectML GPU adapter</span><select id="gpu_device_id" form="settings"><option value="-1">Auto (first hardware GPU)</option></select><span id="gpu-device-help" class="field-hint"></span></label>
           <label><span id="cpu-threads-label">CPU inference threads</span><select id="cpu_threads" form="settings"><option id="cpu-threads-auto" value="0">Auto (2–4 threads)</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="6">6</option><option value="8">8</option></select><span id="cpu-threads-help" class="field-hint"></span></label>
           <label><span id="fps-label">Preview rate (fps)</span><input id="preview_fps" form="settings" type="number" min="1" max="30" required></label>
@@ -362,7 +363,7 @@
         </div>
         <p id="migration" class="hint" hidden></p>
       </details>
-      <div class="actions settings-save"><button id="save" type="button" disabled>Save settings</button><span id="config-state"></span></div>
+      <div class="actions settings-save"><button id="save" type="button" disabled>Save settings</button><button id="discard-settings" type="button" hidden>Discard changes</button><span id="config-state"></span></div>
       <details id="replay-tools" class="panel disclosure-panel"><summary id="replay-tools-title">Replay a saved recording</summary><label><span id="replay-path-label">Replay dataset (.npz)</span><input id="replay_path" form="settings" autocomplete="off" spellcheck="false"></label><button id="replay" type="button" disabled>Replay data</button><p id="replay-info" class="hint"></p></details>
       <p class="task-tip settings-diag-tip"><span id="settings-diag-text">Looking for live expression meters or connection stats?</span> <a id="settings-go-diagnostics" href="#/diagnostics">Open Diagnostics →</a></p>
     </section>

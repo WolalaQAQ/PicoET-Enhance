@@ -22,14 +22,14 @@ PC 工作台现已升级为 **原生 Windows 桌面应用**（`PicoET-PC-Studio.
 任选以下方式启动：
 
 - **Windows 安装包（推荐）**：运行 `PicoET-PC-Studio-Setup-v<版本>.exe`，默认安装到 `%LOCALAPPDATA%\Programs\PicoET PC Studio`，配置、素材与日志保存在 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`。
-- **绿色便携 ZIP**：解压 `picoet-pc-studio-v<版本>.zip` 并直接运行 `PicoET-PC-Studio.exe`。便携包自带 `user-data/.portable` 标记，配置与录制数据均保留在程序同级 `user-data/` 目录内。
-- **从源码运行**（需 Rust `>= 1.92` 与系统 WebView2 Runtime）：
+- **绿色便携 ZIP**：解压 `picoet-pc-studio-v<版本>.zip` 并运行 `PicoET-PC-Studio\PicoET-PC-Studio.exe`。便携包自带 `user-data/.portable` 标记，配置与录制数据均保留在程序同级 `user-data/` 目录内。若从旧版无顶层目录的绿色包就地升级，请将新包 `PicoET-PC-Studio/` **目录内的文件**覆盖到旧目录（保留原有的 `user-data/` 文件夹）。
+- **从源码运行**（需 Rust `>= 1.92` 与系统 WebView2 Runtime；请在仓库根目录运行；若 `--release` 模式也需启用可选本机训练脚本，请同时设置环境变量 `PICOET_TRAINING_ROOT=pc-studio`）：
 
 ```powershell
 cargo run --release --manifest-path pc-studio/src-tauri/Cargo.toml
 ```
 
-工作台以单实例桌面应用运行，支持最小化到系统托盘，不再监听本机 HTTP 端口（支持 `--version` 查看版本、`--stop` 优雅退出运行中的实例）。启动后默认处于空闲状态，发往 VRCFT 的 UDP 输出默认关闭。
+工作台以单实例桌面应用运行，支持系统托盘后台运行，不再监听本机 HTTP 端口（支持 `--version` 查看版本、`--stop` 优雅退出运行中的实例）。启动后默认处于空闲状态，并默认开启 **把表情发送给 VRCFaceTracking**（可在 **设置** 中随时热切换）。空闲时关闭窗口会直接退出，追踪或眼动转发运行时关闭窗口会隐藏到系统托盘。
 
 ### 界面概览
 
@@ -51,7 +51,7 @@ cargo run --release --manifest-path pc-studio/src-tauri/Cargo.toml
 
 ### ONNX Runtime DLL 与推理后端
 
-**Windows 安装包与绿色便携 ZIP 默认已自带官方 `Microsoft.ML.OnnxRuntime.DirectML`（`1.24.4`，含 `onnxruntime.dll` 与 `onnxruntime_providers_shared.dll`）**，开箱即可在所有 Windows 10/11 DirectX 12 显卡上运行 DirectML GPU 推理并自动回退 CPU，无需用户额外下载依赖。
+**Windows 安装包与绿色便携 ZIP 默认已自带官方 `Microsoft.ML.OnnxRuntime.DirectML`（`1.24.4`，含 `onnxruntime.dll` 与 `onnxruntime_providers_shared.dll`）以及 `Microsoft.AI.DirectML`（`1.15.4`，`DirectML.dll`）**，在 Windows 10 与 Windows 11 的 DirectX 12 显卡上均开箱支持 DirectML GPU 推理并自动回退 CPU（需系统具备常见 Microsoft Visual C++ 2015–2022 运行库 x64，安装程序会自动检测）。
 
 `PicoET-PC-Studio.exe` 通过 `ort`（`load-dynamic`，要求 ORT C API `>= 1.17`）动态加载 `onnxruntime.dll`，因此你也可以在不重新编译的情况下替换为 CUDA / OpenVINO / CPU 后端，或通过 `cargo run` 从源码运行时按以下顺序查找 `onnxruntime.dll`（请勿把不同 ORT 发行包的 DLL 混放在同一目录）：
 
@@ -63,7 +63,7 @@ cargo run --release --manifest-path pc-studio/src-tauri/Cargo.toml
 
 | 推理后端 | 说明 / 替换方式 |
 |---|---|
-| Windows DirectML（默认自带，所有 DX12 显卡 + CPU 回退） | 安装包与便携 ZIP 已内置 `Microsoft.ML.OnnxRuntime.DirectML 1.24.4`（配合 Windows 系统自带 `DirectML.dll`），开箱即用 |
+| Windows DirectML（默认自带，所有 DX12 显卡 + CPU 回退） | 安装包与便携 ZIP 已内置 `Microsoft.ML.OnnxRuntime.DirectML 1.24.4` 与 `Microsoft.AI.DirectML 1.15.4`（`DirectML.dll`），开箱即用 |
 | 仅 CPU | 可替换为 ORT CPU 版 `onnxruntime.dll`（或直接在设置中将设备选为 `cpu`） |
 | NVIDIA CUDA 12 | 替换为 CUDA 版 `onnxruntime.dll` + `onnxruntime_providers_shared.dll` + `onnxruntime_providers_cuda.dll`（CUDA 12 / cuDNN 需在 `PATH` 中） |
 | Intel OpenVINO GPU | 替换为 OpenVINO 版 `onnxruntime.dll` + `onnxruntime_providers_shared.dll` + `onnxruntime_providers_openvino.dll`（OpenVINO 运行库需在 `PATH` 中） |
@@ -118,7 +118,7 @@ python camera-source/device.py stop   --serial <serial> --state pc-studio/user-d
 
 1. 按 [UnifiedPicoModule 接收端指南](https://github.com/WolalaQAQ/UnifiedPicoModule/blob/feat/tongue-pc/TONGUE_zh.md) 构建并安装同分支的 VRCFT 模块。
 2. 启动常规 PICO 面捕客户端（如 PicoFacialBridge），在 VRCFT 中将面部追踪分配给 PICO。
-3. 打开 PC 工作台，选中头显和整嘴 `.onnx` 模型，点击 **开始追踪**；确认画面与读数正常后，在 **设置** 中开启 **把表情发送给 VRCFaceTracking**（默认本机 UDP `45682`）。
+3. 打开 PC 工作台，选中头显和整嘴 `.onnx` 模型，点击 **开始追踪**。追踪结果默认自动通过本机 UDP `45682` 转发给 VRCFaceTracking（可随时在 **设置** 中热切换 **把表情发送给 VRCFaceTracking**）。
 4. 在 **追踪** 页查看实时画面，在 **诊断** 页检查通道响应与链路延迟。
 
 当 `UnifiedPicoModule` 在 UDP `45682` 收到活跃的 `MFR1` 流时，会按 `valid_mask` 写入收到的通道：完整覆盖全部 33 个原厂嘴部通道时自动将 Bridge 订阅切换为仅眼动（`PXR_SUB` 掩码 `3 → 1`，眼动不断流）；若模型仅覆盖部分通道（如仅 6 路舌头模型）或头显 `PSL1` 暂时断流，未覆盖通道的 `valid_mask` 为 0，`UnifiedPicoModule` 会保留 Bridge 面部订阅（`mask=3`）以维持原厂下巴与嘴唇驱动；用户在设置页显式设为 **关闭**（`off`）的通道则以 `valid_mask=1, value=0.0` 明确归零。停止发送或超时后自动恢复 Bridge 直连面捕。若日常采用「Cymple 嘴＋PICO 眼」混搭，保持嘴部追踪停止即可（如需把头显双眼相机转发给 Cymple，可单独开启内置的 Cymple 眼动转发）。
@@ -155,7 +155,7 @@ python camera-source/device.py stop   --serial <serial> --state pc-studio/user-d
 滤波按真实相机时间戳（`mouth_sensor_ns`）逐通道计算，并在**模型推理之后、原厂合流之前**执行——因此交给原厂的通道直通头显 `final33`，不会叠加二次滤波。新会话、更换模型、无效输出、掩码变更或帧间隔超过 `stale_ms` 时会自动重置滤波状态。旧配置文件中的 `smoothing_ms` 仍自动换算兼容（`min_cutoff = 1000 / (2π × smoothing_ms)` Hz，`0` 为关闭）。运行日志会同时保留滤波前的 `raw_values` / `raw_channels`、滤波值与发布时间。
 
 其余设置分为两组：
-- **设置 → 模型与推理**：模型路径、推理设备与预览帧率；更改模型路径或设备保存时会停止当前追踪，预览帧率实时生效。
+- **设置 → 模型与推理**：模型路径、推理帧率上限（`15–90 fps` 连续滑条／自由输入，填 `0` 不限速，默认 `45 fps`）、推理设备、DirectML 显卡选择、CPU 线程数与预览帧率；推理帧率与预览帧率支持热生效，更改模型路径、设备、显卡或线程数保存时会停止当前追踪。
 - **设置 → 头显与端口连接**：手动头显地址、视频端口与本机 UDP 端口；更改后保存时会停止当前追踪。
 
 ### 表情诊断与连接诊断

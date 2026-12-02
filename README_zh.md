@@ -148,22 +148,22 @@ PICO 原厂固件在表情神经网络输出之后内置了多层后处理（眉
 
 ## PC Studio
 
-[`pc-studio`](pc-studio) 是原生 Windows 桌面工具（Rust + Tauri v2 单文件可执行程序），用于局域网实时预览头显相机并将双眼画面转发给 **Cymple**。运行环境需 **Windows 10/11（x64）** 与 **Microsoft Edge WebView2 Runtime**（Windows 11 与大多数已更新的 Windows 10 默认内置；LTSC 或精简系统如缺失可从微软官网下载）。
+[`pc-studio`](pc-studio) 是原生 Windows 桌面应用（Rust + Tauri v2），用于 PC 端整嘴与舌部追踪、引导式个人表情校准、局域网相机预览以及可选的 Cymple 双眼转发。运行环境需 **Windows 10/11（x64）**、**Microsoft Edge WebView2 Runtime** 与 **Microsoft Visual C++ 2015–2022 运行库（x64）**（大多数电脑已预装，安装程序会自动检测）。发行版已内置官方 **ONNX Runtime DirectML 1.24.4** 与 **DirectML.dll 1.15.4**，在 Windows 10 与 Windows 11 上均开箱支持 DX12 显卡推理与纯 CPU 回退。
 
-- **安装程序（推荐）**：从 [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases) 下载 `PicoET-PC-Studio-Setup-v2.8.0.exe`。默认装至 `%LOCALAPPDATA%\Programs\PicoET PC Studio`（无需管理员权限），并创建开始菜单快捷方式。
-- **绿色便携包**：解压 `picoet-pc-studio-v2.8.0.zip` 后直接运行 `PicoET-PC-Studio.exe`。便携版配置保存在程序同级的 `user-data/` 目录（安装版保存在 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`）。
-- **源码运行**（需 Rust `>= 1.90`、MSVC Build Tools 与 Edge WebView2 Runtime）：
+- **安装程序（推荐）**：从 [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases) 下载 `PicoET-PC-Studio-Setup-v<版本>.exe`。默认装至 `%LOCALAPPDATA%\Programs\PicoET PC Studio`（无需管理员权限），并创建开始菜单快捷方式。
+- **绿色便携包**：解压 `picoet-pc-studio-v<版本>.zip` 后运行 `PicoET-PC-Studio\PicoET-PC-Studio.exe`。便携版配置保存在程序同级的 `user-data/` 目录（安装版保存在 `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`）。若从旧版无顶层目录的绿色包就地升级，请将 `PicoET-PC-Studio\` 目录内的文件覆盖到旧目录并保留原有 `user-data\`。
+- **源码运行**（需 Rust `>= 1.92`、MSVC Build Tools 与 Edge WebView2 Runtime）：
 
   ```powershell
   cargo run --manifest-path pc-studio/src-tauri/Cargo.toml
   ```
 
 主要功能：
-- 自动发现局域网内的头显（即使 PC 默认路由指向 VPN 也能发现），或手动输入地址。
-- 切换实时预览嘴部、左眼、右眼画面，并直接复制各路 MJPEG 地址供 VLC、FFmpeg、OBS 或自研脚本使用。
-- **Cymple 眼部转发**：将左右眼 `PTJ1` 画面转发至 Cymple 原生 UDP 入口（`127.0.0.1:23303`），支持自定义端口及每只眼睛独立的旋转与镜像。
-- **系统托盘与完整退出**：关闭主窗口时最小化到 Windows 系统托盘，保持眼部转发在后台运行；通过托盘右键菜单或应用内 **退出** 按钮即可停止转发并完整退出。
-- 内置 GitHub Releases 更新检查（直达新版 PC Studio 与头显模块下载链接）。
+- **整嘴与舌部追踪**：一键下载并校验 22 MB 轻量 FP32 默认模型（`pico_mouth50_lite_v2.onnx`，托管于 Hugging Face 并内置 `hf-mirror.com` 自动回退），默认 45 fps 模型推理（支持 `15–90 fps` 滑条与自由输入或不限速）+ 90 Hz 原厂通道合流，支持 DirectML 显卡／核显分流或纯 CPU 推理、休眠唤醒自动重连以及 24 项引导式个人校准，详见 [TONGUE_zh.md](TONGUE_zh.md)。
+- **局域网自动发现**：向各物理网卡子网定向广播，即使开启 VPN TUN 路由也能发现头显；也支持在 **设置 → 头显与端口连接** 手动填写 IP。
+- **Cymple 眼部转发**：可选将左右眼 `PTJ1` 画面转发至 Cymple 原生 UDP 入口（`127.0.0.1:23303`），支持每只眼睛独立的旋转与镜像。
+- **系统托盘与完整退出**：空闲时点关闭直接退出；嘴部追踪或眼动转发运行期间点关闭会隐藏到系统托盘保持后台工作，托盘右键提供 **停止嘴部追踪**、**停止眼追转发** 与 **退出**。
+- 内置 GitHub Releases 更新检查（Beta 版本自动检查更新的预发布与正式版）。
 
 ## 关闭与卸载
 
@@ -307,7 +307,7 @@ sh "$MOD/picoet.sh" reload-processing
 
 构建依赖：
 - **头显模块**：**Python 3**、**JDK 17+**（`JAVA_HOME`）、**Android SDK Platform 35** 与 **Build-Tools 35.0.0**（`ANDROID_HOME`）、**NDK 26.1.10909125** 以及 **CMake 3.22.1 / Ninja**。
-- **PC Studio**：**Rust / Cargo `>= 1.90`**、**Visual Studio / MSVC Build Tools**（Windows x64）、**Microsoft Edge WebView2 Runtime**、**Node.js**（前端 JS 检查）以及 **Inno Setup 6**（构建 Windows 安装程序）。
+- **PC Studio**：**Rust / Cargo `>= 1.92`**、**Visual Studio / MSVC Build Tools**（Windows x64）、**Microsoft Edge WebView2 Runtime**、**Node.js**（前端 JS 检查）以及 **Inno Setup 6**（构建 Windows 安装程序）。
 
 ```powershell
 # 1. 构建注入器、hook 载荷、配置工具与面板后台
@@ -330,16 +330,16 @@ pwsh -File build-picoet-enhance.ps1 -Python python
 
 ## 后续计划
 
-- [ ] **舌头方向增强** — 原厂仅输出标量 `TongueOut`，而 VRCFaceTracking 支持 `TongueLeft/Right/Up/Down` 等方向通道。计划基于局域网相机采集下脸原始帧，结合视觉分割基模自动标注并训练轻量模型，同时支持用户本地采集微调。
+- [x] **端到端整嘴与舌部方向追踪** — 已在 `v2.9.0-beta` 通过 PC Studio 发布，内置 22 MB 轻量 FP32 默认模型（`pico_mouth50_lite_v2.onnx`）、45 fps 推理 + 90 Hz 原厂合流及 24 项个人校准（详见 [TONGUE_zh.md](TONGUE_zh.md)）。
+- [ ] **后处理佩戴比较**：比较均衡、灵敏与不处理三个预设的实际响应、静止噪声及 Avatar 表现。
 
-- [ ] **端到端整嘴模型**：以同源嘴图和原厂raw／instant／final表情为基础，补齐独立上下唇、脸颊和舌形的动作采集；微调回归教师，再蒸馏轻量学生。用户可在自己的PC上用教师辅助个人适配，不上传图像或个人权重；逐通道可观测性、真人效果及重新佩戴泛化仍需验证。
-- [ ] **后处理佩戴比较**：比较均衡、灵敏与不处理三个预设的实际响应、静止噪声及Avatar表现。
+## Pico-Enhance 生态
 
 | 项目 | 作用 |
 | --- | --- |
-| [**PicoET-Enhance**](https://github.com/WolalaQAQ/PicoET-Enhance) | 本仓库 — 真实瞳孔、左右眼独立、90/90 Hz、头显端后处理调节与局域网相机广播 |
+| [**PicoET-Enhance**](https://github.com/WolalaQAQ/PicoET-Enhance) | 本仓库 — 真实瞳孔、左右眼独立、90/90 Hz、头显端后处理调节、局域网相机广播与 PC 整嘴追踪 |
 | [**PicoFacialBridge**](https://github.com/WolalaQAQ/PicoFacialBridge) | 头显端桥接应用，通过局域网 UDP 转发 PICO 眼追与面捕数据 |
-| [**UnifiedPicoModule**](https://github.com/WolalaQAQ/UnifiedPicoModule) | PC 端 VRCFaceTracking 接收模块（支持 `X` v2 协议） |
+| [**UnifiedPicoModule**](https://github.com/WolalaQAQ/UnifiedPicoModule) | PC 端 VRCFaceTracking 接收模块（支持 `X` v2 与 `MFR1` 协议） |
 | [**VRCFT-Enhance**](https://github.com/WolalaQAQ/VRCFT-Enhance) | 优化 Windows 下 VRCFaceTracking 调度间隔，实现约 88 Hz OSC 输出 |
 | [**VD-PicoEnhance**](https://github.com/WolalaQAQ/VD-PicoEnhance) | Virtual Desktop 增强模块（手追透视、码率 / 分辨率解锁、体验优化与指虎热切换） |
 | [**PicoRegionSwitch**](https://github.com/WolalaQAQ/PicoRegionSwitch) | PICO 4 Pro 国区与全球应用集热切换工具 |

@@ -74,7 +74,7 @@ const KNOWN_CONFIG_KEYS: [&str; 25] = [
     "output_port",
 ];
 
-const RESTART_KEYS: [&str; 10] = [
+const RESTART_KEYS: [&str; 9] = [
     "headset_host",
     "headset_port",
     "model_path",
@@ -82,7 +82,6 @@ const RESTART_KEYS: [&str; 10] = [
     "device",
     "gpu_device_id",
     "cpu_threads",
-    "output_enabled",
     "output_host",
     "output_port",
 ];
@@ -200,7 +199,6 @@ impl RuntimeConfig {
             || self.device != other.device
             || self.gpu_device_id != other.gpu_device_id
             || self.cpu_threads != other.cpu_threads
-            || self.output_enabled != other.output_enabled
             || self.output_host != other.output_host
             || self.output_port != other.output_port
     }
@@ -646,6 +644,7 @@ struct RuntimeState {
     udp_target: Option<SocketAddr>,
     output_session_id: u64,
     model_version: u64,
+    model_file_exists: bool,
     model_reset_pending: bool,
     profile_reload: bool,
     capture_context: Option<CaptureContextEvidence>,
@@ -699,6 +698,9 @@ struct RuntimeInner {
     record_thread: Mutex<Option<JoinHandle<()>>>,
     psl_lock: Mutex<PslWorkerState>,
     training: TrainingRunner,
+    starting: AtomicBool,
+    refreshing_model_exists: AtomicBool,
+    on_state_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     window_visible: AtomicBool,
     last_preview_request_ns: AtomicI64,
     personal_collecting: AtomicBool,
@@ -727,8 +729,14 @@ fn round2(val: f64) -> f64 {
 }
 
 fn default_script_root() -> PathBuf {
-    // Prefer executable directory when face_train.py lives next to the binary;
-    // in debug builds, also allow resolving the pc-studio source checkout next to src-tauri.
+    // Allow explicit opt-in via environment variable for packaged builds.
+    if let Ok(explicit) = std::env::var("PICOET_TRAINING_ROOT") {
+        let dir = PathBuf::from(explicit.trim());
+        if !explicit.trim().is_empty() && dir.join("face_train.py").is_file() {
+            return dir;
+        }
+    }
+    // Prefer executable directory when face_train.py lives next to the binary.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join("face_train.py").is_file() {
@@ -736,8 +744,19 @@ fn default_script_root() -> PathBuf {
             }
         }
     }
+    // Implicit source-checkout discovery is limited to debug/source builds so an installed
+    // packaged executable never runs scripts from an unrelated working directory.
     #[cfg(debug_assertions)]
     {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.join("face_train.py").is_file() {
+                return cwd;
+            }
+            let nested = cwd.join("pc-studio");
+            if nested.join("face_train.py").is_file() {
+                return nested;
+            }
+        }
         let manifest_parent = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .map(Path::to_path_buf);
@@ -1792,9 +1811,9 @@ impl RuntimeInner {
         Some(PendingUdpPacket { target, bytes })
     }
 
-    fn send_udp_packet(&self, pkt: Option<PendingUdpPacket>) {
+    fn send_udp_packet(&self, pkt: Option<PendingUdpPacket>) -> bool {
         let Some(pkt) = pkt else {
-            return;
+            return false;
         };
         let mut udp_guard = self.udp.lock().unwrap();
         let sock_opt = if pkt.target.is_ipv4() {
@@ -1809,7 +1828,26 @@ impl RuntimeInner {
             udp_guard.v6.as_ref()
         };
         if let Some(sock) = sock_opt {
-            let _ = sock.send_to(&pkt.bytes, pkt.target);
+            sock.send_to(&pkt.bytes, pkt.target).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn record_udp_output(&self, lifecycle: u64, published: i64) {
+        let mut state = self.state.lock().unwrap();
+        if state.lifecycle == lifecycle && !state.capture_only && state.config.output_enabled {
+            if state.output_times.len() >= 900 {
+                state.output_times.pop_front();
+            }
+            state.output_times.push_back(published);
+        }
+    }
+
+    fn notify_state_change(&self) {
+        let hook = self.on_state_change.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb();
         }
     }
 
@@ -2328,12 +2366,78 @@ impl RuntimeInner {
         if !self.wait_inference_ready(&stop_flag) {
             return;
         }
-        let run_result = self.run_receive(lifecycle, &stop_flag);
-        if let Err(err) = run_result {
-            if !stop_flag.load(Ordering::Acquire) {
-                let mut state = self.state.lock().unwrap();
-                if state.lifecycle == lifecycle && !stop_flag.load(Ordering::Acquire) {
-                    state.last_error = Some(err);
+        let mut had_connected = false;
+        let mut backoff_ms: u64 = 500;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let mut subscribed_this_run = false;
+            let mut got_frame_this_run = false;
+            let mut remote_clean_end = false;
+            match self.run_receive(
+                lifecycle,
+                &stop_flag,
+                &mut subscribed_this_run,
+                &mut got_frame_this_run,
+                &mut remote_clean_end,
+            ) {
+                Ok(()) => break,
+                Err(err) => {
+                    if got_frame_this_run {
+                        had_connected = true;
+                        backoff_ms = 500;
+                    } else if subscribed_this_run && remote_clean_end {
+                        had_connected = true;
+                    }
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let recording_active = self.record_queue.lock().unwrap().worker_active;
+                    let (can_reconnect, udp_pkt) = {
+                        let mut state = self.state.lock().unwrap();
+                        if state.lifecycle != lifecycle {
+                            (false, None)
+                        } else {
+                            state.last_error = Some(err);
+                            let allow = had_connected && !state.capture_only && !recording_active;
+                            if allow {
+                                state.connected = false;
+                                state.active_socket = None;
+                                state.model_version += 1;
+                                state.pending = None;
+                                state.source = None;
+                                state.prediction_source = None;
+                                state.order = SourceOrder::new();
+                                state.preview = None;
+                                state.output_times.clear();
+                                state.held_face.clear();
+                                state.pacer.reset();
+                                let kind = state.config.model_kind.clone();
+                                let inv = invalid_prediction(
+                                    &kind,
+                                    &mut state.face_filter,
+                                    "disconnected",
+                                );
+                                state.prediction = inv.clone();
+                                let pkt = state.last_header.take().and_then(|last_hdr| {
+                                    Self::build_result_packet(&state, &last_hdr, &inv, 0.0)
+                                });
+                                (true, pkt)
+                            } else {
+                                (false, None)
+                            }
+                        }
+                    };
+                    if !can_reconnect {
+                        break;
+                    }
+                    self.send_udp_packet(udp_pkt);
+                    let wait_until = Instant::now() + Duration::from_millis(backoff_ms);
+                    while !stop_flag.load(Ordering::Acquire) && Instant::now() < wait_until {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    backoff_ms = (backoff_ms * 2).min(5000);
                 }
             }
         }
@@ -2358,6 +2462,7 @@ impl RuntimeInner {
                 let inv = invalid_prediction(&kind, &mut state.face_filter, "disconnected");
                 state.prediction = inv.clone();
                 state.preview = None;
+                state.output_times.clear();
                 let pkt = state
                     .last_header
                     .take()
@@ -2371,10 +2476,18 @@ impl RuntimeInner {
         self.send_udp_packet(udp_pkt);
         if should_stop_recording {
             self.finish_recording(false);
+            self.notify_state_change();
         }
     }
 
-    fn run_receive(&self, lifecycle: u64, stop_flag: &AtomicBool) -> Result<(), String> {
+    fn run_receive(
+        &self,
+        lifecycle: u64,
+        stop_flag: &AtomicBool,
+        subscribed_this_run: &mut bool,
+        got_frame_this_run: &mut bool,
+        remote_clean_end: &mut bool,
+    ) -> Result<(), String> {
         let (host, port, model_kind) = {
             let state = self.state.lock().unwrap();
             if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
@@ -2464,10 +2577,17 @@ impl RuntimeInner {
                 return Ok(());
             }
             state.active_socket = sock.try_clone().ok();
-            state.connected = true;
         }
 
         sock.write_all(b"JPEG\n").map_err(|e| e.to_string())?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            state.connected = true;
+        }
+        *subscribed_this_run = true;
 
         let mut first_frame = true;
         let mut was_idle = false;
@@ -2487,9 +2607,6 @@ impl RuntimeInner {
                 Err(WireError::Cancelled) => break,
                 Err(err) => return Err(err.to_string()),
             };
-            if first_frame {
-                first_frame = false;
-            }
             if was_idle {
                 was_idle = false;
                 self.request_clock_resync();
@@ -2500,19 +2617,24 @@ impl RuntimeInner {
                     .map_err(|e| e.to_string())?;
             }
             if (header.flags & END) != 0 {
-                let mut state = self.state.lock().unwrap();
-                if state.lifecycle == lifecycle {
-                    state.replay.finished = true;
-                }
-                break;
+                *remote_clean_end = true;
+                return Err("PTJ1 stream closed by headset".to_string());
             }
             if (header.flags & (JPEG | RAW)) == 0 {
                 return Err("JPEG subscription returned a non-JPEG frame".to_string());
+            }
+            if first_frame {
+                first_frame = false;
             }
             {
                 let mut state = self.state.lock().unwrap();
                 if state.lifecycle != lifecycle || stop_flag.load(Ordering::Acquire) {
                     break;
+                }
+                if !*got_frame_this_run {
+                    state.connected = true;
+                    state.last_error = None;
+                    *got_frame_this_run = true;
                 }
                 if let Some(ref mut stream) = state.input_stream {
                     let _ = stream.write_all(&header.pack());
@@ -2938,7 +3060,7 @@ impl RuntimeInner {
                     } else {
                         pending.received_ns.max(0) as u64
                     };
-                    let skipped_result: Option<(Option<PendingUdpPacket>, Option<(Value, u64, f64, f64, i64)>)> = {
+                    let skipped_result: Option<(Option<PendingUdpPacket>, i64, Option<(Value, u64, f64, f64, i64)>)> = {
                         let mut state = self.state.lock().unwrap();
                         if state.lifecycle != lifecycle
                             || stop_flag.load(Ordering::Acquire)
@@ -2948,7 +3070,7 @@ impl RuntimeInner {
                             if state.lifecycle == lifecycle {
                                 state.counts.superseded += 1;
                             }
-                            Some((None, None))
+                            Some((None, 0, None))
                         } else {
                             let can_reuse = !force_infer
                                 && state
@@ -3013,17 +3135,13 @@ impl RuntimeInner {
                                     state.last_header = Some(pending.header.clone());
                                     state.last_result_ns = published;
                                     state.counts.held += 1;
-                                    if state.output_times.len() >= 900 {
-                                        state.output_times.pop_front();
-                                    }
-                                    state.output_times.push_back(published);
                                     let pkt = Self::build_result_packet(
                                         &state,
                                         &pending.header,
                                         &prediction,
                                         upper2,
                                     );
-                                    Some((pkt, log_payload))
+                                    Some((pkt, published, log_payload))
                                 } else {
                                     None
                                 }
@@ -3032,8 +3150,10 @@ impl RuntimeInner {
                             }
                         }
                     };
-                    if let Some((pkt, log_payload)) = skipped_result {
-                        self.send_udp_packet(pkt);
+                    if let Some((pkt, published, log_payload)) = skipped_result {
+                        if self.send_udp_packet(pkt) {
+                            self.record_udp_output(lifecycle, published);
+                        }
                         if let Some((frame_pred, out_sid, age, upper, published)) = log_payload {
                             let entry = build_frame_log_entry(
                                 &pending.header,
@@ -3310,12 +3430,6 @@ impl RuntimeInner {
                     state.prediction_source = Some(pending.header.clone());
                     state.last_header = Some(pending.header.clone());
                     state.last_result_ns = published;
-                    if !state.capture_only {
-                        if state.output_times.len() >= 900 {
-                            state.output_times.pop_front();
-                        }
-                        state.output_times.push_back(published);
-                    }
                     if state.latencies.len() >= 2700 {
                         state.latencies.pop_front();
                     }
@@ -3346,7 +3460,9 @@ impl RuntimeInner {
                         udp_pkt,
                     )
                 };
-                self.send_udp_packet(udp_pkt);
+                if self.send_udp_packet(udp_pkt) {
+                    self.record_udp_output(lifecycle, published);
+                }
 
                 if should_preview {
                     let seg_mask = match &model_output {
@@ -3420,6 +3536,7 @@ impl RuntimeInner {
                         state.prediction = inv.clone();
                         state.held_face.clear();
                         state.pacer.reset();
+                        state.output_times.clear();
                         state.running = false;
                         state.connected = false;
                         state.mode = "idle".to_string();
@@ -3441,6 +3558,7 @@ impl RuntimeInner {
                 }
                 self.send_udp_packet(err_pkt);
                 self.sync_psl_worker();
+                self.notify_state_change();
             }
         }
 
@@ -3455,8 +3573,11 @@ impl RuntimeInner {
     fn status_snapshot(&self) -> Value {
         let wants_psl = self.wants_psl();
         let personal_status = serde_json::to_value(self.personal.status()).unwrap_or_else(|_| json!({}));
-        let training_status = self.training.status();
+        let script_root = self.script_root.lock().unwrap().clone();
+        let training_status = self.training.status_for_root(&script_root);
+        let default_model_download = crate::default_model::download_progress_json();
         let state = self.state.lock().unwrap();
+        let model_file_exists = state.model_file_exists;
         let now = wire::monotonic_ns();
 
         let (age_opt, upper_opt) = match &state.last_header {
@@ -3499,7 +3620,15 @@ impl RuntimeInner {
 
         let mut metrics = state.counts.to_map();
         let inference_hz = calc_hz(&state.inferred_times);
-        let output_fps = calc_hz(&state.output_times);
+        let output_recent = state
+            .output_times
+            .back()
+            .is_some_and(|&last| now.saturating_sub(last) <= 2_000_000_000);
+        let output_fps = if state.config.output_enabled && output_recent {
+            calc_hz(&state.output_times)
+        } else {
+            0.0
+        };
         let predict_ms = latency_percentiles(&state.latencies, |l| l.predict_ms);
         metrics.insert(
             "received_hz".to_string(),
@@ -3575,6 +3704,8 @@ impl RuntimeInner {
             "active_cpu_threads": active_cpu_threads,
             "gpu_adapters": gpu_adapters,
             "default_model_id": crate::default_model::default_model_id(),
+            "model_file_exists": model_file_exists,
+            "default_model_download": default_model_download,
             "model": state.description,
             "source": state.source.as_ref().map(|h| h.to_identity_json()),
             "prediction_source": state.prediction_source.as_ref().map(|h| h.to_identity_json()),
@@ -3616,6 +3747,40 @@ impl RuntimeInner {
             },
         })
     }
+}
+
+fn model_path_exists(model_path: &str) -> bool {
+    let trimmed = model_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        return false;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+    {
+        path.with_extension("json").is_file()
+    } else {
+        true
+    }
+}
+
+fn is_default_model_path(model_path: &str) -> bool {
+    let path = Path::new(model_path.trim());
+    let file_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("pico_mouth50_lite_v2.onnx"));
+    let parent_ok = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("mouth50-lite-v2"));
+    file_ok && parent_ok
 }
 
 fn load_config_from_disk(
@@ -3792,6 +3957,18 @@ fn load_config_from_disk(
             config.mouth_mode = "curated".to_string();
         }
     }
+    if is_default_model_path(&config.model_path) && !model_path_exists(&config.model_path) {
+        if let Some(data_dir) = config_path.parent() {
+            let local_default = data_dir
+                .join("models")
+                .join("mouth50-lite-v2")
+                .join("pico_mouth50_lite_v2.onnx");
+            let local_str = local_default.to_string_lossy();
+            if model_path_exists(&local_str) {
+                config.model_path = local_str.into_owned();
+            }
+        }
+    }
     config.enabled = false;
     (config, preserved_extra, legacy_configuration)
 }
@@ -3860,6 +4037,7 @@ impl Runtime {
             None
         };
 
+        let init_model_exists = model_path_exists(&config.model_path);
         let state = RuntimeState {
             config,
             preserved_extra,
@@ -3898,6 +4076,7 @@ impl Runtime {
             udp_target: init_udp_target,
             output_session_id: unix_time_ns(),
             model_version: 0,
+            model_file_exists: init_model_exists,
             model_reset_pending: false,
             profile_reload: false,
             capture_context: None,
@@ -3952,6 +4131,9 @@ impl Runtime {
                 thread: None,
             }),
             training: TrainingRunner::new(),
+            starting: AtomicBool::new(false),
+            refreshing_model_exists: AtomicBool::new(false),
+            on_state_change: Mutex::new(None),
             window_visible: AtomicBool::new(true),
             last_preview_request_ns: AtomicI64::new(0),
             personal_collecting: AtomicBool::new(false),
@@ -4040,6 +4222,54 @@ impl Runtime {
         self.inner.state.lock().unwrap().running
     }
 
+    pub fn is_active_or_starting(&self) -> bool {
+        self.is_running()
+            || self.inner.starting.load(Ordering::Acquire)
+            || self.inner.training.is_running()
+    }
+
+    pub fn refresh_model_file_exists(&self) -> bool {
+        let model_path = self.inner.state.lock().unwrap().config.model_path.clone();
+        let exists = model_path_exists(&model_path);
+        let mut state = self.inner.state.lock().unwrap();
+        if state.config.model_path == model_path {
+            state.model_file_exists = exists;
+        }
+        exists
+    }
+
+    pub fn refresh_model_file_exists_async(&self) {
+        if self
+            .inner
+            .refreshing_model_exists
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("refresh-model-exists".to_string())
+            .spawn(move || {
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(&inner.refreshing_model_exists);
+                let model_path = inner.state.lock().unwrap().config.model_path.clone();
+                let exists = model_path_exists(&model_path);
+                let mut state = inner.state.lock().unwrap();
+                if state.config.model_path == model_path {
+                    state.model_file_exists = exists;
+                }
+            });
+    }
+
+    pub fn set_state_change_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.on_state_change.lock().unwrap() = Some(hook);
+    }
+
     pub fn is_connected(&self) -> bool {
         self.inner.state.lock().unwrap().connected
     }
@@ -4106,6 +4336,7 @@ impl Runtime {
         } else {
             None
         };
+        let checked_model_exists = model_path_exists(&updated_cfg.model_path);
 
         let (result_cfg, sync_psl, new_model_path, drop_cached_model) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -4133,9 +4364,13 @@ impl Runtime {
             if filter_changed {
                 state.held_face.clear();
             }
+            if !committed.output_enabled {
+                state.output_times.clear();
+            }
             let sync_psl = committed.enabled && state.running;
             let mp = committed.model_path.clone();
             state.config = committed.clone();
+            state.model_file_exists = checked_model_exists;
             state.udp_target = resolved_udp_target;
             (committed, sync_psl, mp, drop_cached_model)
         };
@@ -4161,6 +4396,7 @@ impl Runtime {
         if running {
             return Ok(existing_desc);
         }
+        self.refresh_model_file_exists();
         self.inner.personal.set_checkpoint(&config.model_path);
         let personal_head = self.inner.personal.profile().head;
         let checkpoint = if config.model_kind == "segmentation" {
@@ -4279,6 +4515,15 @@ impl Runtime {
         replay_path: Option<&str>,
         mut capture_only: bool,
     ) -> Result<Value, String> {
+        struct StartingGuard<'a>(&'a AtomicBool);
+        impl Drop for StartingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.inner.starting.store(true, Ordering::Release);
+        let _starting_guard = StartingGuard(&self.inner.starting);
+
         let actual_mode = if mode == "capture" {
             capture_only = true;
             "live"
@@ -4524,6 +4769,7 @@ impl Runtime {
         }
 
         self.inner.sync_psl_worker();
+        self.inner.notify_state_change();
         Ok(self.status())
     }
 
@@ -4835,6 +5081,7 @@ impl Runtime {
                 state.tongue.clear();
                 state.held_face.clear();
                 state.pacer.reset();
+                state.output_times.clear();
                 state.preview = None;
                 state.run_dir.clone()
             } else {
@@ -4844,6 +5091,7 @@ impl Runtime {
         self.inner
             .personal_collecting
             .store(false, Ordering::Relaxed);
+        self.inner.notify_state_change();
 
         if let Some(dir) = summary_dir {
             let summary = self.status();
@@ -5464,9 +5712,16 @@ mod tests {
         }
         assert!(got_merged, "Expected MFR1 UDP packet with merged stock JawOpen + model TongueOut");
 
-        // Hot-reload mouth_mode -> model_only must NOT stop tracking and must stop PSL worker!
-        let cfg_after = rt.configure(json!({"mouth_mode": "model_only"})).unwrap();
+        // Hot-reload mouth_mode -> model_only and output_enabled toggle must NOT stop tracking!
+        let cfg_after = rt
+            .configure(json!({"mouth_mode": "model_only", "output_enabled": false}))
+            .unwrap();
         assert!(cfg_after.enabled);
+        assert!(!cfg_after.output_enabled);
+        assert!(rt.is_running());
+        let cfg_reenabled = rt.configure(json!({"output_enabled": true})).unwrap();
+        assert!(cfg_reenabled.enabled);
+        assert!(cfg_reenabled.output_enabled);
         assert!(rt.is_running());
         wait_for(
             || {
@@ -6385,7 +6640,11 @@ mod tests {
         })
         .unwrap();
         wait_for(
-            || rt.status()["replay"]["finished"] == true,
+            || {
+                let st = rt.status();
+                st["replay"]["finished"] == true
+                    && st["metrics"]["inferred"].as_u64().unwrap_or(0) >= 1
+            },
             Duration::from_secs(5),
         );
         // Normal default runs (record_input=false) must not create run_dir/frames.jsonl/clock.jsonl.
@@ -6510,5 +6769,226 @@ mod tests {
              prep_alloc={prep_alloc_us:.1}us, prep_reuse={prep_reuse_us:.1}us"
         );
         assert!(interp_us < decode_us);
+    }
+
+    #[test]
+    fn live_stream_reconnects_after_clean_remote_ptj_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let payload = make_test_jpeg(80);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let jpeg_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jpeg_conns_srv = Arc::clone(&jpeg_connections);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let payload = payload.clone();
+                        let stop_conn = Arc::clone(&stop_srv);
+                        let conns = Arc::clone(&jpeg_conns_srv);
+                        thread::spawn(move || {
+                            let mut cmd = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while !cmd.ends_with(b"\n") {
+                                match stream.read(&mut byte) {
+                                    Ok(1) => cmd.push(byte[0]),
+                                    _ => return,
+                                }
+                            }
+                            if cmd == b"PING\n" {
+                                let a = wire::monotonic_ns().max(0) as u64;
+                                let b = wire::monotonic_ns().max(0) as u64;
+                                let mut resp = [0u8; 16];
+                                resp[0..8].copy_from_slice(&a.to_le_bytes());
+                                resp[8..16].copy_from_slice(&b.to_le_bytes());
+                                let _ = stream.write_all(&resp);
+                            } else if cmd == b"CONTEXT\n" {
+                                let ctx = CaptureContext {
+                                    capture_session_id: 9001,
+                                    service_generation: 1,
+                                };
+                                if let Ok(packed) = ctx.pack() {
+                                    let _ = stream.write_all(&packed);
+                                }
+                            } else if cmd == b"JPEG\n" {
+                                let conn_idx = conns.fetch_add(1, Ordering::SeqCst);
+                                if conn_idx == 0 {
+                                    // First connection: send 2 frames, then clean PTJ_END.
+                                    for seq in 1..=2u64 {
+                                        let hdr =
+                                            make_header(seq, 9001, JPEG, payload.len() as u32);
+                                        let _ = stream.write_all(&hdr.pack());
+                                        let _ = stream.write_all(&payload);
+                                    }
+                                    let end_hdr = make_header(3, 9001, END, 0);
+                                    let _ = stream.write_all(&end_hdr.pack());
+                                } else {
+                                    // Reconnected stream: send frames continuously until stopped.
+                                    let mut seq = 10u64;
+                                    while !stop_conn.load(Ordering::Relaxed) {
+                                        seq += 1;
+                                        let hdr =
+                                            make_header(seq, 9001, JPEG, payload.len() as u32);
+                                        if stream.write_all(&hdr.pack()).is_err()
+                                            || stream.write_all(&payload).is_err()
+                                        {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(15));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::with_options(
+            dir.path().join("config.json"),
+            Some(Arc::new(move |_| {
+                Ok(Box::new(FakeFaceModel::new([0.25f32; 50], (1u64 << 50) - 1)))
+            })),
+            None,
+            false,
+        );
+        rt.configure(json!({
+            "headset_host": "127.0.0.1",
+            "headset_port": port,
+            "model_path": "fake.onnx",
+            "mouth_mode": "model_only",
+            "output_enabled": false,
+        }))
+        .unwrap();
+        rt.start(StartRequest {
+            mode: Some("live".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        wait_for(
+            || {
+                jpeg_connections.load(Ordering::SeqCst) >= 2
+                    && rt.status()["connected"] == true
+                    && rt.status()["running"] == true
+            },
+            Duration::from_secs(5),
+        );
+        assert!(rt.is_running());
+        assert_eq!(rt.status()["connected"], true);
+
+        stop.store(true, Ordering::Relaxed);
+        rt.stop(false).unwrap();
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn hot_output_enabled_toggle_controls_udp_and_resets_output_fps() {
+        let server = FakeHeadsetServer::start(7777, 1, None);
+        let udp_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_rx
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let udp_port = udp_rx.local_addr().unwrap().port();
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::with_options(
+            dir.path().join("config.json"),
+            Some(Arc::new(move |_| {
+                Ok(Box::new(FakeFaceModel::new([0.25f32; 50], (1u64 << 50) - 1)))
+            })),
+            None,
+            false,
+        );
+        rt.configure(json!({
+            "headset_host": "127.0.0.1",
+            "headset_port": server.port,
+            "model_path": "fake.onnx",
+            "mouth_mode": "model_only",
+            "inference_fps": 30,
+            "output_enabled": true,
+            "output_host": "127.0.0.1",
+            "output_port": udp_port,
+        }))
+        .unwrap();
+        rt.start(StartRequest {
+            mode: Some("live".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut buf = [0u8; 512];
+        wait_for(|| { let mut b = [0u8; 512]; udp_rx.recv(&mut b).is_ok() }, Duration::from_secs(5));
+        wait_for(
+            || rt.status()["metrics"]["output_fps"].as_f64().unwrap_or(0.0) > 1.0,
+            Duration::from_secs(3),
+        );
+
+        // Hot-toggle output_enabled off without stopping tracking.
+        rt.configure(json!({ "output_enabled": false })).unwrap();
+        assert!(rt.is_running());
+        assert_eq!(rt.status()["metrics"]["output_fps"].as_f64().unwrap(), 0.0);
+
+        // Drain any already-queued packets, then verify held/inferred frames keep output_fps == 0.
+        while udp_rx.recv(&mut buf).is_ok() {}
+        thread::sleep(Duration::from_millis(120));
+        assert!(udp_rx.recv(&mut buf).is_err());
+        assert_eq!(rt.status()["metrics"]["output_fps"].as_f64().unwrap(), 0.0);
+
+        // Hot-toggle back on and verify UDP packets resume without restarting.
+        rt.configure(json!({ "output_enabled": true })).unwrap();
+        assert!(rt.is_running());
+        wait_for(|| { let mut b = [0u8; 512]; udp_rx.recv(&mut b).is_ok() }, Duration::from_secs(3));
+
+        rt.stop(false).unwrap();
+    }
+
+    #[test]
+    fn portable_path_repair_rebases_only_default_model_and_preserves_custom_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_dir = dir.path().join("models").join("mouth50-lite-v2");
+        fs::create_dir_all(&default_dir).unwrap();
+        let default_onnx = default_dir.join("pico_mouth50_lite_v2.onnx");
+        fs::write(&default_onnx, b"onnx").unwrap();
+        fs::write(default_onnx.with_extension("json"), b"{}").unwrap();
+
+        // 1. Moved default model path IS rebased to local data_dir default.
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string(&json!({
+                "model_kind": "face50",
+                "model_path": r"Z:\old-usb\user-data\models\mouth50-lite-v2\pico_mouth50_lite_v2.onnx"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (rebased, _, _) = load_config_from_disk(&cfg_path);
+        assert_eq!(rebased.model_path, default_onnx.to_string_lossy());
+
+        // 2. Missing custom model path is preserved intact (never silently overwritten).
+        let custom_missing = r"Z:\offline-nas\my_custom_model.onnx";
+        fs::write(
+            &cfg_path,
+            serde_json::to_string(&json!({
+                "model_kind": "face50",
+                "model_path": custom_missing
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (preserved, _, _) = load_config_from_disk(&cfg_path);
+        assert_eq!(preserved.model_path, custom_missing);
     }
 }

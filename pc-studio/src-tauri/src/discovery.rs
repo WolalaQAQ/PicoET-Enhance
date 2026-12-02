@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub const DISCOVER_MSG: &[u8] = b"PICO_MOUTH_DISCOVER_V1\n";
@@ -115,18 +115,30 @@ fn parse_catalog(data: &[u8]) -> Option<CameraCatalog> {
     Some(value)
 }
 
-fn local_ipv4_interfaces() -> Vec<Ipv4Addr> {
-    let mut found: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+fn local_ipv4_interfaces() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
+    let mut found: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|iface| match iface.addr.ip() {
-            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_unspecified() => {
+                let bcast = v4.broadcast.or_else(|| {
+                    let ip_u = u32::from(v4.ip);
+                    let mask_u = u32::from(v4.netmask);
+                    if mask_u != 0 && mask_u != u32::MAX {
+                        Some(Ipv4Addr::from(ip_u | !mask_u))
+                    } else {
+                        None
+                    }
+                });
+                let directed = bcast.filter(|b| !b.is_unspecified() && *b != Ipv4Addr::BROADCAST);
+                Some((v4.ip, directed))
+            }
             _ => None,
         })
         .collect();
-    found.sort();
-    found.dedup();
-    found.push(Ipv4Addr::UNSPECIFIED);
+    found.sort_by_key(|(ip, b)| (*ip, *b));
+    found.dedup_by_key(|(ip, _)| *ip);
+    found.push((Ipv4Addr::UNSPECIFIED, None));
     found
 }
 
@@ -303,28 +315,23 @@ pub fn discover_sources(
     timeout: Duration,
     explicit_targets: Option<Vec<(String, u16)>>,
 ) -> DiscoveryResult {
-    let interfaces = if explicit_targets.is_some() {
-        vec![Ipv4Addr::UNSPECIFIED]
+    let interfaces: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = if explicit_targets.is_some() {
+        vec![(Ipv4Addr::UNSPECIFIED, None)]
     } else {
         local_ipv4_interfaces()
     };
 
-    let targets: Vec<SocketAddr> = match explicit_targets {
-        Some(list) => list
-            .into_iter()
+    let explicit_target_addrs: Option<Vec<SocketAddr>> = explicit_targets.map(|list| {
+        list.into_iter()
             .filter_map(|(h, p)| {
                 use std::net::ToSocketAddrs;
                 (h.as_str(), p).to_socket_addrs().ok()?.find(|a| a.is_ipv4())
             })
-            .collect(),
-        None => vec![
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT)),
-            SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DEFAULT_PORT)),
-        ],
-    };
+            .collect()
+    });
 
     let mut sockets: Vec<UdpSocket> = Vec::new();
-    for iface in interfaces {
+    for (iface, directed_bcast) in interfaces {
         let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
             continue;
         };
@@ -339,8 +346,21 @@ pub fn discover_sources(
         }
         let udp: UdpSocket = sock.into();
         let _ = udp.set_nonblocking(true);
+        let mut iface_targets: Vec<SocketAddr> = match &explicit_target_addrs {
+            Some(list) => list.clone(),
+            None => {
+                let mut t = Vec::with_capacity(3);
+                if let Some(bcast) = directed_bcast {
+                    t.push(SocketAddr::V4(SocketAddrV4::new(bcast, DEFAULT_PORT)));
+                }
+                t.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT)));
+                t.push(SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DEFAULT_PORT)));
+                t
+            }
+        };
+        iface_targets.dedup();
         let mut sent = 0usize;
-        for target in &targets {
+        for target in &iface_targets {
             if udp.send_to(DISCOVER_MSG, target).is_ok() {
                 let _ = udp.send_to(CAMERA_DISCOVER_MSG, target);
                 sent += 1;
@@ -406,10 +426,23 @@ pub fn discover_sources(
         }
     }
 
-    let mut verified_catalogs: HashMap<(String, u16), CameraCatalog> = HashMap::new();
-    for ((host, port), advertised) in catalogs {
-        if let Some(fetched) = fetch_http_cameras_catalog(&host, port, Duration::from_secs(1)) {
-            if fetched == advertised {
+    let verified_catalogs: HashMap<(String, u16), CameraCatalog> = std::thread::scope(|scope| {
+        let handles: Vec<_> = catalogs
+            .into_iter()
+            .map(|((host, port), advertised)| {
+                scope.spawn(move || {
+                    let fetched = fetch_http_cameras_catalog(&host, port, Duration::from_secs(1))?;
+                    if fetched == advertised {
+                        Some((host, advertised))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        let mut map = HashMap::new();
+        for h in handles {
+            if let Ok(Some((host, advertised))) = h.join() {
                 let mouth_port = advertised.streams[0].port;
                 let key = (host, mouth_port);
                 candidates.insert(
@@ -419,45 +452,53 @@ pub fn discover_sources(
                         service_generation: advertised.service_generation,
                     },
                 );
-                verified_catalogs.insert(key, advertised);
+                map.insert(key, advertised);
             }
         }
-    }
+        map
+    });
 
-    let mut devices = Vec::new();
-    for ((host, port), advertised) in candidates {
-        let Ok(mut sock) = connect_cancellable(&host, port, Duration::from_secs(1), None) else {
-            continue;
-        };
-        let Ok(verified) = read_capture_context(&mut sock, Duration::from_secs(1), None) else {
-            continue;
-        };
-        if verified != advertised {
-            continue;
-        }
-        let mut device = DiscoveredDevice {
-            host: host.clone(),
-            port,
-            name: "PICO Mouth".to_string(),
-            session_id: verified.capture_session_id.to_string(),
-            service_generation: verified.service_generation.to_string(),
-            streams: None,
-        };
-        if let Some(cat) = verified_catalogs.get(&(host.clone(), port)) {
-            device.name = "PICO Cameras".to_string();
-            device.streams = Some(
-                cat.streams
-                    .iter()
-                    .map(|s| {
-                        let mut cloned = s.clone();
-                        cloned.url = Some(format!("http://{host}:{}{}", s.port, s.path));
-                        cloned
-                    })
-                    .collect(),
-            );
-        }
-        devices.push(device);
-    }
+    let mut devices: Vec<DiscoveredDevice> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .into_iter()
+            .map(|((host, port), advertised)| {
+                let cat_opt = verified_catalogs.get(&(host.clone(), port)).cloned();
+                scope.spawn(move || {
+                    let mut sock = connect_cancellable(&host, port, Duration::from_secs(1), None).ok()?;
+                    let verified = read_capture_context(&mut sock, Duration::from_secs(1), None).ok()?;
+                    if verified != advertised {
+                        return None;
+                    }
+                    let mut device = DiscoveredDevice {
+                        host: host.clone(),
+                        port,
+                        name: "PICO Mouth".to_string(),
+                        session_id: verified.capture_session_id.to_string(),
+                        service_generation: verified.service_generation.to_string(),
+                        streams: None,
+                    };
+                    if let Some(cat) = cat_opt {
+                        device.name = "PICO Cameras".to_string();
+                        device.streams = Some(
+                            cat.streams
+                                .into_iter()
+                                .map(|mut s| {
+                                    s.url = Some(format!("http://{host}:{}{}", s.port, s.path));
+                                    s
+                                })
+                                .collect(),
+                        );
+                    }
+                    Some(device)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    devices.sort_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
 
     DiscoveryResult { devices }
 }

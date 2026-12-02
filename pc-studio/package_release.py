@@ -29,6 +29,19 @@ DEFAULT_ORT_NUPKG_ENTRIES = (
     ('ThirdPartyNotices.txt', 'ONNXRUNTIME-THIRD-PARTY-NOTICES.txt'),
 )
 
+DEFAULT_DML_NUPKG_VERSION = '1.15.4'
+DEFAULT_DML_NUPKG_URL = (
+    'https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/'
+    f'{DEFAULT_DML_NUPKG_VERSION}/'
+    f'microsoft.ai.directml.{DEFAULT_DML_NUPKG_VERSION}.nupkg'
+)
+DEFAULT_DML_NUPKG_SHA256 = '4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9'
+DEFAULT_DML_NUPKG_ENTRIES = (
+    ('bin/x64-win/DirectML.dll', 'DirectML.dll'),
+    ('LICENSE.txt', 'DIRECTML-LICENSE.txt'),
+    ('ThirdPartyNotices.txt', 'DIRECTML-THIRD-PARTY-NOTICES.txt'),
+)
+
 REPO_DOCS = (
     'LICENSE',
     'THIRD_PARTY_NOTICES.md',
@@ -215,13 +228,9 @@ def collect_ort_dlls(ort_dll=None, ort_dir=None):
     return []
 
 
-def fetch_default_ort_directml(extract_dir, cache_dir=None):
-    """Download (or reuse cached), SHA-256 verify, and extract official ORT DirectML DLLs."""
-    cache_root = Path(cache_dir) if cache_dir is not None else (Path(tempfile.gettempdir()) / 'picoet-ort-cache')
-    cache_root.mkdir(parents=True, exist_ok=True)
-    nupkg_path = cache_root / f'microsoft.ml.onnxruntime.directml.{DEFAULT_ORT_NUPKG_VERSION}.nupkg'
-
-    if not nupkg_path.is_file() or sha256_file(nupkg_path) != DEFAULT_ORT_NUPKG_SHA256:
+def _download_verified_nupkg(cache_root, filename, url, expected_sha256, label, timeout=180):
+    nupkg_path = cache_root / filename
+    if not nupkg_path.is_file() or sha256_file(nupkg_path) != expected_sha256:
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -231,33 +240,70 @@ def fetch_default_ort_directml(extract_dir, cache_dir=None):
                 delete=False,
             ) as out:
                 tmp_path = Path(out.name)
-                with urllib.request.urlopen(DEFAULT_ORT_NUPKG_URL, timeout=60) as resp:
+                with urllib.request.urlopen(url, timeout=timeout) as resp:
                     shutil.copyfileobj(resp, out)
             actual = sha256_file(tmp_path)
-            if actual != DEFAULT_ORT_NUPKG_SHA256:
+            if actual != expected_sha256:
                 raise RuntimeError(
-                    f'ONNX Runtime DirectML {DEFAULT_ORT_NUPKG_VERSION} SHA-256 mismatch: '
-                    f'expected {DEFAULT_ORT_NUPKG_SHA256}, got {actual}'
+                    f'{label} SHA-256 mismatch: expected {expected_sha256}, got {actual}'
                 )
             os.replace(tmp_path, nupkg_path)
         except Exception:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+    return nupkg_path
 
-    extract_root = Path(extract_dir)
-    extract_root.mkdir(parents=True, exist_ok=True)
+
+def _extract_nupkg_entries(nupkg_path, extract_root, entries, label):
     extracted = []
     with zipfile.ZipFile(nupkg_path, 'r') as zf:
-        for member, dest_name in DEFAULT_ORT_NUPKG_ENTRIES:
-            if member not in zf.namelist():
-                raise FileNotFoundError(
-                    f'Missing {member!r} inside Microsoft.ML.OnnxRuntime.DirectML {DEFAULT_ORT_NUPKG_VERSION}'
-                )
+        names = set(zf.namelist())
+        for member, dest_name in entries:
+            if member not in names:
+                raise FileNotFoundError(f'Missing {member!r} inside {label}')
             dest_path = extract_root / dest_name
             with zf.open(member, 'r') as src, open(dest_path, 'wb') as dst:
                 shutil.copyfileobj(src, dst)
             extracted.append((dest_path, dest_name))
+    return extracted
+
+
+def fetch_default_ort_directml(extract_dir, cache_dir=None):
+    """Download (or reuse cached), SHA-256 verify, and extract official ORT + DirectML DLLs."""
+    cache_root = Path(cache_dir) if cache_dir is not None else (Path(tempfile.gettempdir()) / 'picoet-ort-cache')
+    cache_root.mkdir(parents=True, exist_ok=True)
+    ort_nupkg = _download_verified_nupkg(
+        cache_root,
+        f'microsoft.ml.onnxruntime.directml.{DEFAULT_ORT_NUPKG_VERSION}.nupkg',
+        DEFAULT_ORT_NUPKG_URL,
+        DEFAULT_ORT_NUPKG_SHA256,
+        f'ONNX Runtime DirectML {DEFAULT_ORT_NUPKG_VERSION}',
+    )
+    dml_nupkg = _download_verified_nupkg(
+        cache_root,
+        f'microsoft.ai.directml.{DEFAULT_DML_NUPKG_VERSION}.nupkg',
+        DEFAULT_DML_NUPKG_URL,
+        DEFAULT_DML_NUPKG_SHA256,
+        f'Microsoft.AI.DirectML {DEFAULT_DML_NUPKG_VERSION}',
+    )
+
+    extract_root = Path(extract_dir)
+    extract_root.mkdir(parents=True, exist_ok=True)
+    extracted = _extract_nupkg_entries(
+        ort_nupkg,
+        extract_root,
+        DEFAULT_ORT_NUPKG_ENTRIES,
+        f'Microsoft.ML.OnnxRuntime.DirectML {DEFAULT_ORT_NUPKG_VERSION}',
+    )
+    extracted.extend(
+        _extract_nupkg_entries(
+            dml_nupkg,
+            extract_root,
+            DEFAULT_DML_NUPKG_ENTRIES,
+            f'Microsoft.AI.DirectML {DEFAULT_DML_NUPKG_VERSION}',
+        )
+    )
     return extracted
 
 
@@ -362,11 +408,12 @@ def build_packages(
         portable_zip = out_dir / f'picoet-pc-studio-v{version}.zip'
         if portable_zip.exists():
             portable_zip.unlink()
+        zip_root = 'PicoET-PC-Studio'
         with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
             for file_path in sorted(bundle_dir.rglob('*')):
                 if file_path.is_file():
-                    zf.write(file_path, file_path.relative_to(bundle_dir).as_posix())
-            zf.writestr('user-data/.portable', '')
+                    zf.write(file_path, f'{zip_root}/{file_path.relative_to(bundle_dir).as_posix()}')
+            zf.writestr(f'{zip_root}/user-data/.portable', '')
         portable_sha, _ = write_sha256(portable_zip)
 
         result = {

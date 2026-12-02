@@ -33,7 +33,9 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
@@ -157,13 +159,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 #[cfg(not(test))]
 struct TrayMenuItems {
     show: MenuItem<tauri::Wry>,
+    stop_tracking: MenuItem<tauri::Wry>,
     stop_relay: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
+    tracking_enabled: bool,
+    relay_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrayLabels {
     show: &'static str,
+    stop_tracking: &'static str,
     stop_relay: &'static str,
     quit: &'static str,
 }
@@ -173,12 +179,14 @@ impl TrayLabels {
         if language.trim().to_ascii_lowercase().starts_with("zh") {
             Self {
                 show: "显示主窗口",
+                stop_tracking: "停止嘴部追踪",
                 stop_relay: "停止眼追转发",
                 quit: "退出 PicoET PC Studio",
             }
         } else {
             Self {
                 show: "Show Window",
+                stop_tracking: "Stop Tracking",
                 stop_relay: "Stop Eye Relay",
                 quit: "Quit PicoET PC Studio",
             }
@@ -215,6 +223,14 @@ impl Drop for AtomicFlagReset<'_> {
     }
 }
 
+struct AtomicDecReset<'a>(&'a AtomicUsize);
+
+impl Drop for AtomicDecReset<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 struct SyncHandles {
@@ -233,8 +249,15 @@ pub struct AppState {
     runtime_control: Mutex<()>,
     exiting: AtomicBool,
     allow_exit: AtomicBool,
+    tracking_stopping: AtomicBool,
     relay_stopping: AtomicBool,
+    active_downloads: AtomicUsize,
+    active_relay_starts: AtomicUsize,
     model_dialog_open: AtomicBool,
+    #[cfg(not(test))]
+    app_handle: Mutex<Option<AppHandle>>,
+    #[cfg(not(test))]
+    last_tray_flags: AtomicU8,
     #[cfg(not(test))]
     tray_items: Mutex<Option<TrayMenuItems>>,
     _sync_handles: Mutex<Option<SyncHandles>>,
@@ -304,8 +327,15 @@ impl AppState {
             runtime_control: Mutex::new(()),
             exiting: AtomicBool::new(false),
             allow_exit: AtomicBool::new(false),
+            tracking_stopping: AtomicBool::new(false),
             relay_stopping: AtomicBool::new(false),
+            active_downloads: AtomicUsize::new(0),
+            active_relay_starts: AtomicUsize::new(0),
             model_dialog_open: AtomicBool::new(false),
+            #[cfg(not(test))]
+            app_handle: Mutex::new(None),
+            #[cfg(not(test))]
+            last_tray_flags: AtomicU8::new(u8::MAX),
             #[cfg(not(test))]
             tray_items: Mutex::new(None),
             _sync_handles: Mutex::new(None),
@@ -316,7 +346,73 @@ impl AppState {
         self.capture.is_sealed_c()
     }
 
+    fn has_background_work_unlocked(&self) -> bool {
+        self.runtime.is_active_or_starting()
+            || self.capture.is_active()
+            || self.relay.is_active_or_starting()
+            || self.active_downloads.load(Ordering::Acquire) > 0
+            || self.active_relay_starts.load(Ordering::Acquire) > 0
+    }
+
+    fn try_claim_idle_shutdown(&self) -> bool {
+        let Ok(_guard) = self.runtime_control.try_lock() else {
+            return false;
+        };
+        if self.has_background_work_unlocked() {
+            return false;
+        }
+        !self.exiting.swap(true, Ordering::SeqCst)
+    }
+
+    #[cfg(not(test))]
+    fn compute_tray_flags(&self) -> (bool, bool, u8) {
+        let tracking_can_stop = (self.runtime.is_running() || self.capture.is_active())
+            && !self.tracking_stopping.load(Ordering::SeqCst);
+        let relay_can_stop = self.relay.is_active_or_starting()
+            && !self.relay_stopping.load(Ordering::SeqCst);
+        let bits = (tracking_can_stop as u8) | ((relay_can_stop as u8) << 1);
+        (tracking_can_stop, relay_can_stop, bits)
+    }
+
+    fn sync_tray_enabled(&self) {
+        #[cfg(not(test))]
+        {
+            let (_, _, bits) = self.compute_tray_flags();
+            if self.last_tray_flags.swap(bits, Ordering::AcqRel) == bits {
+                return;
+            }
+            let handle = self
+                .app_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(app) = handle {
+                let app_for_ui = app.clone();
+                // Always mutate Win32 tray menu items asynchronously on the UI thread without
+                // holding any application lock across Tauri's synchronous main-thread dispatch.
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(state) = app_for_ui.try_state::<Arc<AppState>>() {
+                        let (tracking_can_stop, relay_can_stop, _) = state.compute_tray_flags();
+                        if let Ok(mut guard) = state.tray_items.lock() {
+                            if let Some(items) = guard.as_mut() {
+                                if items.tracking_enabled != tracking_can_stop {
+                                    let _ = items.stop_tracking.set_enabled(tracking_can_stop);
+                                    items.tracking_enabled = tracking_can_stop;
+                                }
+                                if items.relay_enabled != relay_can_stop {
+                                    let _ = items.stop_relay.set_enabled(relay_can_stop);
+                                    items.relay_enabled = relay_can_stop;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     fn combined_status(&self) -> Value {
+        self.sync_tray_enabled();
         let mut status = self.capture.status();
         if let Some(obj) = status.as_object_mut() {
             obj.insert("cymple_relay".to_string(), self.relay.status());
@@ -613,10 +709,24 @@ impl AppState {
         let body = Value::Object(rest);
         match action.as_str() {
             "start" => {
+                {
+                    let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
+                    self.check_not_exiting()?;
+                    self.check_not_sealed_c("This workbench is only for sealed C capture")?;
+                    self.check_capture_not_active()?;
+                    self.active_relay_starts.fetch_add(1, Ordering::SeqCst);
+                }
+                let _relay_start_guard = AtomicDecReset(&self.active_relay_starts);
                 let fallback_host = self.runtime.current_headset_host();
-                self.relay.start(body, &fallback_host)
+                let res = self.relay.start(body, &fallback_host);
+                self.sync_tray_enabled();
+                res
             }
-            "stop" => Ok(self.relay.stop()),
+            "stop" => {
+                let res = self.relay.stop();
+                self.sync_tray_enabled();
+                Ok(res)
+            }
             "configure" => self.relay.configure(body),
             _ => Err("Unknown Cymple relay action".to_string()),
         }
@@ -939,7 +1049,7 @@ pub fn stop_running_instance() -> i32 {
     let mut timed_out = false;
     #[cfg(windows)]
     {
-        if signal_and_wait_named_instance(STOP_EVENT_NAME, INSTANCE_MUTEX_NAME, 7000)
+        if signal_and_wait_named_instance(STOP_EVENT_NAME, INSTANCE_MUTEX_NAME, 12000)
             == NamedStopStatus::TimedOut
         {
             timed_out = true;
@@ -1013,14 +1123,19 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn finish_claimed_shutdown(app: &AppHandle) {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    state.shutdown_all();
+    state.allow_exit.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
 fn initiate_shutdown(app: &AppHandle) {
     let state = app.state::<Arc<AppState>>().inner().clone();
     if state.exiting.swap(true, Ordering::SeqCst) {
         return;
     }
-    state.shutdown_all();
-    state.allow_exit.store(true, Ordering::SeqCst);
-    app.exit(0);
+    finish_claimed_shutdown(app);
 }
 
 fn validate_external_url(url: &str) -> Result<String, String> {
@@ -1304,19 +1419,38 @@ async fn download_default(
     mirror: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
-    state.check_not_sealed_c("Unavailable during sealed capture")?;
     if !accepted {
         return Err("Accept the DINOv3 License first".into());
     }
-    let root = state
-        .runtime
-        .config_path()
-        .parent()
-        .ok_or("Missing data directory")?
-        .to_owned();
-    tauri::async_runtime::spawn_blocking(move || default_model::download(&root, &mirror))
-        .await
-        .map_err(|e| e.to_string())?
+    let state_arc = Arc::clone(state.inner());
+    let root = {
+        let _guard = state_arc
+            .runtime_control
+            .lock()
+            .map_err(|e| e.to_string())?;
+        state_arc.check_not_exiting()?;
+        state_arc.check_not_sealed_c("Unavailable during sealed capture")?;
+        state_arc.check_capture_not_active()?;
+        let root = state_arc
+            .runtime
+            .config_path()
+            .parent()
+            .ok_or("Missing data directory")?
+            .to_owned();
+        state_arc.active_downloads.fetch_add(1, Ordering::SeqCst);
+        root
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _dl_reset = AtomicDecReset(&state_arc.active_downloads);
+        let res = default_model::download(&root, &mirror);
+        if res.is_ok() {
+            state_arc.runtime.refresh_model_file_exists();
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(result)
 }
 #[tauri::command]
 async fn select_model(
@@ -1450,23 +1584,33 @@ async fn stop_runtime(state: State<'_, Arc<AppState>>) -> Result<Value, String> 
 }
 
 #[tauri::command]
-fn set_tray_language(language: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+fn set_tray_language(
+    language: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     let labels = TrayLabels::for_language(&language);
     #[cfg(not(test))]
     {
-        let guard = state.tray_items.lock().map_err(|e| e.to_string())?;
-        if let Some(items) = guard.as_ref() {
-            items.show.set_text(labels.show).map_err(|e| e.to_string())?;
-            items
-                .stop_relay
-                .set_text(labels.stop_relay)
-                .map_err(|e| e.to_string())?;
-            items.quit.set_text(labels.quit).map_err(|e| e.to_string())?;
-        }
+        let _ = state;
+        let app_for_ui = app.clone();
+        app.run_on_main_thread(move || {
+            if let Some(st) = app_for_ui.try_state::<Arc<AppState>>() {
+                if let Ok(guard) = st.tray_items.lock() {
+                    if let Some(items) = guard.as_ref() {
+                        let _ = items.show.set_text(labels.show);
+                        let _ = items.stop_tracking.set_text(labels.stop_tracking);
+                        let _ = items.stop_relay.set_text(labels.stop_relay);
+                        let _ = items.quit.set_text(labels.quit);
+                    }
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(test)]
     {
-        let _ = (labels, state);
+        let _ = (labels, app, state);
     }
     Ok(())
 }
@@ -1492,17 +1636,22 @@ fn quit_app(app: AppHandle) -> Value {
 fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     let labels = TrayLabels::for_language(default_tray_language());
     let show = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
-    let stop_relay = MenuItem::with_id(app, "stop_relay", labels.stop_relay, true, None::<&str>)?;
+    let stop_tracking =
+        MenuItem::with_id(app, "stop_tracking", labels.stop_tracking, false, None::<&str>)?;
+    let stop_relay = MenuItem::with_id(app, "stop_relay", labels.stop_relay, false, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &stop_relay, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &stop_tracking, &stop_relay, &separator, &quit])?;
 
     #[cfg(not(test))]
     if let Ok(mut guard) = state.tray_items.lock() {
         *guard = Some(TrayMenuItems {
             show,
+            stop_tracking,
             stop_relay,
             quit,
+            tracking_enabled: false,
+            relay_enabled: false,
         });
     }
     #[cfg(test)]
@@ -1516,14 +1665,33 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
+            "stop_tracking" => {
+                let state = app.state::<Arc<AppState>>().inner().clone();
+                if !state.tracking_stopping.swap(true, Ordering::SeqCst) {
+                    state.sync_tray_enabled();
+                    let _ = std::thread::Builder::new()
+                        .name("tray-stop-tracking".to_string())
+                        .spawn(move || {
+                            {
+                                let _reset = AtomicFlagReset(&state.tracking_stopping);
+                                let _ = state.handle_stop_runtime();
+                            }
+                            state.sync_tray_enabled();
+                        });
+                }
+            }
             "stop_relay" => {
                 let state = app.state::<Arc<AppState>>().inner().clone();
                 if !state.relay_stopping.swap(true, Ordering::SeqCst) {
+                    state.sync_tray_enabled();
                     let _ = std::thread::Builder::new()
                         .name("tray-stop-relay".to_string())
                         .spawn(move || {
-                            let _reset = AtomicFlagReset(&state.relay_stopping);
-                            let _ = state.relay.stop();
+                            {
+                                let _reset = AtomicFlagReset(&state.relay_stopping);
+                                let _ = state.relay.stop();
+                            }
+                            state.sync_tray_enabled();
                         });
                 }
             }
@@ -1585,22 +1753,49 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
             let state = Arc::new(
                 AppState::from_options(opts).map_err(std::io::Error::other)?,
             );
+            #[cfg(not(test))]
+            if let Ok(mut guard) = state.app_handle.lock() {
+                *guard = Some(app.handle().clone());
+            }
+            {
+                let state_for_hook = Arc::clone(&state);
+                state.runtime.set_state_change_hook(Arc::new(move || {
+                    state_for_hook.sync_tray_enabled();
+                }));
+            }
             app.manage(state.clone());
             let handle = app.handle();
             setup_instance_sync(handle, &state);
             setup_tray(handle, &state)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::Focused(true) => {
+                if let Some(state) = window.try_state::<Arc<AppState>>() {
+                    state.sync_tray_enabled();
+                    state.runtime.refresh_model_file_exists_async();
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.try_state::<Arc<AppState>>() {
                     if !state.allow_exit.load(Ordering::SeqCst) {
                         api.prevent_close();
-                        state.runtime.set_window_visible(false);
-                        let _ = window.hide();
+                        if state.exiting.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if state.try_claim_idle_shutdown() {
+                            let app_handle = window.app_handle().clone();
+                            std::thread::spawn(move || {
+                                finish_claimed_shutdown(&app_handle);
+                            });
+                        } else {
+                            state.runtime.set_window_visible(false);
+                            let _ = window.hide();
+                        }
                     }
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             feature_head,
@@ -1637,6 +1832,26 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
         Err(err) => {
             attach_parent_console_if_needed();
             eprintln!("Error: failed to start PicoET PC Studio: {err}");
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Console::GetConsoleWindow;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                if unsafe { GetConsoleWindow() }.is_null() {
+                    let msg = format!(
+                        "PicoET PC Studio failed to start:\n\n{err}\n\nIf WebView2 Runtime is missing, install it from:\nhttps://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+                    );
+                    let title = to_wide_null("PicoET PC Studio");
+                    let body = to_wide_null(&msg);
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            body.as_ptr(),
+                            title.as_ptr(),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
             std::process::exit(2);
         }
     };
@@ -2165,5 +2380,41 @@ mod tests {
             strip_win_verbatim_prefix(Path::new(r"\\?\UNC\fileserver\share\face50.onnx")),
             r"\\fileserver\share\face50.onnx"
         );
+    }
+
+    #[test]
+    fn try_claim_idle_shutdown_respects_active_control_lock_and_exiting_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::from_options(StudioLaunchOptions {
+            config: Some(dir.path().join("config.json")),
+            device: "auto".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // While runtime_control is locked (e.g. a start/training/recording operation in flight),
+        // close must hide to tray rather than claiming shutdown.
+        {
+            let _lock = state.runtime_control.lock().unwrap();
+            assert!(!state.try_claim_idle_shutdown());
+            assert!(!state.exiting.load(Ordering::SeqCst));
+        }
+
+        // Overlapping active downloads or relay starts must block idle shutdown until all finish.
+        state.active_downloads.fetch_add(2, Ordering::SeqCst);
+        assert!(!state.try_claim_idle_shutdown());
+        state.active_downloads.fetch_sub(1, Ordering::SeqCst);
+        assert!(!state.try_claim_idle_shutdown());
+        state.active_downloads.fetch_sub(1, Ordering::SeqCst);
+
+        state.active_relay_starts.fetch_add(1, Ordering::SeqCst);
+        assert!(!state.try_claim_idle_shutdown());
+        state.active_relay_starts.fetch_sub(1, Ordering::SeqCst);
+
+        // When truly idle, shutdown is claimed once and blocks subsequent claims / starts.
+        assert!(state.try_claim_idle_shutdown());
+        assert!(state.exiting.load(Ordering::SeqCst));
+        assert!(!state.try_claim_idle_shutdown());
+        assert!(state.check_not_exiting().is_err());
     }
 }

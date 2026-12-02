@@ -226,7 +226,9 @@ const LABELS = {title: "title", "host-label": "host", "model-label": "model", "m
   "preset-model-title": "presetModelTitle", "preset-model-desc": "presetModelDesc",
   "hybrid-channels-title": "hybridChannelsTitle", "hybrid-channels-help": "hybridChannelsHelp",
   "filter-all": "filterAll", "filter-stock": "filterStock", "filter-model": "filterModel", "filter-limited": "filterLimited",
-  "model-mirror-summary": "modelMirrorSummary", "calib-reset": "headReset", "calib-reset-group": "headResetGroup",
+  "model-mirror-summary": "modelMirrorSummary", "model-mirror-hint": "modelMirrorHint", "dinov3-license": "dinov3License",
+  "device-auto": "deviceAuto", "device-dml": "deviceDml", "device-cpu": "deviceCpu", "device-cuda": "deviceCuda", "device-openvino": "deviceOpenvino",
+  "discard-settings": "discardSettings", "calib-reset": "headReset", "calib-reset-group": "headResetGroup",
   "quit-service": "quitService", "update-dismiss": "updateDismiss"};
 const MOVING_STEPS = new Set(["tongue_sweep", "negative_pucker_release", "negative_speech"]);
 const display = x => x == null || x === "" ? "—" : String(x);
@@ -1426,6 +1428,13 @@ export function createApp(doc, options = {}) {
     get("start").hidden = current.running; get("stop").hidden = !current.running;
     get("capture").hidden = current.running; get("capture-stop").hidden = !current.running;
     get("save").disabled = !state.config || Boolean(state.busy) || dlBusy || !state.dirty || state.stoppedByUser;
+    get("discard-settings").hidden = !state.dirty || !state.config || state.stoppedByUser;
+    get("discard-settings").disabled = Boolean(state.busy) || dlBusy;
+    get("nav-training").hidden = state.status?.training?.available === false;
+    if (state.status?.training?.available === false && state.page === "training") {
+      state.page = "tracking";
+      if (navigation && navigation.location.hash !== "#/tracking") navigation.location.hash = "#/tracking";
+    }
     for (const id of [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS]) get(id).disabled = Boolean(state.busy) || !state.config || state.stoppedByUser;
     get("inference_fps_slider").disabled = get("inference_fps").disabled;
     if (!get("filter_enabled").checked) for (const id of FILTER_NUMBER_FIELDS) get(id).disabled = true;
@@ -1440,7 +1449,7 @@ export function createApp(doc, options = {}) {
     const error = state.error || state.pollError || state.status?.last_error;
     get("error").hidden = state.stoppedByUser || (!error && !state.errorKey); get("error").textContent = state.errorKey ? t(state.errorKey) : error ? errorMessage(state.language, error) : "";
     const relayEyeErrors = ["eye_left", "eye_right"].map(k => state.status?.cymple_relay?.eyes?.[k]?.error).filter(Boolean);
-    const technicalParts = [...new Set([error, state.calib.error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error].filter(Boolean))];
+    const technicalParts = [...new Set([error, state.calib.error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error, state.status?.model?.personal_head?.recovery_warning].filter(Boolean))];
     get("technical-error").textContent = technicalParts.join("\n\n") || "—";
     get("migration").hidden = !state.status?.legacy_configuration_available;
     const owner = `${state.status?.source?.session_id}/${state.status?.output_session_id}`;
@@ -1453,18 +1462,18 @@ export function createApp(doc, options = {}) {
     const focused=state.page==="recording" && ((state.status?.recording?.state==="recording" && state.status?.recording?.guide?.step) || state.calib.active);
     doc.documentElement.setAttribute?.("data-guiding",String(Boolean(focused)));
     renderCapturePlan(current); renderRecord(current); renderReference(current); renderTraining(current); renderReview(current); renderCympleRelay(current);
-    if(state.status?.managed_capture && state.page==="recording") {
+    if(state.status?.managed_capture && state.page==="recording" && !isCalibPreset()) {
       get("page-intro").textContent=t(state.status.capture_control?.sealed_c ? "sealedReady" : "captureSelfService");
     }
     const sealed = state.status?.capture_control?.sealed_c;
     get("review").hidden = Boolean(sealed) || isCalibPreset();
     if (sealed) {
-      for (const id of ["start", "replay", "train-start", "train-cancel", "model-browse"]) get(id).disabled = true;
+      for (const id of ["start", "replay", "train-start", "train-cancel", "model-browse", "default-download"]) get(id).disabled = true;
       if (state.status.capture_control.state!=="idle") for (const id of ["capture", "save", "discover", "headset-select"]) get(id).disabled = true;
     }
     const capturePending = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state);
     if (capturePending) {
-      for (const id of [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS, "start", "capture", "replay", "save", "discover", "headset-select", "model-browse"])
+      for (const id of [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS, "start", "capture", "replay", "save", "discover", "headset-select", "model-browse", "default-download"])
         get(id).disabled = true;
     }
     if (state.status?.read_only) {
@@ -1472,7 +1481,7 @@ export function createApp(doc, options = {}) {
       get("page-intro").textContent = t("visualReadonly");
       get("record-next").textContent = t("visualReadonly");
       for (const id of [...TEXT_FIELDS, ...NUMBER_FIELDS, ...CHECK_FIELDS, "start", "stop", "save",
-        "capture", "capture-stop", "replay", "discover", "model-browse", "headset-select",
+        "capture", "capture-stop", "replay", "discover", "model-browse", "default-download", "headset-select",
         "record-start", "record-stop", "record-cancel", "train-start", "train-cancel", "voice-enabled"]) get(id).disabled = true;
     }
     renderRouting(current);
@@ -1786,6 +1795,11 @@ export function createApp(doc, options = {}) {
     const showLiveHint = stockCount > 0 && current.running && !state.status?.capture_only && state.status?.source_mode === "live";
     get("hybrid-live-hint").hidden = !showLiveHint;
     if (showLiveHint) get("hybrid-live-hint").textContent = t(state.status?.live_stock?.fresh ? "hybridStockFresh" : "hybridStockWaiting");
+    const liveAppliedOutputOff = Boolean(state.config) && state.config.output_enabled === false && !state.status?.capture_control?.sealed_c;
+    const liveAppliedStockMissing = current.running && !state.status?.capture_only && state.status?.source_mode === "live" && Boolean(state.status?.live_stock?.wanted) && !state.status?.live_stock?.fresh;
+    const trackingNoticeText = liveAppliedOutputOff ? t("trackingVrcftOff") : liveAppliedStockMissing ? t("hybridStockWaiting") : "";
+    get("tracking-notice").hidden = !trackingNoticeText;
+    get("tracking-notice").textContent = trackingNoticeText;
   }
   function renderGpuAdapters() {
     const selector = get("gpu_device_id");
@@ -1804,7 +1818,7 @@ export function createApp(doc, options = {}) {
     };
     add(-1, t("gpuDeviceAuto"));
     for (const adapter of adapters) {
-      const tag = adapter.is_software ? "Software" : adapter.is_integrated ? t("gpuIntegratedTag") : t("gpuDiscreteTag");
+      const tag = adapter.is_software ? t("gpuSoftwareTag") : adapter.is_integrated ? t("gpuIntegratedTag") : t("gpuDiscreteTag");
       const vram = adapter.vram_mb > 0 ? `, ${(adapter.vram_mb / 1024).toFixed(1)} GB` : "";
       add(adapter.id, `#${adapter.id} · ${adapter.name} (${tag}${vram})`);
     }
@@ -1940,8 +1954,11 @@ export function createApp(doc, options = {}) {
       link.setAttribute("class", `nav-link${active ? " active" : ""}`);
       if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
     }
-    get("title").textContent = t(`${state.page}Title`);
-    get("page-intro").textContent = t(`${state.page}Intro`);
+    const calibPageMode = state.page === "recording" && isCalibPreset();
+    get("title").textContent = t(calibPageMode ? "calibPageTitle" : `${state.page}Title`);
+    get("page-intro").textContent = t(calibPageMode ? "calibPageIntro" : `${state.page}Intro`);
+    get("recording-title").textContent = t(calibPageMode ? "calibPageTitle" : "recordingTitle");
+    get("record-help").textContent = t(calibPageMode ? "calibPageHelp" : "recordHelp");
     get("connection-setup").hidden = !["tracking", "recording"].includes(state.page);
     get("connection-setup").setAttribute("class", `setup-grid${state.page === "recording" ? " capture-setup" : ""}`);
     get("model-setup").hidden = state.page !== "tracking";
@@ -1952,6 +1969,7 @@ export function createApp(doc, options = {}) {
   }
   function navigate(page, updateHash = true) {
     if (!PAGES.includes(page) || state.destroyed) return;
+    if (page === "training" && state.status?.training?.available === false) page = "tracking";
     const prevPage = state.page;
     state.page = page;
     if (prevPage === "recording" && page !== "recording") {
@@ -2000,7 +2018,8 @@ export function createApp(doc, options = {}) {
     const calibBusy = state.calib.active || state.calib.starting;
     const defaultId = state.status?.default_model_id;
     const loadedId = state.status?.model?.model_id;
-    const isDefaultReady = Boolean(path) && (
+    const modelFileExists = state.status?.model_file_exists !== false;
+    const isDefaultReady = Boolean(path) && modelFileExists && (
       path === state.defaultModelPath ||
       (Boolean(defaultId) && loadedId === defaultId) ||
       /(?:^|[\\/])(?:mouth50-lite-v2[\\/])?pico_mouth50_lite_v2\.onnx$/i.test(path)
@@ -2016,9 +2035,20 @@ export function createApp(doc, options = {}) {
       : fileName;
     get("model-upgrade-notice").hidden = !isLegacyModel;
     get("model-upgrade-notice").textContent = isLegacyModel ? t("modelUpgradeNotice") : "";
-    get("default-download").textContent = t(
-      state.downloadingDefault ? "downloadingV24a" : isLegacyModel ? "upgradeToC2a" : "downloadV24a"
-    );
+    const dlProg = state.status?.default_model_download;
+    let dlBtnText = t(isLegacyModel ? "upgradeToC2a" : "downloadV24a");
+    if (state.downloadingDefault) {
+      if (dlProg?.active && dlProg.total_bytes > 0) {
+        const mbDone = (dlProg.downloaded_bytes / 1048576).toFixed(1);
+        const mbTotal = (dlProg.total_bytes / 1048576).toFixed(1);
+        const pct = Math.min(100, Math.round((dlProg.downloaded_bytes * 100) / dlProg.total_bytes));
+        const src = dlProg.source ? ` · ${dlProg.source}` : "";
+        dlBtnText = `${t("downloadingV24a")} ${mbDone}/${mbTotal} MB (${pct}%)${src}`;
+      } else {
+        dlBtnText = t("downloadingV24a");
+      }
+    }
+    get("default-download").textContent = dlBtnText;
     get("default-download").hidden = isDefaultReady;
     get("model-mirror-box").hidden = isDefaultReady;
     get("default-mirror").placeholder = t("modelMirror");
@@ -2030,12 +2060,15 @@ export function createApp(doc, options = {}) {
       ? (calibratedCount > 0 ? `${t("headBadgeActive")} (${calibratedCount}/24)` : t("headBadgeActive"))
       : t("headBadgeDefault");
     get("head-status-badge").setAttribute("data-active", String(personalActive));
-    get("default-download").disabled = state.downloadingDefault || state.pickingModel || current.running || calibBusy || Boolean(state.status?.read_only);
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || state.status?.recording?.state === "recording";
+    get("default-download").disabled = state.downloadingDefault || state.pickingModel || calibBusy || Boolean(state.busy) || captureBusy || Boolean(state.status?.capture_control?.sealed_c) || Boolean(state.status?.read_only) || state.stoppedByUser;
     get("head-guide").disabled = state.downloadingDefault || Boolean(state.status?.read_only) || Boolean(state.status?.capture_control?.sealed_c) || state.stoppedByUser;
     get("head-reset").hidden = !foncEnabled || (!personalActive && state.headMessageKey !== "headRestored");
     get("head-reset").disabled = state.downloadingDefault || !foncEnabled || calibBusy || Boolean(state.busy) || state.stoppedByUser;
-    get("head-progress").hidden = !state.headMessageKey;
-    get("head-progress").textContent = state.headMessageKey ? t(state.headMessageKey) : "";
+    const recoveryWarn = state.status?.model?.personal_head?.recovery_warning;
+    const headMsg = state.headMessageKey ? t(state.headMessageKey) : recoveryWarn ? t("headRecovered") : "";
+    get("head-progress").hidden = !headMsg;
+    get("head-progress").textContent = headMsg;
     get("model-location").textContent = path || t("modelOptional");
     get("model-location").setAttribute("title", path);
     get("model-browse").textContent = t(state.pickingModel ? "choosingModel" : "browseModel");
@@ -2076,12 +2109,13 @@ export function createApp(doc, options = {}) {
     finally { state.pickingModel = false; if (!state.destroyed) render(); }
   }
   async function pollStatus() {
-    if (state.polling || state.busy || state.destroyed) return; state.polling = true; const generation = state.generation; const wasOnline = state.online;
+    if (state.polling || state.busy || state.destroyed) return; state.polling = true; const generation = state.generation; const wasOnline = state.online; const wasConnected = Boolean(state.status?.running && state.status?.connected);
     try {
       const status = await requestJson(fetcher, "/api/status", undefined, 1400);
       if (generation !== state.generation || state.destroyed) return;
       state.status = status; applyConfig(status.config ?? await requestJson(fetcher, "/api/config")); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.pollError = "";
-      if (!wasOnline || (status.running && status.connected && !status.last_error)) state.error = "";
+      const isConnected = Boolean(status.running && status.connected && !status.last_error);
+      if (!wasOnline || (!wasConnected && isConnected)) state.error = "";
       if (state.calib.active && !status.running) {
         clearCalibTimer();
         state.calib.active = false;
@@ -2130,7 +2164,25 @@ export function createApp(doc, options = {}) {
     const fps = Number(get("inference_fps").value);
     const validFps = Number.isInteger(fps) && (fps === 0 || (fps >= 15 && fps <= 90));
     if (modelRequired && !get("model_path").value.trim() || mode === "live" && !get("headset_host").value.trim()) state.errorKey = "required";
-    else if (!get("settings").checkValidity() || !validFps) state.errorKey = "invalidSettings";
+    else if (!get("settings").checkValidity() || !validFps) {
+      state.errorKey = "invalidSettings";
+      const invalidEl = !validFps ? get("inference_fps") : [...TEXT_FIELDS, ...NUMBER_FIELDS].map(get).find(el => el?.validity && !el.validity.valid);
+      if (invalidEl) {
+        let parent = invalidEl.parentElement;
+        let inPreferences = false;
+        while (parent) {
+          if (parent.id === "page-preferences") inPreferences = true;
+          if (parent.tagName?.toUpperCase() === "DETAILS") parent.open = true;
+          parent = parent.parentElement;
+        }
+        if (inPreferences && state.page !== "preferences") {
+          navigate("preferences");
+        }
+        render();
+        invalidEl.focus?.();
+        return false;
+      }
+    }
     else return true; render(); return false;
   }
   async function save() { if (!get("save").disabled && validate("save", false)) await control("saving", persistConfig); }
@@ -2196,7 +2248,7 @@ export function createApp(doc, options = {}) {
     if (manual) state.updateDismissed = false;
     render();
     try {
-      const info = await requestJson(fetcher, manual ? "/api/update-check?force=1" : "/api/update-check", undefined, 8000);
+      const info = await requestJson(fetcher, manual ? "/api/update-check?force=1" : "/api/update-check", undefined, 12000);
       if (!state.destroyed) state.updateInfo = info;
     } catch (error) {
       if (!state.destroyed && manual) {
@@ -2671,6 +2723,7 @@ export function createApp(doc, options = {}) {
   }
   async function resetPersonalHead() {
     if (state.calib.active || state.calib.starting || state.busy) return;
+    if (typeof globalThis.confirm === "function" && !globalThis.confirm(t("calibResetConfirm"))) return;
     try {
       await headV2Request("reset");
       state.headMessageKey = "headRestored";
@@ -2688,6 +2741,7 @@ export function createApp(doc, options = {}) {
     if (state.calib.active || state.calib.starting || state.busy) return;
     const groupId = currentCalibPreset().groupId;
     if (!groupId) return;
+    if (typeof globalThis.confirm === "function" && !globalThis.confirm(t("calibResetGroupConfirm"))) return;
     try {
       await headV2Request("reset_group", groupId);
       state.headMessageKey = "headGroupRestored";
@@ -2702,26 +2756,62 @@ export function createApp(doc, options = {}) {
     }
   }
   get("default-download").addEventListener("click", async () => {
-    if (state.downloadingDefault || state.pickingModel || state.status?.read_only || view().running) return;
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || state.status?.recording?.state === "recording";
+    const calibBusy = state.calib.active || state.calib.starting;
+    if (state.downloadingDefault || state.pickingModel || calibBusy || Boolean(state.busy) || captureBusy || state.status?.capture_control?.sealed_c || state.status?.read_only || state.stoppedByUser) return;
+    const mirror = get("default-mirror").value.trim();
+    if (mirror) {
+      let mirrorValid = false;
+      if (!/\s/.test(mirror)) {
+        try {
+          const parsed = new URL(mirror);
+          mirrorValid = (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+        } catch {}
+      }
+      if (!mirrorValid) {
+        state.error = "";
+        state.errorKey = "invalidMirrorUrl";
+        get("model-mirror-box").open = true;
+        render();
+        get("default-mirror").focus?.();
+        return;
+      }
+    }
     state.downloadingDefault = true;
     state.pickingModel = true;
     state.error = "";
+    state.errorKey = "";
     render();
     try {
-      const path = await requestJson(fetcher, "/api/model/default", {accepted: true, mirror: get("default-mirror").value.trim()}, 300000);
+      // Download and verify first so a failed download never interrupts an active tracking session.
+      // Applying model_path via /api/config below stops tracking cleanly only after verification succeeds.
+      const path = await requestJson(fetcher, "/api/model/default", {accepted: true, mirror}, 660000);
       if (state.destroyed) return;
-      useDefaultModel(path);
-      if (view().current && !state.status?.read_only) {
-        await persistConfig();
-      }
-      if (!state.destroyed) state.headMessageKey = "v24aReady";
+      const saved = await requestJson(fetcher, "/api/config", {model_path: path}, 20000);
+      if (state.destroyed) return;
+      state.defaultModelPath = path;
+      get("model_path").value = path;
+      if (saved) state.config = saved;
+      state.headMessageKey = "v24aReady";
+      await pollStatus();
     } catch (e) {
-      if (!state.destroyed) state.error = e.message;
+      if (!state.destroyed) {
+        await pollStatus();
+        if (!state.destroyed) state.error = e.message;
+      }
     } finally {
       state.downloadingDefault = false;
       state.pickingModel = false;
       if (!state.destroyed) render();
     }
+  });
+  get("discard-settings").addEventListener("click", () => {
+    if (!state.config || state.busy || state.downloadingDefault) return;
+    state.dirty = false;
+    state.error = "";
+    state.errorKey = "";
+    applyConfig(state.config);
+    render();
   });
   get("head-guide").addEventListener("click", () => openCalibGuide());
   get("head-reset").addEventListener("click", resetPersonalHead);

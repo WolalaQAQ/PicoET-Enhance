@@ -148,22 +148,22 @@ Turn on **Enable broadcast** to expose the headset's three IR cameras (`400×400
 
 ## PC Studio
 
-[`pc-studio`](pc-studio) is a native Windows desktop app (Rust + Tauri v2, single executable) for previewing the headset's LAN camera feeds and forwarding both eye feeds into **Cymple**. Requires **Windows 10/11 (x64)** and the **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and most updated Windows 10 systems; available from Microsoft if missing on LTSC or minimal installs).
+[`pc-studio`](pc-studio) is a native Windows desktop app (Rust + Tauri v2) for whole-mouth and tongue tracking, guided personal calibration, live camera preview, and optional Cymple dual-eye forwarding. Requires **Windows 10/11 (x64)**, **Microsoft Edge WebView2 Runtime**, and **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (preinstalled on most Windows PCs; the installer checks both automatically). Release packages bundle official **ONNX Runtime DirectML 1.24.4** and **DirectML.dll 1.15.4**, so DX12 GPU inference and CPU fallback work out of the box on Windows 10 and Windows 11.
 
-- **Installer (recommended)**: Download `PicoET-PC-Studio-Setup-v2.8.0.exe` from [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases). Installs per-user to `%LOCALAPPDATA%\Programs\PicoET PC Studio` (no admin rights needed) and creates a Start Menu shortcut.
-- **Portable**: Unpack `picoet-pc-studio-v2.8.0.zip` and run `PicoET-PC-Studio.exe`. Settings are stored in `user-data/` next to the executable (installed copies store settings under `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`).
-- **From source** (Rust `>= 1.90`, MSVC Build Tools, Edge WebView2 Runtime):
+- **Installer (recommended)**: Download `PicoET-PC-Studio-Setup-v<version>.exe` from [Releases](https://github.com/WolalaQAQ/PicoET-Enhance/releases). Installs per-user to `%LOCALAPPDATA%\Programs\PicoET PC Studio` (no admin rights needed) and creates a Start Menu shortcut.
+- **Portable**: Unpack `picoet-pc-studio-v<version>.zip` and run `PicoET-PC-Studio\PicoET-PC-Studio.exe`. Settings stay in `user-data/` next to the executable (installed copies store settings under `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`). To upgrade an older flat portable folder in place, copy the **contents** of `PicoET-PC-Studio\` over the old folder while keeping your existing `user-data\`.
+- **From source** (Rust `>= 1.92`, MSVC Build Tools, Edge WebView2 Runtime):
 
   ```powershell
   cargo run --manifest-path pc-studio/src-tauri/Cargo.toml
   ```
 
 Key features:
-- Automatic LAN headset discovery (works even when your default PC route points at a VPN) or manual IP entry.
-- Live camera preview switching between Mouth, Left eye, and Right eye, with copyable MJPEG URLs for VLC, FFmpeg, OBS, or custom scripts.
-- **Cymple eye relay**: Forwards both eye streams (`PTJ1`) to Cymple's native UDP input (`127.0.0.1:23303`) with configurable ports and per-eye rotation/flip.
-- **System tray & clean exit**: Closing the window hides PC Studio to the Windows system tray so an active Cymple eye relay keeps running; right-click the tray icon or click the in-app **Quit** button to stop the relay and exit cleanly.
-- Built-in GitHub Releases update checker (links directly to new PC Studio and headset module packages).
+- **Whole-mouth & tongue tracking**: One-click verified download of the lightweight 22 MB FP32 default model (`pico_mouth50_lite_v2.onnx`, hosted on Hugging Face with automatic `hf-mirror.com` fallback), default 45 fps inference pacing (adjustable `15–90 fps` or uncapped) with 90 Hz native channel merging, DirectML GPU/iGPU selection or CPU offloading, automatic reconnect across headset sleep/wake, and 24-channel guided personal calibration. See [TONGUE.md](TONGUE.md).
+- **Automatic LAN headset discovery**: Finds headsets across physical LAN subnets even behind VPN TUN routes, with manual IP fallback under **Settings → Headset & ports**.
+- **Cymple eye relay**: Optional dual-eye forwarding (`PTJ1`) to Cymple's native UDP input (`127.0.0.1:23303`) with per-eye rotation/flip.
+- **System tray & clean exit**: Closing the window exits cleanly when idle, or minimizes to the Windows system tray while mouth tracking or eye relay is active (with **Stop Tracking**, **Stop Eye Relay**, and **Quit** actions in the tray menu).
+- Built-in GitHub Releases update checker (including beta updates on prerelease builds).
 
 ## Disabling & Uninstalling
 
@@ -307,7 +307,7 @@ Median `X`-arrival-to-OSC latency was **9.1 ms** (P95 **12.5 ms**). Combined gaz
 
 Prerequisites:
 - **Headset module**: **Python 3**, **JDK 17+** (`JAVA_HOME`), **Android SDK Platform 35** & **Build-Tools 35.0.0** (`ANDROID_HOME`), **NDK 26.1.10909125**, and **CMake 3.22.1 / Ninja**.
-- **PC Studio**: **Rust / Cargo `>= 1.90`**, **Visual Studio / MSVC Build Tools** (Windows x64), **Microsoft Edge WebView2 Runtime**, **Node.js** (for frontend JS checks), and **Inno Setup 6** (for the Windows installer).
+- **PC Studio**: **Rust / Cargo `>= 1.92`**, **Visual Studio / MSVC Build Tools** (Windows x64), **Microsoft Edge WebView2 Runtime**, **Node.js** (for frontend JS checks), and **Inno Setup 6** (for the Windows installer).
 
 ```powershell
 # 1. Build injector, hook payload, config helper, and panel worker
@@ -330,15 +330,16 @@ The companion APK builds directly with the Android SDK (no Gradle or external An
 
 ## Roadmap
 
-- [ ] **Tongue direction tracking** — PICO firmware only exposes scalar `TongueOut`, while VRCFaceTracking supports directional channels (`TongueLeft/Right/Up/Down`). Planned pipeline: capture raw lower-face frames via the LAN camera service, auto-label with segmentation foundation models, train a lightweight student model, and support local user fine-tuning.
+- [x] **End-to-end whole-mouth & directional tongue tracking** — shipped in `v2.9.0-beta` via PC Studio with lightweight 22 MB FP32 default weights (`pico_mouth50_lite_v2.onnx`), 45 fps inference + 90 Hz native merging, and 24-channel guided personal calibration ([TONGUE.md](TONGUE.md)).
+- [ ] **Worn preset comparison** — document stationary noise and avatar response across Balanced, Responsive, and No-processing presets.
 
 ## Pico-Enhance Ecosystem
 
 | Project | Purpose |
 | --- | --- |
-| [**PicoET-Enhance**](https://github.com/WolalaQAQ/PicoET-Enhance) | This repository — real pupil, independent eyes, 90/90 Hz, post-processing tuning, LAN camera streaming |
+| [**PicoET-Enhance**](https://github.com/WolalaQAQ/PicoET-Enhance) | This repository — real pupil, independent eyes, 90/90 Hz, post-processing tuning, LAN camera streaming, PC whole-mouth tracking |
 | [**PicoFacialBridge**](https://github.com/WolalaQAQ/PicoFacialBridge) | Headset app forwarding PICO eye & face tracking over LAN UDP |
-| [**UnifiedPicoModule**](https://github.com/WolalaQAQ/UnifiedPicoModule) | PC VRCFaceTracking receiver module for PicoFacialBridge (`X` v2 support) |
+| [**UnifiedPicoModule**](https://github.com/WolalaQAQ/UnifiedPicoModule) | PC VRCFaceTracking receiver module for PicoFacialBridge (`X` v2 + `MFR1` support) |
 | [**VRCFT-Enhance**](https://github.com/WolalaQAQ/VRCFT-Enhance) | Patches VRCFaceTracking host timing for ~88 Hz OSC output on Windows |
 | [**VD-PicoEnhance**](https://github.com/WolalaQAQ/VD-PicoEnhance) | Virtual Desktop enhancements for PICO (hand tracking, bitrate/resolution unlock, QoL, Index Knuckles auto-switch) |
 | [**PicoRegionSwitch**](https://github.com/WolalaQAQ/PicoRegionSwitch) | Hot-switch between CN and Global firmware app sets on PICO 4 Pro |
@@ -346,52 +347,9 @@ The companion APK builds directly with the Android SDK (no Gradle or external An
 
 ## Feedback & Community
 
-The following 90/90 measurements are from the earlier 2.4.0 validation, not a new throughput test for later versions. The PICO 4 Pro (PICO OS 5.13.7) was awake with tracking ready and not worn. The test replayed 2,700 recorded camera inputs (about 30 seconds) through a test harness that drives the module's expression-processing algorithm, with PicoFacialBridge 0.5.0, UnifiedPicoModule 0.4.0, VRCFT-Enhance and desktop VRChat:
+Issues are welcome on [GitHub Issues](https://github.com/WolalaQAQ/PicoET-Enhance/issues). Please include the headset model, PICO OS version, module version, the current mode, the output of `picoet.sh status`, and relevant log excerpts.
 
-| Stage | Rate |
-|---|---:|
-| Eye and mouth computation on the headset | 89.80 Hz (2,694 of 2,700 inputs; the other six hit the stock full-queue drop rule, with no inference failures) |
-| Bridge → PC (`X` packets) | 89.84 Hz |
-| VRCFT → OSC, eye and mouth from the same source | 87.80 Hz (2,633 sources, 97.5% of inputs) |
-
-For every source that reached OSC, VRChat sent back at least one eye and one mouth value equal to the one written. Values matched their source at every stage; this covers the supported fields the test avatar actually sends. The loopback packet capture dropped packets, so the PC-side counts are verifiable lower bounds. From `X` arrival at the PC to OSC output, the median is 9.1 ms and the 95th percentile 12.5 ms. The replay was not run through the installed Magisk package, and it does not include live camera copying or Virtual Desktop decoding and rendering.
-
-On version 2.3.0 (mouth at about 24 Hz), official VRCFT 5.4.5 was also run for 84 seconds worn on Virtual Desktop with Cymple mouth tracking and PICO eyes: about 89.7 `X` packets per second reached the PC, each with a new eye source.
-
-Not yet covered: single-eye quality failure, staggered reference rebuild, a live mouth-output comparison and long live-camera sessions. Combined gaze remains unchanged, and the host-side brow parameters used by current avatars average the two sides even though the extension carries both.
-
-## Disabling and uninstalling
-
-Run `picoet.sh off` to disable enhancement and restore the stock eye-tracking service. To remove the module, uninstall it in Magisk and reboot the headset; the settings app is removed with the module and the postprocessing configuration file is deleted. Cleanup removes known state files without recursively entering unexpected directories or nested mounts, so those directories may remain.
-
-## Building from source
-
-Building requires Python 3, JDK 17 or newer (`JAVA_HOME`), Android platform 35 and build-tools 35.0.0 (`ANDROID_HOME`), plus NDK 26.1.10909125 and CMake 3.22.1/Ninja. Native scripts accept `-Ndk` / `-CmakeBin`, `PICOET_NDK` / `PICOET_CMAKE_BIN`, or the SDK layout under `ANDROID_HOME`.
-
-```powershell
-pwsh -File hook\build-hook.ps1                 # build the injector and payload
-python camera-source/build.py android --ndk "$env:ANDROID_HOME/ndk/26.1.10909125" --cmake "$env:ANDROID_HOME/cmake/3.22.1/bin/cmake.exe" --ninja "$env:ANDROID_HOME/cmake/3.22.1/bin/ninja.exe"
-pwsh -File build-picoet-enhance.ps1 -Python python # build companion and package the Magisk zip
-```
-
-The output is `artifacts/magisk-picoet-enhance-v<version>.zip`, containing the module scripts, native tools, hook payload and `system/app/PicoETEnhance/PicoETEnhance.apk`. Packaging checks the ELF file list and stock-library hashes. The companion uses the SDK directly, without Gradle or downloaded Android libraries.
-
-Without a keystore, local builds create and reuse a development-only signing key. For distribution, pass a stable `-PanelKeystore` (or `PICOET_PANEL_KEYSTORE`), optionally `-PanelKeyAlias`, and set `PICOET_PANEL_PASSWORD`. Updates must use the same panel signing identity. Tag builds require the `PICOET_PANEL_KEYSTORE_BASE64` and `PICOET_PANEL_PASSWORD` repository secrets; `PICOET_PANEL_KEY_ALIAS` is optional and defaults to `panel`.
-
-Pushing a `v<version>` tag makes GitHub Actions build on a Windows runner and publish the zip with a checksum.
-
-## TODO
-
-- [ ] End-to-end whole-mouth model: pair mouth images with stock raw/instant/final expressions, add guided samples for independent upper/lower lips, cheeks and tongue shapes, then fine-tune a regression teacher and distill a lightweight student. Users can adapt their student locally with the teacher; images and personal weights are not uploaded. Per-channel observability, worn performance and generalization across headset fits still need validation.
-- [ ] Worn comparison of the balanced, responsive and no-processing presets: stationary noise and avatar response.
-
-## Feedback
-
-Issues are welcome. Please include the headset model, PICO OS version, module version, the current mode, the output of `picoet.sh status`, and relevant log excerpts.
-
-## Community
-
-Join the Pico-Enhance community for help, discussion and release announcements.
+Join the Pico-Enhance community for help, discussion, and release announcements.
 
 <a href="https://discord.gg/ueSEydeVD8"><img src="https://img.shields.io/badge/Discord-Join%20Pico--Enhance-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Pico-Enhance on Discord"></a>
 

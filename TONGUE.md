@@ -22,14 +22,14 @@ PC Studio is a **native Windows desktop application** (`PicoET-PC-Studio.exe`, b
 Choose any of the following launch options:
 
 - **Windows installer (recommended)**: run `PicoET-PC-Studio-Setup-v<version>.exe`. It installs to `%LOCALAPPDATA%\Programs\PicoET PC Studio` and stores settings, captures, and logs under `%LOCALAPPDATA%\PicoET-PC-Studio\user-data\`.
-- **Portable ZIP**: extract `picoet-pc-studio-v<version>.zip` and launch `PicoET-PC-Studio.exe`. The archive includes `user-data/.portable` so all settings and captures stay in the local `user-data/` folder beside the executable.
-- **Run from source** (requires Rust `>= 1.92` and the system WebView2 Runtime):
+- **Portable ZIP**: extract `picoet-pc-studio-v<version>.zip` and launch `PicoET-PC-Studio\PicoET-PC-Studio.exe`. The archive includes `user-data/.portable` so all settings and captures stay in the local `user-data/` folder beside the executable. When upgrading from an earlier flat portable extraction, replace the old executable and bundled files with the **contents** of `PicoET-PC-Studio/` while keeping your existing `user-data/` folder.
+- **Run from source** (requires Rust `>= 1.92` and the system WebView2 Runtime; run from the repository root; pass `PICOET_TRAINING_ROOT=pc-studio` with `--release` if you also want optional local training scripts enabled):
 
 ```powershell
 cargo run --release --manifest-path pc-studio/src-tauri/Cargo.toml
 ```
 
-PC Studio runs as a single-instance desktop app with system-tray support and does not open a local HTTP server port (`--version` prints the app version; `--stop` asks a running instance to exit cleanly). The workbench starts idle with UDP output turned off.
+PC Studio runs as a single-instance desktop app with system-tray support and does not open a local HTTP server port (`--version` prints the app version; `--stop` asks a running instance to exit cleanly). The workbench starts idle with **Send expressions to VRCFaceTracking** enabled by default (toggleable live in **Settings**). Closing the window exits cleanly when idle, or hides to the system tray while tracking or eye relay is active.
 
 ### Workspace overview
 
@@ -51,7 +51,7 @@ Under **Settings → Model & inference**, model inference defaults to **45 fps**
 
 ### ONNX Runtime DLL & inference backends
 
-**The Windows installer and portable ZIP bundle official `Microsoft.ML.OnnxRuntime.DirectML` (`1.24.4`, `onnxruntime.dll` + `onnxruntime_providers_shared.dll`) by default**, so DirectML GPU inference (any DirectX 12 GPU) with CPU fallback works out of the box on Windows 10/11 with zero extra downloads.
+**The Windows installer and portable ZIP bundle official `Microsoft.ML.OnnxRuntime.DirectML` (`1.24.4`, `onnxruntime.dll` + `onnxruntime_providers_shared.dll`) and `Microsoft.AI.DirectML` (`1.15.4`, `DirectML.dll`) by default**, so DirectML GPU inference (any DirectX 12 GPU) with CPU fallback works out of the box on Windows 10 and Windows 11 with zero extra downloads (requires the standard Microsoft Visual C++ 2015–2022 Redistributable x64, checked automatically by the installer).
 
 `PicoET-PC-Studio.exe` loads ONNX Runtime dynamically (`ort` `load-dynamic`, ORT C API `>= 1.17`), so you can still swap in CUDA or OpenVINO DLLs without rebuilding, or point `cargo run` from source at a local DLL. PC Studio searches for `onnxruntime.dll` in this order (do not mix DLLs from different ORT builds in the same folder):
 
@@ -63,7 +63,7 @@ Under **Settings → Model & inference**, model inference defaults to **45 fps**
 
 | Backend | Default / override |
 |---|---|
-| Windows DirectML (bundled by default; DX12 GPUs + CPU fallback) | Official `Microsoft.ML.OnnxRuntime.DirectML 1.24.4` is included beside `PicoET-PC-Studio.exe` (uses Windows' built-in `DirectML.dll`) |
+| Windows DirectML (bundled by default; DX12 GPUs + CPU fallback) | Official `Microsoft.ML.OnnxRuntime.DirectML 1.24.4` and `Microsoft.AI.DirectML 1.15.4` (`DirectML.dll`) are included beside `PicoET-PC-Studio.exe` |
 | CPU only | Select `cpu` in Settings, or replace with an ORT CPU `onnxruntime.dll` |
 | NVIDIA CUDA 12 | Replace with CUDA `onnxruntime.dll` + `onnxruntime_providers_shared.dll` + `onnxruntime_providers_cuda.dll` (with CUDA 12 / cuDNN on `PATH`) |
 | Intel OpenVINO GPU | Replace with OpenVINO `onnxruntime.dll` + `onnxruntime_providers_shared.dll` + `onnxruntime_providers_openvino.dll` (with OpenVINO runtime on `PATH`) |
@@ -118,7 +118,7 @@ Keep the `--state` file across `status`, `stop`, and subsequent `start` calls wi
 
 1. Build and install the matching VRCFT receiver following the [UnifiedPicoModule receiver guide](https://github.com/WolalaQAQ/UnifiedPicoModule/blob/feat/tongue-pc/TONGUE.md).
 2. Start your normal PICO face-tracking client (such as PicoFacialBridge) and let VRCFT assign face output to PICO.
-3. In PC Studio, choose your headset and whole-mouth `.onnx` model, then click **Start tracking**. Once video and meters look right, turn on **Send expressions to VRCFaceTracking** under **Settings** (local UDP `45682`).
+3. In PC Studio, choose your headset and whole-mouth `.onnx` model, then click **Start tracking**. Expressions forward to VRCFaceTracking automatically on local UDP `45682` (you can toggle **Send expressions to VRCFaceTracking** live under **Settings** at any time).
 4. Watch the live feed on **Tracking** and verify channel response and latency on **Diagnostics**.
 
 While `UnifiedPicoModule` receives active `MFR1` frames on UDP `45682`, it writes the channels enabled in `valid_mask`. When all 33 native mouth channels are covered, it lowers Bridge's face demand to eye-only (`PXR_SUB` mask `3 → 1`) without interrupting eye tracking. If a model covers only a subset (such as a tongue-only personal model) or headset `PSL1` is temporarily unavailable, uncovered channels stay `valid_mask=0` and Bridge keeps native face tracking active (`mask=3`) so jaw and lip shapes do not drop to zero; channels explicitly set to **Off** (`off`) are emitted as `valid_mask=1, value=0.0`. Stopping or expiring restores direct Bridge tracking. When running a Cymple-mouth / PICO-eyes setup, simply leave mouth tracking stopped (you can still enable the built-in Cymple eye relay when forwarding eye cameras to Cymple).
@@ -155,7 +155,7 @@ All three presets edit the same **Adjust source per morph target** table below (
 Filtering runs per valid model channel using actual `mouth_sensor_ns` intervals **before** native channels are merged in—native `stock` channels pass headset `final33` through directly without double filtering. Filter state resets on new sessions, model changes, invalid outputs, mask changes, or gaps longer than `stale_ms`. Existing configs using `smoothing_ms` map cleanly (`min_cutoff = 1000 / (2π × smoothing_ms)` Hz; `0` disables filtering). Logs record pre-filter `raw_values`/`raw_channels`, filtered outputs, and publication timestamps.
 
 Other settings are grouped into two sections:
-- **Settings → Model & inference**: model path, inference device, and preview rate. Changing the model path or device stops the current run when saved; preview rate updates live.
+- **Settings → Model & inference**: model path, inference rate (`15–90 fps` continuous slider / numeric input or `0` uncapped, default `45 fps`), inference device, DirectML GPU adapter, CPU threads, and preview rate. Inference rate and preview rate apply live; changing model path, device, GPU adapter, or CPU threads stops the current run when saved.
 - **Settings → Headset & ports**: manual headset address, video port, and local UDP port. Saving changes stops the current run.
 
 ### Diagnostics and monitoring

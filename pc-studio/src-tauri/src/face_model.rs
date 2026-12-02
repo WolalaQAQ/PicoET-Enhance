@@ -114,6 +114,72 @@ pub fn resolve_ort_dylib_candidates() -> Vec<PathBuf> {
     out
 }
 
+#[cfg(windows)]
+fn preload_sibling_directml_dll(ort_candidate: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    let Some(dir) = ort_candidate.parent() else {
+        return;
+    };
+    let dml = dir.join("DirectML.dll");
+    if !dml.is_file() {
+        return;
+    }
+    let wide: Vec<u16> = dml
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = LoadLibraryW(wide.as_ptr());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrtLoadFailureKind {
+    Missing,
+    MissingDependency,
+    Incompatible,
+    Other,
+}
+
+fn extract_dlopen_os_code(err: &dyn std::error::Error) -> Option<i32> {
+    let src = err.source()?;
+    if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+        if let Some(code) = io_err.raw_os_error() {
+            return Some(code);
+        }
+    }
+    // libloading 0.9 WindowsError formats its raw i32 error code in Debug output.
+    format!("{src:?}").trim().parse::<i32>().ok()
+}
+
+fn classify_ort_load_error(err: &ort::LoadDynamicError, exists: bool) -> (OrtLoadFailureKind, String) {
+    match err {
+        ort::LoadDynamicError::MissingApi { .. }
+        | ort::LoadDynamicError::InvalidVersionString
+        | ort::LoadDynamicError::BadVersion { .. } => {
+            (OrtLoadFailureKind::Incompatible, err.to_string())
+        }
+        ort::LoadDynamicError::Dlopen { error, .. } => {
+            let detail = match std::error::Error::source(error) {
+                Some(src) => format!("{err} ({src})"),
+                None => err.to_string(),
+            };
+            if !exists {
+                return (OrtLoadFailureKind::Missing, detail);
+            }
+            let kind = match extract_dlopen_os_code(error) {
+                Some(126) => OrtLoadFailureKind::MissingDependency,
+                Some(193 | 127) => OrtLoadFailureKind::Incompatible,
+                _ => OrtLoadFailureKind::Other,
+            };
+            (kind, detail)
+        }
+    }
+}
+
 /// Initialize the process-global ONNX Runtime environment at most once safely.
 pub fn ensure_ort_environment() -> Result<Environment, String> {
     let mut guard = ORT_ENV.lock().unwrap();
@@ -123,7 +189,16 @@ pub fn ensure_ort_environment() -> Result<Environment, String> {
 
     let candidates = resolve_ort_dylib_candidates();
     let mut errors = Vec::new();
+    let mut found_existing_dll = false;
+    let mut existing_dll_missing_dep = false;
+    let mut existing_dll_incompatible = false;
     for candidate in candidates {
+        let exists = candidate.is_file();
+        if exists {
+            found_existing_dll = true;
+            #[cfg(windows)]
+            preload_sibling_directml_dll(&candidate);
+        }
         match ort::init_from(&candidate) {
             Ok(builder) => {
                 let env = builder
@@ -135,14 +210,37 @@ pub fn ensure_ort_environment() -> Result<Environment, String> {
                 return Ok(env);
             }
             Err(err) => {
-                errors.push(format!("{}: {err}", candidate.display()));
+                let (kind, detail) = classify_ort_load_error(&err, exists);
+                match kind {
+                    OrtLoadFailureKind::MissingDependency => existing_dll_missing_dep = true,
+                    OrtLoadFailureKind::Incompatible => existing_dll_incompatible = true,
+                    OrtLoadFailureKind::Missing | OrtLoadFailureKind::Other => {}
+                }
+                errors.push(format!("{}: {detail}", candidate.display()));
             }
         }
     }
-    Err(format!(
-        "Unable to load ONNX Runtime dynamic library (tried: {})",
-        errors.join("; ")
-    ))
+    if existing_dll_missing_dep {
+        Err(format!(
+            "ONNX Runtime DLL was found but failed to load (likely missing Microsoft Visual C++ 2015-2022 Redistributable x64 14.44+; tried: {})",
+            errors.join("; ")
+        ))
+    } else if existing_dll_incompatible {
+        Err(format!(
+            "ONNX Runtime DLL was found but failed to load (incompatible architecture or ORT API version; tried: {})",
+            errors.join("; ")
+        ))
+    } else if found_existing_dll {
+        Err(format!(
+            "ONNX Runtime DLL was found but failed to load (tried: {})",
+            errors.join("; ")
+        ))
+    } else {
+        Err(format!(
+            "Unable to load ONNX Runtime dynamic library (tried: {})",
+            errors.join("; ")
+        ))
+    }
 }
 
 /// Query all execution providers compiled into the loaded ONNX Runtime library.
@@ -1282,6 +1380,11 @@ fn load_ort_session(
     let mut fallbacks = Vec::new();
     for (eng, target) in choices {
         let dml_candidates: Vec<i32> = if target == "dml" {
+            let hw: Vec<i32> = raw_adapters
+                .iter()
+                .filter(|a| !a.is_software)
+                .map(|a| a.id)
+                .collect();
             if options.gpu_device_id >= 0 {
                 if let Some(a) = raw_adapters.iter().find(|a| a.id == options.gpu_device_id) {
                     if a.is_software {
@@ -1297,21 +1400,45 @@ fn load_ort_session(
                             "device": target,
                             "error": err,
                         }));
-                        continue;
+                        hw
+                    } else if is_auto {
+                        let mut list = vec![options.gpu_device_id];
+                        for id in hw {
+                            if id != options.gpu_device_id {
+                                list.push(id);
+                            }
+                        }
+                        list
+                    } else {
+                        vec![options.gpu_device_id]
                     }
-                }
-                vec![options.gpu_device_id]
-            } else {
-                let hw: Vec<i32> = raw_adapters
-                    .iter()
-                    .filter(|a| !a.is_software)
-                    .map(|a| a.id)
-                    .collect();
-                if hw.is_empty() {
-                    vec![resolve_dml_device_id(options.gpu_device_id, &raw_adapters)]
+                } else if is_auto {
+                    let mut list = vec![options.gpu_device_id];
+                    for id in hw {
+                        if id != options.gpu_device_id {
+                            list.push(id);
+                        }
+                    }
+                    list
                 } else {
-                    hw
+                    vec![options.gpu_device_id]
                 }
+            } else if hw.is_empty() {
+                if !raw_adapters.is_empty() {
+                    let err = "No hardware DirectML GPU adapter found (software/WARP adapters skipped)".to_string();
+                    if !is_auto {
+                        return Err(err);
+                    }
+                    fallbacks.push(json!({
+                        "engine": eng,
+                        "device": target,
+                        "error": err,
+                    }));
+                    continue;
+                }
+                vec![resolve_dml_device_id(options.gpu_device_id, &raw_adapters)]
+            } else {
+                hw
             }
         } else {
             vec![0]
@@ -1802,15 +1929,16 @@ impl FaceModel {
         }
 
         let model_id = manifest_json["model_id"].as_str().map(String::from);
-        let personal = if fonc.is_some() {
+        let personal = if let Some(ref f) = fonc {
             let id = model_id.as_deref().ok_or("Missing FONC model_id")?;
             let data_dir = options
                 .data_dir
                 .unwrap_or_else(crate::config::resolve_data_dir);
-            Some(crate::feature_head::FeatureHead::load(
+            Some(crate::feature_head::FeatureHead::load_lenient(
                 data_dir,
                 id.into(),
                 crate::default_model::file_hash(path)?,
+                f.dim,
             )?)
         } else {
             None
@@ -3221,6 +3349,29 @@ for sz in (384, 224, 160, 400):
             .err()
             .unwrap()
             .contains("ONNX Runtime"));
+    }
+
+    #[test]
+    fn classify_ort_load_error_distinguishes_incompatible_from_missing_dep() {
+        let missing_api = ort::LoadDynamicError::MissingApi {
+            path: PathBuf::from("onnxruntime.dll"),
+        };
+        assert_eq!(
+            classify_ort_load_error(&missing_api, true).0,
+            OrtLoadFailureKind::Incompatible
+        );
+        let bad_ver = ort::LoadDynamicError::BadVersion {
+            version_str: "1.12.0".into(),
+            path: PathBuf::from("onnxruntime.dll"),
+        };
+        assert_eq!(
+            classify_ort_load_error(&bad_ver, true).0,
+            OrtLoadFailureKind::Incompatible
+        );
+        assert_eq!(
+            classify_ort_load_error(&ort::LoadDynamicError::InvalidVersionString, true).0,
+            OrtLoadFailureKind::Incompatible
+        );
     }
 
     #[test]
