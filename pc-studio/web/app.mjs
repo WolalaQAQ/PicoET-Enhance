@@ -229,6 +229,14 @@ const LABELS = {title: "title", "host-label": "host", "model-label": "model", "m
   "model-mirror-summary": "modelMirrorSummary", "model-mirror-hint": "modelMirrorHint", "dinov3-license": "dinov3License",
   "device-auto": "deviceAuto", "device-dml": "deviceDml", "device-cpu": "deviceCpu", "device-cuda": "deviceCuda", "device-openvino": "deviceOpenvino",
   "discard-settings": "discardSettings", "calib-reset": "headReset", "calib-reset-group": "headResetGroup",
+  "lora-guide": "loraGuide", "lora-eyebrow": "loraEyebrow", "lora-title": "loraTitle", "lora-intro": "loraIntro",
+  "lora-step1-title": "loraStep1Title", "lora-step2-title": "loraStep2Title",
+  "lora-mode-tongue6-title": "loraModeTongueTitle", "lora-mode-tongue6-desc": "loraModeTongueDesc",
+  "lora-mode-curated24-title": "loraModeCuratedTitle", "lora-mode-curated24-desc": "loraModeCuratedDesc",
+  "lora-mode-all50-title": "loraModeAll50Title", "lora-mode-all50-desc": "loraModeAll50Desc",
+  "lora-session-label": "loraSessionLabel", "lora-go-record": "loraGoRecord", "lora-refresh": "loraRefresh",
+  "lora-backend-label": "loraBackendLabel", "lora-backend-auto": "loraBackendAuto", "lora-backend-wgpu": "loraBackendWgpu", "lora-backend-cpu": "loraBackendCpu",
+  "lora-start": "loraStart", "lora-cancel": "cancel", "lora-restore-base": "loraRestoreBase", "lora-apply-latest": "loraApplyLatest", "lora-models-title": "loraModelsTitle",
   "quit-service": "quitService", "update-dismiss": "updateDismiss"};
 const MOVING_STEPS = new Set(["tongue_sweep", "negative_pucker_release", "negative_speech"]);
 const display = x => x == null || x === "" ? "—" : String(x);
@@ -374,6 +382,7 @@ export function createTauriFetcher(tauriCore, fallbackFetch = null) {
     if (method === "POST" && pathname === "/api/recording/display") return run("recording_display", {payload: parseBody()});
     if (method === "POST" && pathname === "/api/recording/review") return run("recording_review", {payload: parseBody()});
     if (method === "POST" && pathname === "/api/training") return run("training_action", {payload: parseBody()});
+    if (method === "POST" && pathname === "/api/personal-lora") return run("personal_lora_action", {payload: parseBody()});
     if (method === "POST" && pathname === "/api/cymple-relay") return run("cymple_relay_action", {payload: parseBody()});
     if (method === "POST" && pathname === "/api/stop") return run("stop_runtime");
     if (method === "POST" && pathname === "/api/shutdown") return run("quit_app");
@@ -511,6 +520,10 @@ export function createApp(doc, options = {}) {
       index: 0, maxIndex: 0, collected: 0, prepareTotalMs: 3000, prepareRemainingMs: 0,
       automatic: true, error: "", errorKey: "", messageKey: "", runId: 0,
       timer: null, pollInFlight: false, actionInFlight: false, lastFrameAt: 0, lastCount: 0,
+    },
+    lora: {
+      mode: "curated24", backend: "auto", sessionPath: "",
+      error: "", messageKey: "", sessionsKey: "", modelsKey: "", busyAction: "",
     },
     gpuAdaptersKey: "",
     calibPrepareSeconds: 3, recordPrepareSeconds: 7, headMessageKey: "", downloadingDefault: false, defaultModelPath: "",
@@ -737,7 +750,165 @@ export function createApp(doc, options = {}) {
       exprGroups.push({group: g, groupEl, titleEl, badgeEl, cells});
     }
   }
+  const LORA_MODE_TO_PRESET = {tongue6: "lora_tongue", curated24: "lora_curated", all50: "lora_all50"};
+  function loraModeLabel(mode) {
+    return t({tongue6: "loraModeTongueTitle", curated24: "loraModeCuratedTitle", all50: "loraModeAll50Title"}[mode] ?? "loraModeCuratedTitle");
+  }
+  function formatLoraSessionOption(s) {
+    const dt = s.created_at ? s.created_at.replace("T", " ").slice(0, 16) : s.session_id;
+    const modeTag = loraModeLabel(s.suggested_mode).split(" · ")[0];
+    const neutralMark = s.has_neutral ? "" : " ⚠";
+    return `${dt} · ${s.usable_frames} ${t("frames")} · ${s.unique_steps} ${t("captureSteps")} · ${modeTag}${neutralMark}`;
+  }
+  function renderPersonalLora(current) {
+    const lora = state.status?.personal_lora;
+    const available = lora?.available === true;
+    const legacyTrainAvailable = state.status?.training?.available !== false;
+    get("lora-panel").hidden = !available;
+    get("training-legacy-intro").hidden = available;
+    get("training-legacy-steps").hidden = available;
+    get("training-tools").hidden = !legacyTrainAvailable;
+    if (!available) return;
+    const running = lora.running === true;
+    const sealed = Boolean(state.status?.capture_control?.sealed_c);
+    const readOnly = Boolean(state.status?.read_only);
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || state.status?.recording?.state === "recording";
+    const locked = !current.current || Boolean(state.busy) || Boolean(state.lora.busyAction) || sealed || readOnly || state.stoppedByUser;
+    const stKey = {idle: "loraStateIdle", running: "loraStateRunning", cancelling: "loraStateCancelling", completed: "loraStateCompleted", cancelled: "loraStateCancelled", failed: "loraStateFailed"}[lora.state ?? "idle"] ?? "loraStateIdle";
+    get("lora-state-pill").textContent = t(stKey);
+    get("lora-state-pill").setAttribute("data-state", running ? "connecting" : lora.state === "completed" ? "running" : "stopped");
+    const baseReady = lora.base_model?.compatible === true;
+    get("lora-base-strip").setAttribute("data-ready", String(baseReady));
+    get("lora-base-badge").textContent = t(baseReady ? "loraBaseReady" : "loraBaseMissing");
+    const baseFile = lora.base_model?.path ? lora.base_model.path.split(/[\\/]/).pop() : "";
+    get("lora-base-info").textContent = baseReady
+      ? `${t(lora.base_model.from_personal_parent ? "loraBaseInfoFromPersonal" : "loraBaseInfoReady")} ${baseFile}`
+      : t("loraBaseInfoMissing");
+    const canRestoreBase = Boolean(lora.active_is_personal && lora.active_base_model_path);
+    get("lora-restore-base").hidden = !canRestoreBase;
+    get("lora-restore-base").disabled = locked || running || captureBusy;
+    for (const [id, mode] of [["lora-mode-tongue6", "tongue6"], ["lora-mode-curated24", "curated24"], ["lora-mode-all50", "all50"]]) {
+      const selected = state.lora.mode === mode;
+      get(id).disabled = locked || running;
+      get(id).setAttribute("aria-pressed", String(selected));
+      get(id).setAttribute("class", `preset-card${selected ? " active" : ""}`);
+    }
+    const sessions = Array.isArray(lora.sessions) ? lora.sessions : [];
+    if (state.lora.sessionPath && !sessions.some(s => s.path === state.lora.sessionPath)) state.lora.sessionPath = "";
+    if (!state.lora.sessionPath && sessions.length) state.lora.sessionPath = sessions[0].path;
+    const sKey = JSON.stringify([state.language, sessions.map(s => [s.path, s.usable_frames, s.unique_steps, s.has_neutral, s.suggested_mode, s.created_at])]);
+    if (sKey !== state.lora.sessionsKey) {
+      state.lora.sessionsKey = sKey;
+      const sel = get("lora-session");
+      sel.replaceChildren();
+      if (!sessions.length) {
+        const opt = doc.createElement("option");
+        opt.value = "";
+        opt.textContent = t("loraSessionEmpty");
+        sel.append(opt);
+      } else {
+        for (const s of sessions) {
+          const opt = doc.createElement("option");
+          opt.value = s.path;
+          opt.textContent = formatLoraSessionOption(s);
+          sel.append(opt);
+        }
+      }
+    }
+    get("lora-session").value = state.lora.sessionPath;
+    get("lora-session").disabled = locked || running || !sessions.length;
+    get("lora-go-record").disabled = locked || running || captureBusy;
+    get("lora-refresh").disabled = locked || running;
+    const chosenSession = sessions.find(s => s.path === state.lora.sessionPath) ?? null;
+    get("lora-session-hint").textContent = chosenSession && !chosenSession.has_neutral ? t("loraSessionNoNeutral") : t("loraSessionHintDefault");
+    get("lora-backend").value = state.lora.backend;
+    get("lora-backend").disabled = locked || running;
+    get("lora-start").disabled = locked || running || captureBusy || !baseReady || !chosenSession || !chosenSession.has_neutral;
+    get("lora-start").hidden = running;
+    get("lora-cancel").hidden = !running;
+    get("lora-cancel").disabled = !current.current || !running || lora.state === "cancelling" || state.stoppedByUser;
+    const prog = lora.progress;
+    get("lora-progress-box").hidden = !running || !prog;
+    if (running && prog) {
+      const phaseText = prog.phase === "training"
+        ? `${t("loraPhaseTraining")} · ${prog.epoch} / ${prog.total_epochs}`
+        : t({loading: "loraPhaseLoading", preparing: "loraPhasePreparing", epoch0: "loraPhaseEpoch0", exporting: "loraPhaseExporting", done: "loraPhaseDone"}[prog.phase] ?? "loraPhaseTraining");
+      const devTag = prog.backend === "wgpu" ? "GPU" : prog.backend === "cpu-flex" || prog.backend === "cpu" ? "CPU" : prog.backend;
+      get("lora-progress-phase").textContent = phaseText;
+      get("lora-progress-meta").textContent = `${devTag} · ${prog.n_frames} ${t("frames")} · ${fixed(prog.elapsed_s, 1)} s`;
+      get("lora-progress").max = Math.max(1, prog.total_epochs || 30);
+      get("lora-progress").value = prog.phase === "exporting" || prog.phase === "done" ? (prog.total_epochs || 30) : (prog.epoch || 0);
+    }
+    const summary = !running && lora.state === "completed" ? lora.summary : null;
+    const showResult = Boolean(summary || state.lora.messageKey);
+    get("lora-result-box").hidden = !showResult;
+    if (showResult) {
+      if (summary) {
+        get("lora-result-title").textContent = t(summary.kept_epoch0 ? "loraResultTitleKeptBase" : "loraResultTitleImproved");
+        const devTag = summary.backend === "wgpu" ? "GPU" : "CPU";
+        get("lora-result-metrics").textContent = `${devTag} · ${fixed(summary.elapsed_s, 1)} s · ${summary.n_total_frames} ${t("frames")} · ep ${summary.best_epoch}`;
+        get("lora-result-note").textContent = state.lora.messageKey ? t(state.lora.messageKey) : t(summary.kept_epoch0 ? "loraResultNoteKeptBase" : "loraResultNoteImproved");
+        const alreadyActive = get("model_path").value.trim() === summary.out_onnx;
+        get("lora-apply-latest").hidden = alreadyActive;
+        get("lora-apply-latest").disabled = locked || captureBusy || alreadyActive;
+      } else {
+        get("lora-result-title").textContent = t(state.lora.messageKey);
+        get("lora-result-metrics").textContent = "";
+        get("lora-result-note").textContent = "";
+        get("lora-apply-latest").hidden = true;
+      }
+    }
+    const rawLoraErr = state.lora.error || lora.error || "";
+    get("lora-error").hidden = !rawLoraErr;
+    get("lora-error").textContent = rawLoraErr ? errorMessage(state.language, rawLoraErr) : "";
+    const models = Array.isArray(lora.models) ? lora.models : [];
+    get("lora-models-section").hidden = !models.length;
+    const mKey = JSON.stringify([state.language, locked, running, captureBusy, models.map(m => [m.path, m.active, m.mode, m.created_at, m.n_frames, m.backend, m.kept_epoch0])]);
+    if (mKey !== state.lora.modelsKey) {
+      state.lora.modelsKey = mKey;
+      const list = get("lora-models-list");
+      list.replaceChildren();
+      for (const m of models) {
+        const row = doc.createElement("div");
+        row.setAttribute("class", "lora-model-item");
+        row.setAttribute("data-active", String(m.active === true));
+        const meta = doc.createElement("div");
+        meta.setAttribute("class", "lora-model-meta");
+        const nameEl = doc.createElement("strong");
+        nameEl.textContent = m.name;
+        nameEl.setAttribute("title", m.path);
+        const infoEl = doc.createElement("span");
+        const dt = m.created_at ? m.created_at.replace("T", " ").slice(0, 16) : "";
+        const devTag = m.backend === "wgpu" ? "GPU" : m.backend ? "CPU" : "";
+        infoEl.textContent = [loraModeLabel(m.mode).split(" · ")[0], dt, m.n_frames ? `${m.n_frames} ${t("frames")}` : "", devTag].filter(Boolean).join(" · ");
+        meta.append(nameEl, infoEl);
+        const acts = doc.createElement("div");
+        acts.setAttribute("class", "actions");
+        if (m.active) {
+          const badge = doc.createElement("span");
+          badge.setAttribute("class", "lora-model-active-pill");
+          badge.textContent = t("loraModelActive");
+          acts.append(badge);
+        } else {
+          const useBtn = doc.createElement("button");
+          useBtn.type = "button";
+          useBtn.textContent = t("loraModelUse");
+          useBtn.disabled = locked || running || captureBusy;
+          useBtn.addEventListener("click", () => void applyPersonalModel(m.path));
+          const delBtn = doc.createElement("button");
+          delBtn.type = "button";
+          delBtn.textContent = t("loraModelDelete");
+          delBtn.disabled = locked || running || captureBusy;
+          delBtn.addEventListener("click", () => void deletePersonalModel(m.path));
+          acts.append(useBtn, delBtn);
+        }
+        row.append(meta, acts);
+        list.append(row);
+      }
+    }
+  }
   function renderTraining(current) {
+    renderPersonalLora(current);
     const training = state.status?.training, spec = training?.operations ?? {}, key = JSON.stringify(spec);
     if (key !== specKey) {
       specKey = key; get("train-action").replaceChildren();
@@ -1440,8 +1611,9 @@ export function createApp(doc, options = {}) {
     get("save").disabled = !state.config || Boolean(state.busy) || dlBusy || !state.dirty || state.stoppedByUser;
     get("discard-settings").hidden = !state.dirty || !state.config || state.stoppedByUser;
     get("discard-settings").disabled = Boolean(state.busy) || dlBusy;
-    get("nav-training").hidden = state.status?.training?.available === false;
-    if (state.status?.training?.available === false && state.page === "training") {
+    const trainingPageAvailable = state.status?.personal_lora?.available === true || state.status?.training?.available !== false;
+    get("nav-training").hidden = !trainingPageAvailable;
+    if (!trainingPageAvailable && state.page === "training") {
       state.page = "tracking";
       if (navigation && navigation.location.hash !== "#/tracking") navigation.location.hash = "#/tracking";
     }
@@ -1459,7 +1631,7 @@ export function createApp(doc, options = {}) {
     const error = state.error || state.pollError || state.status?.last_error;
     get("error").hidden = state.stoppedByUser || (!error && !state.errorKey); get("error").textContent = state.errorKey ? t(state.errorKey) : error ? errorMessage(state.language, error) : "";
     const relayEyeErrors = ["eye_left", "eye_right"].map(k => state.status?.cymple_relay?.eyes?.[k]?.error).filter(Boolean);
-    const technicalParts = [...new Set([error, state.calib.error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error, state.status?.model?.personal_head?.recovery_warning].filter(Boolean))];
+    const technicalParts = [...new Set([error, state.calib.error, state.lora.error, state.status?.personal_lora?.error, state.discoveryError, state.relayError, state.status?.cymple_relay?.error, ...relayEyeErrors, state.status?.recording?.error, state.status?.training?.error, state.status?.model?.personal_head?.recovery_warning].filter(Boolean))];
     get("technical-error").textContent = technicalParts.join("\n\n") || "—";
     get("migration").hidden = !state.status?.legacy_configuration_available;
     const owner = `${state.status?.source?.session_id}/${state.status?.output_session_id}`;
@@ -1979,7 +2151,8 @@ export function createApp(doc, options = {}) {
   }
   function navigate(page, updateHash = true) {
     if (!PAGES.includes(page) || state.destroyed) return;
-    if (page === "training" && state.status?.training?.available === false) page = "tracking";
+    const trainingPageAvailable = state.status?.personal_lora?.available === true || state.status?.training?.available !== false;
+    if (page === "training" && !trainingPageAvailable) page = "tracking";
     const prevPage = state.page;
     state.page = page;
     if (prevPage === "recording" && page !== "recording") {
@@ -1998,6 +2171,9 @@ export function createApp(doc, options = {}) {
       }
     }
     render();
+    if (page === "training" && state.status?.personal_lora?.available === true && !state.status?.personal_lora?.running && !state.busy) {
+      void refreshPersonalLora();
+    }
     if (updateHash && navigation && navigation.location.hash !== `#/${page}`) navigation.location.hash = `#/${page}`;
     if (updateHash) { navigation?.scrollTo?.({top: 0, behavior: "auto"}); get("title").focus?.({preventScroll: true}); }
   }
@@ -2039,7 +2215,9 @@ export function createApp(doc, options = {}) {
       loadedId === "76a786a8-b6de-4f18-aaa4-073dd1549277"
     );
     const fileName = path ? path.split(/[\\/]/).pop() : "";
+    const isPersonalModel = state.status?.personal_lora?.active_is_personal === true;
     get("model-name").textContent = !path ? t("noModel")
+      : isPersonalModel ? `${fileName} · ${t("loraTagPersonal")}`
       : isDefaultReady ? `${fileName} · ${t("modelTagLight")}`
       : isLegacyModel ? `${fileName} · ${t("modelTagLegacy")}`
       : fileName;
@@ -2064,6 +2242,8 @@ export function createApp(doc, options = {}) {
     get("default-mirror").placeholder = t("modelMirror");
     get("head-guide").textContent = t("headGuide");
     get("head-guide").hidden = !path;
+    get("lora-guide").hidden = !(state.status?.personal_lora?.available === true) || Boolean(state.status?.capture_control?.sealed_c) || Boolean(state.status?.read_only);
+    get("lora-guide").disabled = state.downloadingDefault || state.stoppedByUser;
     get("head-reset").textContent = t("headReset");
     get("head-status-badge").hidden = !foncEnabled;
     get("head-status-badge").textContent = personalActive
@@ -2250,6 +2430,94 @@ export function createApp(doc, options = {}) {
     if (get(action === "cancel" ? "train-cancel" : "train-start").disabled) return;
     const args = Object.fromEntries([...trainInputs].map(([name, {input}]) => [name, input.type === "number" ? Number(input.value) : input.value.trim()]));
     await control("working", () => requestJson(fetcher, "/api/training", {action, operation: get("train-action").value, args}, 20000));
+  }
+  async function refreshPersonalLora() {
+    if (state.destroyed || state.stoppedByUser || state.status?.personal_lora?.available !== true) return;
+    try {
+      const res = await requestJson(fetcher, "/api/personal-lora", {action: "refresh"}, 10000);
+      if (!state.destroyed && state.status) {
+        state.status.personal_lora = res;
+        render();
+      }
+    } catch {}
+  }
+  async function startPersonalLora() {
+    if (get("lora-start").disabled || state.destroyed) return;
+    state.lora.error = "";
+    state.lora.messageKey = "";
+    state.lora.busyAction = "start";
+    render();
+    try {
+      const res = await requestJson(fetcher, "/api/personal-lora", {
+        action: "start",
+        session_path: state.lora.sessionPath,
+        mode: state.lora.mode,
+        backend: state.lora.backend,
+      }, 20000);
+      if (!state.destroyed && state.status) state.status.personal_lora = res;
+    } catch (error) {
+      if (!state.destroyed) state.lora.error = error.message;
+    } finally {
+      state.lora.busyAction = "";
+      if (!state.destroyed) render();
+    }
+  }
+  async function cancelPersonalLora() {
+    if (get("lora-cancel").disabled || state.destroyed) return;
+    state.lora.busyAction = "cancel";
+    render();
+    try {
+      const res = await requestJson(fetcher, "/api/personal-lora", {action: "cancel"}, 20000);
+      if (!state.destroyed && state.status) state.status.personal_lora = res;
+    } catch (error) {
+      if (!state.destroyed) state.lora.error = error.message;
+    } finally {
+      state.lora.busyAction = "";
+      if (!state.destroyed) render();
+    }
+  }
+  async function applyPersonalModel(modelPath, messageKey = "loraAppliedMsg") {
+    if (!modelPath || state.destroyed || state.busy || state.lora.busyAction) return;
+    state.lora.error = "";
+    state.lora.busyAction = "apply";
+    render();
+    try {
+      // Only update model_path — never touch routing preset, filter parameters, or stale_ms.
+      const saved = await requestJson(fetcher, "/api/config", {model_path: modelPath}, 20000);
+      if (state.destroyed) return;
+      get("model_path").value = modelPath;
+      if (saved) state.config = saved;
+      state.lora.messageKey = messageKey;
+      await pollStatus();
+      await refreshPersonalLora();
+    } catch (error) {
+      if (!state.destroyed) state.lora.error = error.message;
+    } finally {
+      state.lora.busyAction = "";
+      if (!state.destroyed) render();
+    }
+  }
+  async function deletePersonalModel(modelPath) {
+    if (!modelPath || state.destroyed || state.busy || state.lora.busyAction) return;
+    if (typeof globalThis.confirm === "function" && !globalThis.confirm(t("loraDeleteConfirm"))) return;
+    state.lora.error = "";
+    state.lora.busyAction = "delete";
+    render();
+    try {
+      const res = await requestJson(fetcher, "/api/personal-lora", {action: "delete", model_path: modelPath}, 15000);
+      if (!state.destroyed && state.status) state.status.personal_lora = res;
+    } catch (error) {
+      if (!state.destroyed) state.lora.error = error.message;
+    } finally {
+      state.lora.busyAction = "";
+      if (!state.destroyed) render();
+    }
+  }
+  function openLoraCapture() {
+    if (state.status?.read_only || state.status?.capture_control?.sealed_c) return;
+    const presetId = LORA_MODE_TO_PRESET[state.lora.mode] ?? "lora_curated";
+    if (availablePresets().some(p => p.id === presetId)) previewPreset(presetId);
+    navigate("recording");
   }
   async function checkUpdates(manual = false) {
     if (state.checkingUpdate || state.destroyed) return;
@@ -2824,6 +3092,24 @@ export function createApp(doc, options = {}) {
     render();
   });
   get("head-guide").addEventListener("click", () => openCalibGuide());
+  get("lora-guide").addEventListener("click", () => navigate("training"));
+  for (const [id, mode] of [["lora-mode-tongue6", "tongue6"], ["lora-mode-curated24", "curated24"], ["lora-mode-all50", "all50"]]) {
+    get(id).addEventListener("click", () => { if (!get(id).disabled) { state.lora.mode = mode; state.lora.error = ""; render(); } });
+  }
+  get("lora-session").addEventListener("change", () => { state.lora.sessionPath = get("lora-session").value; state.lora.error = ""; render(); });
+  get("lora-backend").addEventListener("change", () => { state.lora.backend = get("lora-backend").value; render(); });
+  get("lora-go-record").addEventListener("click", openLoraCapture);
+  get("lora-refresh").addEventListener("click", () => void refreshPersonalLora());
+  get("lora-start").addEventListener("click", () => void startPersonalLora());
+  get("lora-cancel").addEventListener("click", () => void cancelPersonalLora());
+  get("lora-apply-latest").addEventListener("click", () => {
+    const outPath = state.status?.personal_lora?.summary?.out_onnx;
+    if (outPath) void applyPersonalModel(outPath, "loraAppliedMsg");
+  });
+  get("lora-restore-base").addEventListener("click", () => {
+    const basePath = state.status?.personal_lora?.active_base_model_path;
+    if (basePath) void applyPersonalModel(basePath, "loraRestoredBaseMsg");
+  });
   get("head-reset").addEventListener("click", resetPersonalHead);
   get("calib-reset-group").addEventListener("click", resetPersonalHeadGroup);
   get("calib-reset").addEventListener("click", resetPersonalHead);
@@ -2954,7 +3240,7 @@ export function createApp(doc, options = {}) {
     clearPreview();
     revokeReviewUrls();
   }
-  return {init, destroy, start, stop, save, record, train, cympleRelay, loadReviews, applyReview, checkUpdates, quitService, readForm, pollStatus, pollExpressions, togglePin, clearPins, resetPins, refreshPreview, reportVisual, setLanguage, selectReference, selectPreset, discover, chooseModel, navigate, openCalibGuide, startCalibration, pauseCalibration, resumeCalibration, jumpCalibStep, skipCalibStep, skipCalibRoll, cancelCalibration, resetPersonalHead, resetPersonalHeadGroup, state, rows, trainInputs, morphControls, morphGroups, exprGroups};
+  return {init, destroy, start, stop, save, record, train, refreshPersonalLora, startPersonalLora, cancelPersonalLora, applyPersonalModel, deletePersonalModel, openLoraCapture, cympleRelay, loadReviews, applyReview, checkUpdates, quitService, readForm, pollStatus, pollExpressions, togglePin, clearPins, resetPins, refreshPreview, reportVisual, setLanguage, selectReference, selectPreset, discover, chooseModel, navigate, openCalibGuide, startCalibration, pauseCalibration, resumeCalibration, jumpCalibStep, skipCalibStep, skipCalibRoll, cancelCalibration, resetPersonalHead, resetPersonalHeadGroup, state, rows, trainInputs, morphControls, morphGroups, exprGroups};
 }
 if (typeof document !== "undefined") {
   let storage; try { storage = window.localStorage; } catch {}

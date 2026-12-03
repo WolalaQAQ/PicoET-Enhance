@@ -49,6 +49,7 @@
           <div class="model-actions actions">
             <button id="default-download" type="button"></button>
             <button id="head-guide" type="button"></button>
+            <button id="lora-guide" type="button" hidden></button>
             <button id="head-reset" type="button" hidden></button>
             <a id="dinov3-license" class="subtle-link" target="_blank" rel="noopener" href="https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md">DINOv3 License</a>
           </div>
@@ -182,8 +183,69 @@
 
     <section id="page-training" class="task-page" aria-labelledby="title" hidden>
       <section id="training">
-        <div class="training-intro panel"><span class="training-mark" aria-hidden="true">⏣</span><h2 id="training-title">Train your model</h2><p id="training-help" class="hint"></p><a id="train-go-record" class="button-link" href="#/recording">Record your expressions</a></div>
-        <ol class="training-steps">
+        <div id="lora-panel" class="panel lora-panel">
+          <div class="lora-head">
+            <div>
+              <span id="lora-eyebrow" class="eyebrow">ON-DEVICE PERSONAL FINE-TUNING</span>
+              <h2 id="lora-title">Personal model fine-tuning</h2>
+              <p id="lora-intro" class="hint"></p>
+            </div>
+            <span id="lora-state-pill" class="status-pill" role="status"></span>
+          </div>
+          <div id="lora-base-strip" class="lora-base-strip">
+            <span id="lora-base-badge" class="small-badge"></span>
+            <p id="lora-base-info" class="hint"></p>
+            <button id="lora-restore-base" type="button" hidden>Restore default base model</button>
+          </div>
+          <div class="lora-section">
+            <div class="lora-section-head">
+              <span class="step-number">1</span>
+              <strong id="lora-step1-title">Choose scope &amp; record expressions</strong>
+            </div>
+            <div id="lora-mode-cards" class="preset-cards lora-mode-cards" role="group" aria-labelledby="lora-step1-title">
+              <button id="lora-mode-tongue6" class="preset-card" type="button"><strong id="lora-mode-tongue6-title">Tongue · 10 steps</strong><span id="lora-mode-tongue6-desc"></span></button>
+              <button id="lora-mode-curated24" class="preset-card active" type="button"><strong id="lora-mode-curated24-title">Curated 24 · Recommended</strong><span id="lora-mode-curated24-desc"></span></button>
+              <button id="lora-mode-all50" class="preset-card" type="button"><strong id="lora-mode-all50-title">All 50 targets · 56 steps</strong><span id="lora-mode-all50-desc"></span></button>
+            </div>
+            <div class="lora-session-row">
+              <label class="lora-session-field"><span id="lora-session-label">Recorded session</span><select id="lora-session"></select></label>
+              <div class="actions lora-session-actions">
+                <button id="lora-go-record" type="button">Record with Capture Guide →</button>
+                <button id="lora-refresh" type="button">Refresh</button>
+              </div>
+            </div>
+            <p id="lora-session-hint" class="hint"></p>
+          </div>
+          <div class="lora-section">
+            <div class="lora-section-head">
+              <span class="step-number">2</span>
+              <strong id="lora-step2-title">Fine-tune on this PC &amp; activate</strong>
+            </div>
+            <div class="lora-run-row">
+              <label class="lora-backend-field"><span id="lora-backend-label">Compute device</span><select id="lora-backend"><option id="lora-backend-auto" value="auto">Auto (GPU first, CPU fallback)</option><option id="lora-backend-wgpu" value="wgpu">GPU (DX12 / Vulkan)</option><option id="lora-backend-cpu" value="cpu">CPU (0% GPU load)</option></select></label>
+              <div class="actions lora-run-actions">
+                <button id="lora-start" type="button" disabled>Start personal fine-tuning</button>
+                <button id="lora-cancel" type="button" disabled hidden>Cancel</button>
+              </div>
+            </div>
+            <div id="lora-progress-box" class="lora-progress-box" hidden aria-live="polite">
+              <div class="lora-progress-line"><strong id="lora-progress-phase"></strong><span id="lora-progress-meta" class="hint"></span></div>
+              <progress id="lora-progress" max="30" value="0" aria-label="Fine-tuning progress"></progress>
+            </div>
+            <div id="lora-result-box" class="lora-result-box" hidden role="status">
+              <div class="lora-result-head"><strong id="lora-result-title"></strong><span id="lora-result-metrics" class="hint"></span></div>
+              <p id="lora-result-note" class="hint"></p>
+              <div class="actions"><button id="lora-apply-latest" type="button">Use this personal model</button></div>
+            </div>
+            <p id="lora-error" role="alert" hidden></p>
+          </div>
+          <div id="lora-models-section" class="lora-section lora-models-section" hidden>
+            <div class="lora-section-head"><strong id="lora-models-title">Saved personal models</strong></div>
+            <div id="lora-models-list" class="lora-models-list"></div>
+          </div>
+        </div>
+        <div id="training-legacy-intro" class="training-intro panel"><span class="training-mark" aria-hidden="true">⏣</span><h2 id="training-title">Train your model</h2><p id="training-help" class="hint"></p><a id="train-go-record" class="button-link" href="#/recording">Record your expressions</a></div>
+        <ol id="training-legacy-steps" class="training-steps">
           <li><strong id="train-step-one">Record</strong><span id="train-step-one-help">Record several sessions and refit the headset between them, so the model sees different fits.</span></li>
           <li><strong id="train-step-two">Review</strong><span id="train-step-two-help">Look through the recordings and mark the expressions you can clearly see.</span><a id="train-go-review" href="#/recording">Review recorded images</a></li>
           <li><strong id="train-step-three">Train and validate</strong><span id="train-step-three-help">Train on the reviewed images, then check the model before you use it.</span></li>

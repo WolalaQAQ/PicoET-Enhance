@@ -1,7 +1,7 @@
 //! Ordered capture plans referencing the existing prompts and demonstration assets.
 
 use crate::face_prompts::{make_step, prompt_plan, BilingualText, PromptStep};
-use crate::face_schema::SCHEMA;
+use crate::face_schema::{CHANNELS, SCHEMA};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,7 +90,81 @@ const LIPS_ACTIONS: &[&str] = &[
     "neutral",
 ];
 
-const PRESETS: [PresetDef; 4] = [
+const LORA_TONGUE_ACTIONS: &[&str] = &[
+    "neutral",
+    "JawOpen",
+    "negative_teeth",
+    "TongueOut",
+    "TongueLeft",
+    "TongueRight",
+    "TongueUp",
+    "TongueDown",
+    "TongueRoll",
+    "neutral",
+];
+
+const LORA_CURATED_ACTIONS: &[&str] = &[
+    "neutral",
+    "JawOpen",
+    "MouthClose",
+    "negative_teeth",
+    "TongueOut",
+    "TongueLeft",
+    "TongueRight",
+    "TongueUp",
+    "TongueDown",
+    "TongueRoll",
+    "CheekPuff",
+    "CheekPuffLeft",
+    "CheekPuffRight",
+    "suck_both",
+    "CheekSuckLeft",
+    "CheekSuckRight",
+    "MouthTightenerLeft",
+    "MouthTightenerRight",
+    "MouthLeft",
+    "MouthUpperLeft",
+    "MouthLowerLeft",
+    "MouthRight",
+    "MouthUpperRight",
+    "MouthLowerRight",
+    "MouthFunnel",
+    "LipFunnelUpper",
+    "LipFunnelLower",
+    "MouthSmileL",
+    "MouthSmileR",
+    "MouthFrownL",
+    "MouthFrownR",
+    "MouthUpperUpL",
+    "MouthUpperUpR",
+    "neutral",
+];
+
+const LORA_ALL50_EXTRA_TAIL: &[&str] = &[
+    "suck_both",
+    "negative_teeth",
+    "negative_wide_open",
+    "negative_speech",
+    "neutral",
+];
+
+const PRESETS: [PresetDef; 6] = [
+    PresetDef {
+        id: "lora_tongue",
+        name_zh: "个人微调 · 舌头专项",
+        name_en: "Personal fine-tune · Tongue",
+        desc_zh: "放松、张嘴、露牙微笑对比，以及伸舌、四方向与卷舌，适合约 45 秒快速微调舌头表现。",
+        desc_en: "Relax, jaw open, teeth-smile contrast, tongue out, four directions, and tongue roll for quick ~45 s tongue fine-tuning.",
+        actions: Some(LORA_TONGUE_ACTIONS),
+    },
+    PresetDef {
+        id: "lora_curated",
+        name_zh: "个人微调 · 精选 24 项（推荐）",
+        name_en: "Personal fine-tune · Curated 24 (Recommended)",
+        desc_zh: "覆盖全部 24 项常用模型表情与 5 组双侧组合动作，兼顾单侧与双侧自然度，约 2.5 分钟。",
+        desc_en: "Covers all 24 curated model targets plus 5 bilateral combinations so both unilateral and bilateral expressions stay natural (~2.5 min).",
+        actions: Some(LORA_CURATED_ACTIONS),
+    },
     PresetDef {
         id: "basics",
         name_zh: "基础嘴部",
@@ -129,7 +203,7 @@ pub fn capture_presets() -> Vec<CapturePreset> {
     let prompts = prompt_plan();
     let by_id: HashMap<&str, &PromptStep> =
         prompts.iter().map(|step| (step.id.as_str(), step)).collect();
-    PRESETS
+    let mut out: Vec<CapturePreset> = PRESETS
         .iter()
         .map(|def| {
             let steps = match def.actions {
@@ -143,7 +217,33 @@ pub fn capture_presets() -> Vec<CapturePreset> {
                 steps,
             }
         })
-        .collect()
+        .collect();
+
+    let mut all50_steps = Vec::with_capacity(1 + CHANNELS.len() + LORA_ALL50_EXTRA_TAIL.len());
+    all50_steps.push(by_id["neutral"].clone());
+    for &ch in &CHANNELS {
+        all50_steps.push(by_id[ch].clone());
+    }
+    for &extra in LORA_ALL50_EXTRA_TAIL {
+        all50_steps.push(by_id[extra].clone());
+    }
+    // Insert right after lora_curated (index 2) so all three personal fine-tune presets appear together.
+    out.insert(
+        2,
+        CapturePreset {
+            id: "lora_all50".to_string(),
+            name: BilingualText::new(
+                "个人微调 · 全嘴 50 项",
+                "Personal fine-tune · All 50 targets",
+            ),
+            description: BilingualText::new(
+                "覆盖全部 50 项嘴部形态键、双侧吸腮以及露牙、张嘴、说话对比，约 4 分钟。",
+                "Covers all 50 mouth morph targets plus bilateral cheek suck, teeth smile, wide-open, and natural speech (~4 min).",
+            ),
+            steps: all50_steps,
+        },
+    );
+    out
 }
 
 pub fn capture_preset(preset_id: &str) -> Result<CapturePreset, String> {

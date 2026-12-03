@@ -2802,3 +2802,141 @@ test("default model download persists model_path even when status snapshot is st
   assert.equal(f.el("head-progress").textContent, messages.en.headRecovered);
   assert.match(f.el("technical-error").textContent, /backed up to x\.json\.corrupt/);
 });
+
+
+test("personal LoRA fine-tuning keeps Train tab available without Python, jumps to Capture Guide presets, and runs start/progress/cancel/apply without mutating routing or filter", async t => {
+  const f = setup(t);
+  f.server.presets = [
+    {id: "lora_tongue", name: {en: "Personal fine-tune · Tongue", zh: "个人微调 · 舌头专项"}, description: {en: "Tongue", zh: "舌头"}, steps: [f.server.reference.poses[0]]},
+    {id: "lora_curated", name: {en: "Personal fine-tune · Curated 24", zh: "个人微调 · 精选 24 项"}, description: {en: "Curated", zh: "精选"}, steps: [f.server.reference.poses[0]]},
+    {id: "lora_all50", name: {en: "Personal fine-tune · All 50", zh: "个人微调 · 全嘴 50 项"}, description: {en: "All 50", zh: "全嘴"}, steps: [f.server.reference.poses[0]]},
+    ...f.server.presets,
+  ];
+  f.server.config.mouth_mode = "hybrid";
+  f.server.config.filter_enabled = true;
+  f.server.config.filter_min_cutoff = 6.5;
+  f.server.config.stale_ms = 420;
+  f.server.status.training = {state: "idle", running: false, available: false, operations: {}, log_tail: []};
+  const basePath = "D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx";
+  const personalPath = "D:/data/models/personal/pico_mouth50_personal_curated24_20261203.onnx";
+  f.server.status.personal_lora = {
+    available: true, running: false, state: "idle", mode: null, backend_req: null, session_path: null,
+    progress: null, summary: null, error: null, has_hardware_gpu: true,
+    base_model: {path: basePath, compatible: true, from_personal_parent: false, error: null},
+    active_is_personal: false, active_base_model_path: null,
+    sessions: [
+      {session_id: "s_good", path: "D:/data/recordings/s_good/samples.jsonl", dir: "D:/data/recordings/s_good", preset_id: "lora_curated", created_at: "2026-12-03T10:00:00Z", usable_frames: 360, unique_steps: 34, has_neutral: true, suggested_mode: "curated24"},
+      {session_id: "s_bad", path: "D:/data/recordings/s_bad/samples.jsonl", dir: "D:/data/recordings/s_bad", preset_id: "basics", created_at: "2026-12-02T10:00:00Z", usable_frames: 40, unique_steps: 4, has_neutral: false, suggested_mode: "tongue6"},
+    ],
+    models: [],
+  };
+  const loraRequests = [];
+  f.server.before = (path, opts) => {
+    if (path === "/api/personal-lora") {
+      const body = JSON.parse(opts.body);
+      loraRequests.push(body);
+      if (body.action === "start") {
+        f.server.status.personal_lora.running = true;
+        f.server.status.personal_lora.state = "running";
+        f.server.status.personal_lora.progress = {phase: "training", epoch: 12, total_epochs: 30, backend: "wgpu", n_frames: 360, ep0_score: 0.55, best_score: 0.72, best_epoch: 12, elapsed_s: 14.5};
+      } else if (body.action === "cancel") {
+        f.server.status.personal_lora.running = false;
+        f.server.status.personal_lora.state = "cancelled";
+      } else if (body.action === "delete") {
+        f.server.status.personal_lora.models = f.server.status.personal_lora.models.filter(m => m.path !== body.model_path);
+      }
+      return Response.json(f.server.status.personal_lora);
+    }
+    return null;
+  };
+
+  await f.app.init();
+  // Train tab stays visible in zero-Python release builds because personal_lora is available.
+  assert.equal(f.el("nav-training").hidden, false);
+  assert.equal(f.el("lora-guide").hidden, false);
+  f.app.navigate("training");
+  assert.equal(f.el("lora-panel").hidden, false);
+  assert.equal(f.el("training-legacy-intro").hidden, true);
+  assert.equal(f.el("training-tools").hidden, true);
+  assert.equal(f.el("lora-start").disabled, false);
+
+  // Selecting a session without neutral disables Start and shows a warning.
+  f.el("lora-session").value = "D:/data/recordings/s_bad/samples.jsonl";
+  f.el("lora-session").emit("change");
+  assert.equal(f.el("lora-start").disabled, true);
+  assert.equal(f.el("lora-session-hint").textContent, messages.en.loraSessionNoNeutral);
+
+  // Switch back to good session, choose tongue6, and jump to Capture Guide preset.
+  f.el("lora-session").value = "D:/data/recordings/s_good/samples.jsonl";
+  f.el("lora-session").emit("change");
+  f.el("lora-mode-tongue6").emit("click");
+  f.el("lora-go-record").emit("click");
+  assert.equal(f.app.state.page, "recording");
+  assert.equal(f.app.state.selectedPreset, "lora_tongue");
+
+  // Return to training, switch to curated24, start, verify live progress & cancel.
+  f.app.navigate("training");
+  f.el("lora-mode-curated24").emit("click");
+  await f.app.startPersonalLora();
+  assert.equal(loraRequests.at(-1).action, "start");
+  assert.equal(loraRequests.at(-1).mode, "curated24");
+  assert.equal(f.el("lora-progress-box").hidden, false);
+  assert.match(f.el("lora-progress-phase").textContent, /12 \/ 30/);
+  assert.match(f.el("lora-progress-meta").textContent, /GPU/);
+  assert.equal(f.el("lora-cancel").hidden, false);
+  await f.app.cancelPersonalLora();
+  assert.equal(loraRequests.at(-1).action, "cancel");
+  assert.equal(f.el("lora-progress-box").hidden, true);
+
+  // Simulate completion and click "Use this personal model" — ONLY model_path is sent!
+  f.server.status.personal_lora.running = false;
+  f.server.status.personal_lora.state = "completed";
+  f.server.status.personal_lora.summary = {
+    mode: "curated24", backend: "wgpu", n_total_frames: 360, elapsed_s: 52.3,
+    best_epoch: 24, kept_epoch0: false, out_onnx: personalPath, out_json: personalPath.replace(".onnx", ".json"),
+  };
+  f.server.status.personal_lora.models = [
+    {path: personalPath, name: "pico_mouth50_personal_curated24_20261203.onnx", mode: "curated24", created_at: "2026-12-03T10:15:00Z", base_model_path: basePath, kept_epoch0: false, best_epoch: 24, n_frames: 360, backend: "wgpu", active: false},
+  ];
+  await f.app.pollStatus();
+  assert.equal(f.el("lora-result-box").hidden, false);
+  assert.equal(f.el("lora-result-title").textContent, messages.en.loraResultTitleImproved);
+  assert.equal(f.el("lora-apply-latest").hidden, false);
+
+  await f.app.applyPersonalModel(personalPath);
+  const cfgPost = f.server.calls.filter(c => c.path === "/api/config" && c.method === "POST").at(-1);
+  assert.deepEqual(JSON.parse(cfgPost.body), {model_path: personalPath});
+  assert.equal(f.server.config.mouth_mode, "hybrid");
+  assert.equal(f.server.config.filter_min_cutoff, 6.5);
+  assert.equal(f.server.config.stale_ms, 420);
+
+  // When active model is personal, Restore base model is visible and also only mutates model_path.
+  f.server.status.personal_lora.active_is_personal = true;
+  f.server.status.personal_lora.active_base_model_path = basePath;
+  f.server.status.personal_lora.base_model.from_personal_parent = true;
+  await f.app.pollStatus();
+  assert.equal(f.el("lora-restore-base").hidden, false);
+  assert.match(f.el("model-name").textContent, /Personal fine-tuned/);
+  await f.app.applyPersonalModel(basePath, "loraRestoredBaseMsg");
+  const restorePost = f.server.calls.filter(c => c.path === "/api/config" && c.method === "POST").at(-1);
+  assert.deepEqual(JSON.parse(restorePost.body), {model_path: basePath});
+
+  // Bilingual zh-CN switch translates panel labels and known errors cleanly.
+  f.app.setLanguage("zh-CN");
+  assert.equal(f.el("lora-title").textContent, messages["zh-CN"].loraTitle);
+  assert.equal(errorMessage("zh-CN", "Incompatible model for personal fine-tuning: missing initializer"), messages["zh-CN"].loraErrIncompatible);
+  assert.equal(errorMessage("en", "No hardware GPU adapter was detected for GPU fine-tuning"), messages.en.loraErrNoGpu);
+});
+
+test("createTauriFetcher maps /api/personal-lora to personal_lora_action", async () => {
+  const calls = [];
+  const fetcher = createTauriFetcher({
+    async invoke(command, args) {
+      calls.push({command, args});
+      return {available: true, running: false, state: "idle"};
+    },
+  });
+  const res = await requestJson(fetcher, "/api/personal-lora", {action: "refresh"});
+  assert.equal(res.available, true);
+  assert.deepEqual(calls, [{command: "personal_lora_action", args: {payload: {action: "refresh"}}}]);
+});

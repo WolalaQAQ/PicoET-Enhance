@@ -18,6 +18,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+picoet-personal-lora = { path = "../personal-lora" }
 tempfile = "3"
 base64 = "0.22"
 sha2 = "0.10"

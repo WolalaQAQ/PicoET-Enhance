@@ -13,6 +13,7 @@ pub mod face_schema;
 mod feature_head;
 pub mod fonc_online;
 pub mod npz_replay;
+pub mod personal_lora;
 pub mod personalization;
 pub mod runtime;
 pub mod state;
@@ -26,6 +27,7 @@ use crate::capture_control::{CaptureControl, LANCameraSource};
 use crate::cymple_relay::CympleEyeRelay;
 use crate::discovery::DiscoveryResult;
 use crate::face_presets::{capture_continuation, SEALED_PROFILES};
+use crate::personal_lora::{PersonalLoraRunner, StartPersonalLoraRequest};
 use crate::runtime::{RecordingActionOptions, Runtime, RuntimeConfig, StartRequest};
 use crate::updater::{UpdateChecker, UpdateInfo};
 use serde_json::{json, Map, Value};
@@ -245,6 +247,7 @@ pub struct AppState {
     runtime: Arc<Runtime>,
     capture: Arc<CaptureControl>,
     relay: CympleEyeRelay,
+    personal_lora: Arc<PersonalLoraRunner>,
     updater: UpdateChecker,
     runtime_control: Mutex<()>,
     exiting: AtomicBool,
@@ -313,16 +316,19 @@ impl AppState {
             continuation,
             sealed_preset,
         ));
-        let relay_config = config_path
+        let data_root = config_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join("cymple_relay.json");
+            .to_path_buf();
+        let relay_config = data_root.join("cymple_relay.json");
         let relay = CympleEyeRelay::new(Some(relay_config));
+        let personal_lora = Arc::new(PersonalLoraRunner::new(data_root));
 
         Ok(Self {
             runtime,
             capture,
             relay,
+            personal_lora,
             updater: UpdateChecker::new(),
             runtime_control: Mutex::new(()),
             exiting: AtomicBool::new(false),
@@ -350,6 +356,7 @@ impl AppState {
         self.runtime.is_active_or_starting()
             || self.capture.is_active()
             || self.relay.is_active_or_starting()
+            || self.personal_lora.is_running()
             || self.active_downloads.load(Ordering::Acquire) > 0
             || self.active_relay_starts.load(Ordering::Acquire) > 0
     }
@@ -414,8 +421,13 @@ impl AppState {
     fn combined_status(&self) -> Value {
         self.sync_tray_enabled();
         let mut status = self.capture.status();
+        let current_model = self.runtime.config().model_path;
         if let Some(obj) = status.as_object_mut() {
             obj.insert("cymple_relay".to_string(), self.relay.status());
+            obj.insert(
+                "personal_lora".to_string(),
+                self.personal_lora.status(&current_model),
+            );
         }
         status
     }
@@ -688,6 +700,37 @@ impl AppState {
         self.runtime.train(action, operation, args)
     }
 
+    fn handle_personal_lora_action(&self, payload: Value) -> Result<Value, String> {
+        self.check_not_exiting()?;
+        self.check_not_sealed_c("This workbench is only for sealed C capture")?;
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "JSON object required".to_string())?;
+        let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let current_model = self.runtime.config().model_path;
+        match action {
+            "refresh" => Ok(self.personal_lora.refresh(&current_model)),
+            "cancel" => Ok(self.personal_lora.cancel(&current_model)),
+            "start" => {
+                self.check_capture_not_active()?;
+                let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
+                self.check_not_exiting()?;
+                self.check_capture_not_active()?;
+                let req: StartPersonalLoraRequest =
+                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                self.personal_lora.start(req, &current_model)
+            }
+            "delete" => {
+                let model_path = obj
+                    .get("model_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.personal_lora.delete_model(model_path, &current_model)
+            }
+            _ => Err("Unknown personal fine-tuning action".to_string()),
+        }
+    }
+
     fn handle_cymple_relay_action(&self, payload: Value) -> Result<Value, String> {
         self.check_not_exiting()?;
         self.check_not_sealed_c("This workbench is only for sealed C capture")?;
@@ -740,6 +783,7 @@ impl AppState {
 
     fn shutdown_all(&self) {
         let _ = self.runtime.cancel_training();
+        self.personal_lora.close();
         self.capture.close();
         self.relay.close();
         let _guard = self.runtime_control.lock();
@@ -1445,6 +1489,7 @@ async fn download_default(
         let res = default_model::download(&root, &mirror);
         if res.is_ok() {
             state_arc.runtime.refresh_model_file_exists();
+            state_arc.personal_lora.invalidate_cache();
         }
         res
     })
@@ -1560,6 +1605,17 @@ async fn training_action(
 ) -> Result<Value, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || state.handle_training_action(payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn personal_lora_action(
+    payload: Value,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.handle_personal_lora_action(payload))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1820,6 +1876,7 @@ pub fn run_with_options(opts: StudioLaunchOptions) {
             recording_display,
             recording_review,
             training_action,
+            personal_lora_action,
             cymple_relay_action,
             stop_runtime,
             set_tray_language,
