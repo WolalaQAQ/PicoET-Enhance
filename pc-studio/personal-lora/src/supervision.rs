@@ -3,6 +3,7 @@ use image::imageops::FilterType;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -525,7 +526,7 @@ struct SampleRow {
     #[serde(default)]
     mouth_sensor_ns: Option<i64>,
     #[serde(default)]
-    source_seq: Option<i64>,
+    source_seq: Option<u64>,
 }
 
 impl SampleRow {
@@ -533,17 +534,16 @@ impl SampleRow {
         self.prompt_candidate.as_ref().and_then(|c| c.step_id())
     }
 
-    fn effective_step(&self, prefer_candidate_only: bool) -> Option<&str> {
-        if prefer_candidate_only {
+    fn effective_step(&self, strict_candidate_only: bool) -> Option<&str> {
+        if strict_candidate_only {
             return self.candidate_step();
         }
         self.candidate_step()
             .or_else(|| self.action.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| self.prompt_id.as_deref().filter(|s| !s.is_empty()))
     }
 
-    fn is_usable_phase(&self, prefer_candidate_only: bool) -> bool {
-        if prefer_candidate_only {
+    fn is_usable_phase(&self, strict_candidate_only: bool) -> bool {
+        if strict_candidate_only {
             return self.candidate_step().is_some();
         }
         let p = self
@@ -555,17 +555,84 @@ impl SampleRow {
     }
 }
 
-/// Parse all non-excluded, non-evaluation-only rows from a `samples.jsonl` file.
-/// When ANY row carries a `prompt_candidate` marker (true for all guided PC Studio captures),
-/// restrict strictly to steady-state `prompt_candidate` frames so reaction ramp-up, release-tail,
-/// paused, and skipped-step frames never contaminate training or validation.
-fn parse_usable_rows(samples_jsonl: &Path) -> Result<(Vec<SampleRow>, bool)> {
-    let content = fs::read_to_string(samples_jsonl)
-        .with_context(|| format!("failed to read {}", samples_jsonl.display()))?;
-    let mut rows = Vec::new();
-    let mut has_any_candidate = false;
+/// Parsed session-level manifest metadata enforcing sealed-archive and guided-capture rules.
+#[derive(Debug, Clone)]
+pub struct SessionManifestInfo {
+    pub is_guided: bool,
+    pub preset_id: Option<String>,
+    pub created_at: Option<String>,
+}
 
-    for (line_no, line) in content.lines().enumerate() {
+/// Strictly validate `manifest.json` if present in `session_dir`.
+/// Rejects unreadable/corrupt manifests and any sealed evaluation (`evaluation_only`, `sealed_c`, role `C`) archive.
+pub fn validate_session_manifest(session_dir: &Path) -> Result<Option<SessionManifestInfo>> {
+    let manifest_path = session_dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read session manifest {}", manifest_path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in session manifest {}", manifest_path.display()))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("session manifest root is not a JSON object"))?;
+    let eval_only = obj.get("evaluation_only").and_then(|x| x.as_bool()).unwrap_or(false);
+    let sealed_c = obj.get("sealed_c").and_then(|x| x.as_bool()).unwrap_or(false);
+    let role_c = obj
+        .get("observability_role")
+        .and_then(|x| x.as_str())
+        .is_some_and(|r| r.eq_ignore_ascii_case("C"));
+    if eval_only || sealed_c || role_c {
+        bail!("Sealed evaluation archives cannot be used for personal fine-tuning.");
+    }
+    let preset_id = obj
+        .get("capture_plan")
+        .and_then(|cp| cp.get("id").or_else(|| cp.get("preset_id")))
+        .and_then(|x| x.as_str())
+        .or_else(|| obj.get("preset_id").and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let is_guided = obj.get("capture_plan").is_some_and(|cp| !cp.is_null())
+        || preset_id.is_some()
+        || obj.get("guide_enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let created_at = obj
+        .get("created_utc")
+        .or_else(|| obj.get("started_at"))
+        .or_else(|| obj.get("created_at"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Ok(Some(SessionManifestInfo {
+        is_guided,
+        preset_id,
+        created_at,
+    }))
+}
+
+/// Parse all non-excluded, non-evaluation-only rows from a `samples.jsonl` file.
+/// Guided PC Studio recordings (indicated by manifest `capture_plan` or any row with `prompt_id`/`prompt_phase`/`prompt_candidate`)
+/// ALWAYS require confirmed steady-state `prompt_candidate` frames and NEVER fall back to raw `prompt_id` when zero candidates exist.
+fn parse_usable_rows(
+    samples_jsonl: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<SampleRow>, bool)> {
+    let session_root = samples_jsonl.parent().unwrap_or_else(|| Path::new("."));
+    let manifest_info = validate_session_manifest(session_root)?;
+    let manifest_guided = manifest_info.as_ref().is_some_and(|m| m.is_guided);
+
+    let file = fs::File::open(samples_jsonl)
+        .with_context(|| format!("failed to read {}", samples_jsonl.display()))?;
+    let reader = BufReader::new(file);
+    let mut rows = Vec::new();
+    let mut is_guided_schema = manifest_guided;
+
+    for (line_no, line_res) in reader.lines().enumerate() {
+        if line_no % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("Personal fine-tuning cancelled");
+        }
+        let line = line_res
+            .with_context(|| format!("failed to read line {} of {}", line_no + 1, samples_jsonl.display()))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -580,32 +647,48 @@ fn parse_usable_rows(samples_jsonl: &Path) -> Result<(Vec<SampleRow>, bool)> {
         if row.evaluation_only.unwrap_or(false) {
             bail!("Sealed evaluation archives cannot be used for personal fine-tuning.");
         }
+        if row.prompt_candidate.is_some()
+            || row.prompt_id.as_deref().is_some_and(|s| !s.is_empty())
+            || row.prompt_phase.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            is_guided_schema = true;
+        }
         if row.review_excluded.unwrap_or(false) {
             continue;
-        }
-        if row.candidate_step().is_some() {
-            has_any_candidate = true;
         }
         rows.push(row);
     }
 
-    Ok((rows, has_any_candidate))
+    Ok((rows, is_guided_schema))
 }
 
-fn resolve_session_image_path(session_root: &Path, rel_or_abs: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(rel_or_abs);
+fn resolve_session_image_path(canon_session_root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(rel_path);
     if p.is_absolute() {
-        return Ok(p);
+        bail!(
+            "Unsafe absolute image path '{}' is not allowed outside session directory",
+            rel_path
+        );
     }
     for comp in p.components() {
         if matches!(comp, Component::ParentDir | Component::Prefix(_) | Component::RootDir) {
             bail!(
                 "Unsafe relative image path '{}' escapes session directory",
-                rel_or_abs
+                rel_path
             );
         }
     }
-    Ok(session_root.join(p))
+    let joined = canon_session_root.join(&p);
+    let canon_target = fs::canonicalize(&joined).with_context(|| {
+        format!("failed to resolve session image {}", joined.display())
+    })?;
+    if !canon_target.starts_with(canon_session_root) {
+        bail!(
+            "Unsafe image path '{}' resolves outside session directory",
+            rel_path
+        );
+    }
+    Ok(canon_target)
 }
 
 /// Fast metadata summary of a PC Studio recording's `samples.jsonl` (without decoding images).
@@ -622,7 +705,7 @@ pub struct CaptureInspection {
 
 /// Inspect a PC Studio `samples.jsonl` without loading images so the UI can show readiness & suggested mode.
 pub fn inspect_capture_jsonl(samples_jsonl: &Path) -> Result<CaptureInspection> {
-    let (rows, use_candidates_only) = parse_usable_rows(samples_jsonl)?;
+    let (rows, use_candidates_only) = parse_usable_rows(samples_jsonl, None)?;
     let mut step_counts: HashMap<String, usize> = HashMap::new();
     let mut total_usable_frames = 0usize;
 
@@ -697,7 +780,23 @@ impl LoadedDataset {
     }
 }
 
+const MAX_IMAGE_DIM: u32 = 2048;
+const MAX_UNIQUE_STEPS: usize = 256;
+const MAX_TOTAL_FRAMES: usize = 4096;
+
 pub fn load_grayscale_400(path: &Path) -> Result<Vec<u8>> {
+    let (w, h) = image::image_dimensions(path)
+        .with_context(|| format!("failed to read image dimensions {}", path.display()))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        bail!(
+            "Unsupported image dimensions {}x{} in {} (max {}x{})",
+            w,
+            h,
+            path.display(),
+            MAX_IMAGE_DIM,
+            MAX_IMAGE_DIM
+        );
+    }
     let img = image::open(path)
         .with_context(|| format!("failed to open image {}", path.display()))?
         .into_luma8();
@@ -721,7 +820,9 @@ pub fn load_capture_jsonl_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> Result<LoadedDataset> {
     let root = samples_jsonl.parent().unwrap_or_else(|| Path::new("."));
-    let (raw_rows, use_candidates_only) = parse_usable_rows(samples_jsonl)?;
+    let canon_root = fs::canonicalize(root)
+        .with_context(|| format!("failed to canonicalize session dir {}", root.display()))?;
+    let (raw_rows, use_candidates_only) = parse_usable_rows(samples_jsonl, cancel)?;
 
     let mut step_order: Vec<String> = Vec::new();
     let mut by_step: HashMap<String, Vec<SampleRow>> = HashMap::new();
@@ -735,6 +836,9 @@ pub fn load_capture_jsonl_cancellable(
         };
         let step_s = step.to_string();
         if !by_step.contains_key(&step_s) {
+            if step_order.len() >= MAX_UNIQUE_STEPS {
+                bail!("Recording exceeds maximum supported action groups ({MAX_UNIQUE_STEPS})");
+            }
             step_order.push(step_s.clone());
         }
         by_step.entry(step_s).or_default().push(row);
@@ -745,7 +849,13 @@ pub fn load_capture_jsonl_cancellable(
 
     for step in step_order {
         let mut rows = by_step.remove(&step).unwrap();
-        rows.sort_by_key(|r| r.mouth_sensor_ns.or(r.source_seq).unwrap_or(0));
+        // Sort only when a single uniform timebase is present across the whole step group;
+        // otherwise preserve the recording ledger order instead of mixing nanoseconds with seq numbers.
+        if rows.iter().all(|r| r.mouth_sensor_ns.is_some()) {
+            rows.sort_by_key(|r| r.mouth_sensor_ns.unwrap_or(0));
+        } else if rows.iter().all(|r| r.source_seq.is_some()) {
+            rows.sort_by_key(|r| r.source_seq.unwrap_or(0));
+        }
         let selected: Vec<&SampleRow> = if max_per_step > 0 && rows.len() > max_per_step {
             let n = rows.len();
             if max_per_step == 1 {
@@ -767,7 +877,10 @@ pub fn load_capture_jsonl_cancellable(
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 bail!("Personal fine-tuning cancelled");
             }
-            let full_path = resolve_session_image_path(root, &r.image)?;
+            if images_u8.len() >= MAX_TOTAL_FRAMES {
+                bail!("Recording exceeds maximum supported training frames ({MAX_TOTAL_FRAMES})");
+            }
+            let full_path = resolve_session_image_path(&canon_root, &r.image)?;
             let arr = load_grayscale_400(&full_path)?;
             images_u8.push(arr);
             actions.push(step.clone());
@@ -829,6 +942,39 @@ mod tests {
 
         // Relative path traversal must be rejected
         assert!(resolve_session_image_path(&dir, "../escape.jpg").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_guided_zero_candidates_never_falls_back_to_raw_prompt_id_and_rejects_role_c() {
+        let dir = std::env::temp_dir().join(format!(
+            "picoet_lora_zero_cand_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("samples.jsonl");
+        let lines = [
+            r#"{"image":"images/f0.jpg","prompt_id":"neutral","prompt_phase":"hold","source_seq":1}"#,
+            r#"{"image":"images/f1.jpg","prompt_id":"TongueDown","prompt_phase":"hold","prompt_candidate":{"prompt_id":"TongueDown"},"review_excluded":true,"source_seq":2}"#,
+        ];
+        fs::write(&jsonl, lines.join("\n")).unwrap();
+        let info = inspect_capture_jsonl(&jsonl).unwrap();
+        assert_eq!(info.total_usable_frames, 0, "Zero-candidate guided capture must not fall back to raw prompt_id");
+
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"observability_role":"C","capture_plan":{"preset_id":"sealed"}}"#,
+        )
+        .unwrap();
+        let err = inspect_capture_jsonl(&jsonl).unwrap_err().to_string();
+        assert!(err.contains("Sealed evaluation archives"), "unexpected err: {err}");
+
+        let canon = fs::canonicalize(&dir).unwrap();
+        let abs_err = resolve_session_image_path(&canon, r"C:\Windows\System32\cmd.exe")
+            .unwrap_err()
+            .to_string();
+        assert!(abs_err.contains("Unsafe absolute image path"), "unexpected err: {abs_err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

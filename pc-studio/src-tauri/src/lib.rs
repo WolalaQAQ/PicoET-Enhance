@@ -751,32 +751,39 @@ impl AppState {
                 let current_model = self.runtime.config().model_path;
                 // Perform slow recording/ONNX validation outside runtime_control.
                 let prepared = self.personal_lora.prepare_start(req, &current_model)?;
-                let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
-                self.check_not_exiting()?;
-                self.check_capture_not_active()?;
-                self.check_personal_lora_not_running()?;
-                if self.runtime.is_active_or_starting() {
-                    return Err(
-                        "Stop live tracking before starting personal model fine-tuning".to_string(),
-                    );
-                }
-                if self.active_downloads.load(Ordering::Acquire) > 0 {
-                    return Err(
-                        "Wait for the model download to finish before starting fine-tuning".to_string(),
-                    );
-                }
-                let locked_model = self.runtime.config().model_path;
-                self.personal_lora.spawn_prepared(prepared, &locked_model)
+                let locked_model = {
+                    let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
+                    self.check_not_exiting()?;
+                    self.check_capture_not_active()?;
+                    if self.runtime.is_active_or_starting() {
+                        return Err(
+                            "Stop live tracking before starting personal model fine-tuning".to_string(),
+                        );
+                    }
+                    if self.active_downloads.load(Ordering::Acquire) > 0 {
+                        return Err(
+                            "Wait for the model download to finish before starting fine-tuning".to_string(),
+                        );
+                    }
+                    let lm = self.runtime.config().model_path;
+                    self.personal_lora.spawn_prepared(prepared, &lm)?;
+                    lm
+                };
+                Ok(self.personal_lora.status(&locked_model))
             }
             "delete" => {
                 let model_path = obj
                     .get("model_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
-                self.check_not_exiting()?;
-                let current_model = self.runtime.config().model_path;
-                self.personal_lora.delete_model(model_path, &current_model)
+                let current_model = {
+                    let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
+                    self.check_not_exiting()?;
+                    let cm = self.runtime.config().model_path;
+                    self.personal_lora.delete_model_files(model_path, &cm)?;
+                    cm
+                };
+                Ok(self.personal_lora.refresh(&current_model))
             }
             _ => Err("Unknown personal fine-tuning action".to_string()),
         }

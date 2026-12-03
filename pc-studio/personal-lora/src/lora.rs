@@ -382,16 +382,21 @@ mod tests {
                 + lora.base_bias.clone().unwrap().unsqueeze::<2>()),
         );
 
-        let max_diff_1 = y_lora
-            .iter()
-            .zip(y_merged.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let max_diff_2 = y_eval
-            .iter()
-            .zip(y_merged.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let checked_max_diff = |xs: &[f32], ys: &[f32]| -> f32 {
+            let mut m = 0.0f32;
+            for (&a, &b) in xs.iter().zip(ys.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    return f32::INFINITY;
+                }
+                let d = (a - b).abs();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+        let max_diff_1 = checked_max_diff(&y_lora, &y_merged);
+        let max_diff_2 = checked_max_diff(&y_eval, &y_merged);
         assert!(max_diff_1 < 1e-6, "LoRALinear merge parity diff too high: {}", max_diff_1);
         assert!(max_diff_2 < 1e-6, "LoRALinear eval merge parity diff too high: {}", max_diff_2);
     }
@@ -441,16 +446,21 @@ mod tests {
         );
         let y_merged = to_vec_f32(&merged_layer.forward_base_nchw(x_inner));
 
-        let max_diff_1 = y_lora
-            .iter()
-            .zip(y_merged.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let max_diff_2 = y_eval
-            .iter()
-            .zip(y_merged.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let checked_max_diff = |xs: &[f32], ys: &[f32]| -> f32 {
+            let mut m = 0.0f32;
+            for (&a, &b) in xs.iter().zip(ys.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    return f32::INFINITY;
+                }
+                let d = (a - b).abs();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+        let max_diff_1 = checked_max_diff(&y_lora, &y_merged);
+        let max_diff_2 = checked_max_diff(&y_eval, &y_merged);
         assert!(max_diff_1 < 1e-6, "LoRAConv1x1 merge parity diff too high: {}", max_diff_1);
         assert!(max_diff_2 < 1e-6, "LoRAConv1x1 eval merge parity diff too high: {}", max_diff_2);
     }

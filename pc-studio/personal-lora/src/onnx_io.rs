@@ -3,10 +3,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use prost::encoding::{WireType, decode_key, decode_varint, encode_key, encode_varint, skip_field};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// ONNX TensorProto DataType enum values we care about.
@@ -60,6 +61,9 @@ impl OnnxTensor {
                 expected
             );
         }
+        if !self.float_data.iter().all(|v| v.is_finite()) {
+            bail!("Tensor '{}' contains non-finite float values (NaN or Inf)", self.name);
+        }
         Ok(&self.float_data)
     }
 }
@@ -70,6 +74,7 @@ pub struct OnnxWeights {
     pub initializers: HashMap<String, OnnxTensor>,
     pub initializer_order: Vec<String>,
     pub constants: HashMap<String, OnnxTensor>,
+    pub op_types: HashSet<String>,
     pub node_count: usize,
 }
 
@@ -388,6 +393,7 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
     let mut initializers = HashMap::new();
     let mut initializer_order = Vec::new();
     let mut constants = HashMap::new();
+    let mut op_types = HashSet::new();
     let mut node_count = 0usize;
 
     while !gbuf.is_empty() {
@@ -397,6 +403,9 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
             (1, WireType::LengthDelimited) => {
                 let nbytes = read_len_delimited(&mut gbuf)?;
                 node_count += 1;
+                if let Some(op) = peek_node_op_type(nbytes)? {
+                    op_types.insert(op);
+                }
                 if let Some((out_name, tensor)) = parse_constant_node(nbytes)? {
                     constants.insert(out_name, tensor);
                 }
@@ -419,6 +428,7 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
         initializers,
         initializer_order,
         constants,
+        op_types,
         node_count,
     })
 }
@@ -530,6 +540,21 @@ const REQUIRED_COMPAT_TENSORS: &[(&str, &[i64])] = &[
     ("onnx::Clip_598", &[50, 1]),
 ];
 
+fn peek_node_op_type(mut buf: &[u8]) -> Result<Option<String>> {
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).context("NodeProto peek decode_key")?;
+        if tag == 4 && wire_type == WireType::LengthDelimited {
+            let bytes = read_len_delimited(&mut buf)?;
+            return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
+        }
+        skip_field(wire_type, tag, &mut buf, prost::encoding::DecodeContext::default())
+            .context("NodeProto peek skip")?;
+    }
+    Ok(None)
+}
+
+const REQUIRED_COMPAT_OPS: &[&str] = &["Conv", "MatMul", "Add", "Mul", "Div", "Clip", "Sigmoid"];
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BaseModelInfo {
     pub compatible: bool,
@@ -539,19 +564,29 @@ pub struct BaseModelInfo {
     pub onnx_sha256: Option<String>,
 }
 
-/// Validate that `(base_onnx, base_json)` is a compatible Lite v2 ConvNeXt-Femto model
-/// with the exact 384-d cosine-head ONNX graph supported by personal LoRA patching.
-pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Result<BaseModelInfo> {
+/// Immutable in-memory snapshot of a validated base model (ONNX + sidecar JSON).
+/// Loaded once per job so validation, training, and export never suffer disk TOCTOU.
+#[derive(Debug, Clone)]
+pub struct BaseModelSnapshot {
+    pub info: BaseModelInfo,
+    pub onnx_bytes: Vec<u8>,
+    pub sidecar_raw: String,
+    pub onnx_sha256: String,
+    pub weights: OnnxWeights,
+}
+
+/// Load and validate `(base_onnx, base_json)` into a single immutable snapshot.
+pub fn load_compatible_base_snapshot(base_onnx: &Path, base_json: &Path) -> Result<BaseModelSnapshot> {
     if !base_onnx.is_file() {
         bail!("Base ONNX model not found: {}", base_onnx.display());
     }
     if !base_json.is_file() {
         bail!("Adjacent model manifest JSON not found: {}", base_json.display());
     }
-    let meta_raw = fs::read_to_string(base_json)
+    let sidecar_raw = fs::read_to_string(base_json)
         .with_context(|| format!("failed to read model manifest {}", base_json.display()))?;
     let meta: serde_json::Value =
-        serde_json::from_str(&meta_raw).context("failed to parse model manifest JSON")?;
+        serde_json::from_str(&sidecar_raw).context("failed to parse model manifest JSON")?;
     let r0_b64 = meta
         .get("fonc")
         .and_then(|f| f.get("r0_anchor_f32_b64"))
@@ -569,7 +604,24 @@ pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Resu
         );
     }
 
-    let weights = read_onnx_weights(base_onnx)?;
+    let onnx_bytes = fs::read(base_onnx)
+        .with_context(|| format!("failed to read ONNX file {}", base_onnx.display()))?;
+    let onnx_sha256 = sha256_hex(&onnx_bytes);
+    let weights = read_onnx_weights_from_bytes(&onnx_bytes)?;
+    if weights.node_count < 120 {
+        bail!(
+            "Incompatible model for personal fine-tuning: expected Lite v2 ConvNeXt graph (too few nodes: {})",
+            weights.node_count
+        );
+    }
+    for &op in REQUIRED_COMPAT_OPS {
+        if !weights.op_types.contains(op) {
+            bail!(
+                "Incompatible model for personal fine-tuning: expected Lite v2 ConvNeXt graph (missing operator '{}')",
+                op
+            );
+        }
+    }
     for &(name, expected_dims) in REQUIRED_COMPAT_TENSORS {
         let Some(t) = weights.initializers.get(name) else {
             bail!(
@@ -595,17 +647,60 @@ pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Resu
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    Ok(BaseModelInfo {
+    let info = BaseModelInfo {
         compatible: true,
         is_personal_lora,
         recorded_base_model_path,
         model_id: meta.get("model_id").and_then(|v| v.as_str()).map(String::from),
         onnx_sha256: meta.get("onnx_sha256").and_then(|v| v.as_str()).map(String::from),
+    };
+    Ok(BaseModelSnapshot {
+        info,
+        onnx_bytes,
+        sidecar_raw,
+        onnx_sha256,
+        weights,
     })
 }
 
-/// Write bytes atomically via a same-directory temporary file + rename (with Windows transient retry).
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Validate that `(base_onnx, base_json)` is a compatible Lite v2 ConvNeXt-Femto model
+/// with the exact 384-d cosine-head ONNX graph supported by personal LoRA patching.
+pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Result<BaseModelInfo> {
+    Ok(load_compatible_base_snapshot(base_onnx, base_json)?.info)
+}
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn stage_temp_file(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -615,15 +710,15 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
     let tmp_path: PathBuf = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{nanos}",
+        ".{file_name}.tmp.{}.{nanos}.{seq}",
         std::process::id()
     ));
-
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(bytes)?;
@@ -635,22 +730,13 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(err)
             .with_context(|| format!("failed to write temporary file {}", tmp_path.display()));
     }
+    Ok(tmp_path)
+}
 
+fn commit_staged_file(tmp_path: &Path, dst: &Path) -> Result<()> {
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..6u32 {
-        #[cfg(windows)]
-        if path.exists() {
-            if let Err(err) = fs::remove_file(path) {
-                let transient = matches!(err.raw_os_error(), Some(5 | 32));
-                if transient && attempt < 5 {
-                    std::thread::sleep(Duration::from_millis(30 * (1u64 << attempt)));
-                    continue;
-                }
-                last_err = Some(err);
-                break;
-            }
-        }
-        match fs::rename(&tmp_path, path) {
+        match atomic_replace_file(tmp_path, dst) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 let transient = matches!(err.raw_os_error(), Some(5 | 32));
@@ -663,10 +749,44 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             }
         }
     }
-
-    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(tmp_path);
     if let Some(err) = last_err {
-        return Err(err).with_context(|| format!("failed to commit file {}", path.display()));
+        return Err(err).with_context(|| format!("failed to commit file {}", dst.display()));
+    }
+    Ok(())
+}
+
+/// Write bytes atomically via a same-directory temporary file + atomic replace (no pre-delete).
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = stage_temp_file(path, bytes)?;
+    commit_staged_file(&tmp, path)
+}
+
+/// Stage both ONNX and sidecar JSON completely on disk before committing either target.
+pub fn write_model_pair_atomic(
+    out_onnx: &Path,
+    onnx_bytes: &[u8],
+    out_json: &Path,
+    json_bytes: &[u8],
+) -> Result<()> {
+    let tmp_onnx = stage_temp_file(out_onnx, onnx_bytes)?;
+    let tmp_json = match stage_temp_file(out_json, json_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_onnx);
+            return Err(e);
+        }
+    };
+    let json_existed = out_json.exists();
+    if let Err(e) = commit_staged_file(&tmp_json, out_json) {
+        let _ = fs::remove_file(&tmp_onnx);
+        return Err(e);
+    }
+    if let Err(e) = commit_staged_file(&tmp_onnx, out_onnx) {
+        if !json_existed {
+            let _ = fs::remove_file(out_json);
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -739,15 +859,25 @@ pub struct SidecarUpdate<'a> {
     pub personal_lora: Option<&'a PersonalLoraMeta>,
 }
 
-pub fn write_updated_sidecar(
-    base_json: &Path,
-    out_json: &Path,
+pub fn build_updated_sidecar_bytes(
+    base_sidecar_raw: &str,
     upd: &SidecarUpdate<'_>,
-) -> Result<()> {
-    let raw = fs::read_to_string(base_json)
-        .with_context(|| format!("failed to read base sidecar {}", base_json.display()))?;
+) -> Result<Vec<u8>> {
+    if upd.r0_anchor.len() != 384 || !upd.r0_anchor.iter().all(|v| v.is_finite()) {
+        bail!("Sidecar r0_anchor must be 384 finite floats");
+    }
+    if upd.w_unit.len() != 50 * 384 || !upd.w_unit.iter().all(|v| v.is_finite()) {
+        bail!("Sidecar cosine_head w_unit must be 50x384 finite floats");
+    }
+    if upd.scale.len() != 50 || !upd.scale.iter().all(|v| v.is_finite()) {
+        bail!("Sidecar cosine_head scale must be 50 finite floats");
+    }
+    if upd.bias.len() != 50 || !upd.bias.iter().all(|v| v.is_finite()) {
+        bail!("Sidecar cosine_head bias must be 50 finite floats");
+    }
+
     let mut root: serde_json::Value =
-        serde_json::from_str(&raw).context("failed to parse base sidecar JSON")?;
+        serde_json::from_str(base_sidecar_raw).context("failed to parse base sidecar JSON")?;
 
     let r0_norm: f64 = upd
         .r0_anchor
@@ -755,6 +885,9 @@ pub fn write_updated_sidecar(
         .map(|&v| (v as f64) * (v as f64))
         .sum::<f64>()
         .sqrt();
+    if !r0_norm.is_finite() || r0_norm < 1e-6 {
+        bail!("Sidecar r0_norm is non-finite or degenerate ({r0_norm})");
+    }
 
     let obj = root
         .as_object_mut()
@@ -774,11 +907,31 @@ pub fn write_updated_sidecar(
             .split(":personal:")
             .next()
             .unwrap_or(&orig_model_id);
-        let id_seed = format!(
-            "{}:{}:{}:{}",
-            upd.onnx_sha256, pl.mode, pl.created_at_utc, pl.n_frames
-        );
-        let short_tag = &sha256_hex(id_seed.as_bytes())[..12];
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let uniq_seq = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let mut id_hasher = Sha256::new();
+        id_hasher.update(upd.onnx_sha256.as_bytes());
+        id_hasher.update(b"|");
+        id_hasher.update(pl.mode.as_bytes());
+        id_hasher.update(b"|");
+        id_hasher.update(pl.created_at_utc.as_bytes());
+        id_hasher.update(b"|");
+        id_hasher.update(pl.n_frames.to_le_bytes());
+        id_hasher.update(nanos.to_le_bytes());
+        id_hasher.update(std::process::id().to_le_bytes());
+        id_hasher.update(uniq_seq.to_le_bytes());
+        for &v in upd.r0_anchor {
+            id_hasher.update(v.to_le_bytes());
+        }
+        let digest = id_hasher.finalize();
+        let mut short_tag = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut short_tag, "{:02x}", b);
+        }
         obj.insert(
             "model_id".to_string(),
             serde_json::Value::String(format!("{base_root_id}:personal:{short_tag}")),
@@ -830,7 +983,18 @@ pub fn write_updated_sidecar(
     );
 
     let formatted = serde_json::to_string_pretty(&root)?;
-    write_bytes_atomic(out_json, formatted.as_bytes())
+    Ok(formatted.into_bytes())
+}
+
+pub fn write_updated_sidecar(
+    base_json: &Path,
+    out_json: &Path,
+    upd: &SidecarUpdate<'_>,
+) -> Result<()> {
+    let raw = fs::read_to_string(base_json)
+        .with_context(|| format!("failed to read base sidecar {}", base_json.display()))?;
+    let bytes = build_updated_sidecar_bytes(&raw, upd)?;
+    write_bytes_atomic(out_json, &bytes)
         .with_context(|| format!("failed to write sidecar {}", out_json.display()))?;
     Ok(())
 }
@@ -857,6 +1021,79 @@ mod tests {
         encode_varint(ONNX_DTYPE_FLOAT as u64, &mut trunc);
         write_raw_data_field(&mut trunc, &[1.0, 2.0]);
         assert!(parse_tensor_proto(&trunc).is_err());
+    }
+
+    #[test]
+    fn test_sidecar_unique_id_without_timestamp_and_rejects_nan() {
+        let base_json = serde_json::json!({
+            "model_id": "lite-v2-base",
+            "fonc": {
+                "embedding_dim": 384,
+                "r0_anchor_f32_b64": encode_f32_b64(&vec![1.0f32; 384])
+            }
+        })
+        .to_string();
+        let w_unit = vec![0.01f32; 50 * 384];
+        let scale = vec![10.0f32; 50];
+        let bias = vec![0.0f32; 50];
+        let meta = PersonalLoraMeta {
+            mode: "curated24".to_string(),
+            base_model_path: "base.onnx".to_string(),
+            base_onnx_sha256: "abc".to_string(),
+            created_at_utc: String::new(),
+            kept_epoch0: true,
+            best_epoch: 0,
+            n_frames: 100,
+            backend: "cpu-flex".to_string(),
+        };
+        let b1 = build_updated_sidecar_bytes(
+            &base_json,
+            &SidecarUpdate {
+                onnx_sha256: "same_sha",
+                note: "n1",
+                r0_anchor: &vec![1.0f32; 384],
+                r0_source: "personal_user_rest_n10",
+                w_unit: &w_unit,
+                scale: &scale,
+                bias: &bias,
+                personal_lora: Some(&meta),
+            },
+        )
+        .unwrap();
+        let b2 = build_updated_sidecar_bytes(
+            &base_json,
+            &SidecarUpdate {
+                onnx_sha256: "same_sha",
+                note: "n2",
+                r0_anchor: &vec![1.0f32; 384],
+                r0_source: "personal_user_rest_n10",
+                w_unit: &w_unit,
+                scale: &scale,
+                bias: &bias,
+                personal_lora: Some(&meta),
+            },
+        )
+        .unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_ne!(v1["model_id"], v2["model_id"]);
+
+        let mut nan_bias = bias.clone();
+        nan_bias[0] = f32::NAN;
+        assert!(build_updated_sidecar_bytes(
+            &base_json,
+            &SidecarUpdate {
+                onnx_sha256: "same_sha",
+                note: "n3",
+                r0_anchor: &vec![1.0f32; 384],
+                r0_source: "personal_user_rest_n10",
+                w_unit: &w_unit,
+                scale: &scale,
+                bias: &nan_bias,
+                personal_lora: Some(&meta),
+            },
+        )
+        .is_err());
     }
 
     #[test]

@@ -1307,6 +1307,28 @@ impl ConvNeXtLoRAModel {
     }
 
     /// Build the exact 21-initializer ONNX patch map + sidecar `(w_unit[50*384], scale[50], bias[50])`.
+    /// Extract only the cosine head sidecar arrays without merging LoRA patches (used on `kept_epoch0`).
+    pub fn extract_cosine_sidecar(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let cos_w = to_vec_f32(&self.cos_weight.clone().inner());
+        let cos_ls = to_vec_f32(&self.cos_log_scale.clone().inner());
+        let cos_b = to_vec_f32(&self.cos_bias.clone().inner());
+        let mut w_unit = Vec::with_capacity(50 * 384);
+        for row in cos_w.chunks_exact(384) {
+            let norm_sq: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let norm = (norm_sq.sqrt() as f32).max(COSINE_NORM_EPS);
+            let inv = 1.0 / norm;
+            for &v in row {
+                w_unit.push(v * inv);
+            }
+        }
+        let max_log = COSINE_MAX_SCALE.ln();
+        let scale: Vec<f32> = cos_ls
+            .iter()
+            .map(|&ls| ls.clamp(COSINE_MIN_LOG_SCALE, max_log).exp())
+            .collect();
+        (w_unit, scale, cos_b)
+    }
+
     pub fn build_onnx_patches_and_sidecar(
         &self,
     ) -> (HashMap<String, Vec<f32>>, Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -1405,10 +1427,17 @@ mod tests {
 
     fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len(), "length mismatch {} vs {}", a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
+        let mut m = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            if !x.is_finite() || !y.is_finite() {
+                return f32::INFINITY;
+            }
+            let d = (x - y).abs();
+            if d > m {
+                m = d;
+            }
+        }
+        m
     }
 
     fn run_golden_parity(device: Device, label: &str) {

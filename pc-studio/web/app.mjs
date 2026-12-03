@@ -527,8 +527,9 @@ export function createApp(doc, options = {}) {
     },
     lora: {
       mode: "curated24", backend: "auto", sessionPath: "",
-      error: "", switchMsgKey: "", sessionsKey: "", modelsKey: "", busyAction: "",
-      knownLatestSession: "", autoPickLatest: false,
+      error: "", switchMsgKey: "", switchTargetPath: "", sessionsKey: "", modelsKey: "", busyAction: "",
+      pendingSessionId: "", refreshPending: false, refreshSeq: 0, selectingBaseFromTrain: false,
+      savedRecordOptions: null,
     },
     gpuAdaptersKey: "",
     calibPrepareSeconds: 3, loraPrepareSeconds: 3, recordPrepareSeconds: 7, headMessageKey: "", downloadingDefault: false, defaultModelPath: "",
@@ -792,7 +793,7 @@ export function createApp(doc, options = {}) {
     const running = lora.running === true;
     const sealed = Boolean(state.status?.capture_control?.sealed_c);
     const readOnly = Boolean(state.status?.read_only);
-    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || state.status?.recording?.state === "recording";
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || ["recording", "collecting"].includes(state.status?.recording?.state);
     const locked = !current.current || Boolean(state.busy) || Boolean(state.lora.busyAction) || sealed || readOnly || state.stoppedByUser;
     const stKey = {idle: "loraStateIdle", running: "loraStateRunning", cancelling: "loraStateCancelling", completed: "loraStateCompleted", cancelled: "loraStateCancelled", failed: "loraStateFailed"}[lora.state ?? "idle"] ?? "loraStateIdle";
     get("lora-state-pill").textContent = t(stKey);
@@ -806,22 +807,27 @@ export function createApp(doc, options = {}) {
       : t("loraBaseInfoMissing");
     get("lora-go-tracking").hidden = baseReady;
     get("lora-go-tracking").disabled = state.stoppedByUser;
-    const canRestoreBase = Boolean(lora.active_is_personal && lora.active_base_model_path);
+    const canRestoreBase = Boolean(lora.active_is_personal && lora.active_base_model_path && baseReady);
     get("lora-restore-base").hidden = !canRestoreBase;
     get("lora-restore-base").disabled = locked || running || captureBusy;
     const sessions = Array.isArray(lora.sessions) ? lora.sessions : [];
-    const latestPath = sessions[0]?.path ?? "";
-    const hasNewLatest = Boolean(latestPath && state.lora.knownLatestSession && latestPath !== state.lora.knownLatestSession);
-    if (latestPath && (state.lora.autoPickLatest || hasNewLatest)) {
-      state.lora.sessionPath = latestPath;
-      if (sessions[0].suggested_mode) state.lora.mode = sessions[0].suggested_mode;
-      state.lora.autoPickLatest = false;
+    let pendingSessionUnresolved = false;
+    if (state.lora.pendingSessionId) {
+      const matched = sessions.find(s => s.session_id === state.lora.pendingSessionId);
+      if (matched) {
+        state.lora.sessionPath = matched.path;
+        if (matched.suggested_mode) state.lora.mode = matched.suggested_mode;
+        state.lora.pendingSessionId = "";
+      } else {
+        pendingSessionUnresolved = true;
+      }
     }
-    if (latestPath) state.lora.knownLatestSession = latestPath;
     if (state.lora.sessionPath && !sessions.some(s => s.path === state.lora.sessionPath)) state.lora.sessionPath = "";
-    if (!state.lora.sessionPath && sessions.length) state.lora.sessionPath = sessions[0].path;
+    if (!state.lora.sessionPath && !pendingSessionUnresolved && sessions.length) state.lora.sessionPath = sessions[0].path;
+    const shownMode = running && lora.mode ? lora.mode : state.lora.mode;
+    const shownSessionPath = running && lora.session_path ? lora.session_path : state.lora.sessionPath;
     for (const [id, mode] of [["lora-mode-tongue6", "tongue6"], ["lora-mode-curated24", "curated24"], ["lora-mode-all50", "all50"]]) {
-      const selected = state.lora.mode === mode;
+      const selected = shownMode === mode;
       get(id).disabled = locked || running;
       get(id).setAttribute("aria-pressed", String(selected));
       get(id).setAttribute("class", `preset-card${selected ? " active" : ""}`);
@@ -845,13 +851,15 @@ export function createApp(doc, options = {}) {
         }
       }
     }
-    get("lora-session").value = state.lora.sessionPath;
+    get("lora-session").value = shownSessionPath;
     get("lora-session").disabled = locked || running || !sessions.length;
-    get("lora-go-record").disabled = locked || running || captureBusy;
+    const targetPresetId = LORA_MODE_TO_PRESET[state.lora.mode] ?? "lora_curated";
+    const presetReady = availablePresets().some(p => p.id === targetPresetId);
+    get("lora-go-record").disabled = locked || running || captureBusy || !presetReady;
     get("lora-refresh").disabled = locked || running;
-    const chosenSession = sessions.find(s => s.path === state.lora.sessionPath) ?? null;
+    const chosenSession = sessions.find(s => s.path === shownSessionPath) ?? null;
     get("lora-session-hint").textContent = chosenSession && !chosenSession.has_neutral ? t("loraSessionNoNeutral") : t("loraSessionHintDefault");
-    const hasMismatch = Boolean(chosenSession && chosenSession.has_neutral && chosenSession.suggested_mode && state.lora.mode !== chosenSession.suggested_mode);
+    const hasMismatch = Boolean(!pendingSessionUnresolved && chosenSession && chosenSession.has_neutral && chosenSession.suggested_mode && shownMode !== chosenSession.suggested_mode);
     get("lora-mismatch-bar").hidden = !hasMismatch || running;
     if (hasMismatch) {
       const sugLabel = loraModeLabel(chosenSession.suggested_mode).split(" · ")[0];
@@ -862,19 +870,21 @@ export function createApp(doc, options = {}) {
     get("lora-backend-wgpu").disabled = noHwGpu;
     get("lora-backend-wgpu").textContent = t(noHwGpu ? "loraBackendWgpuUnavailable" : "loraBackendWgpu");
     if (noHwGpu && state.lora.backend === "wgpu") state.lora.backend = "auto";
-    get("lora-backend").value = state.lora.backend;
+    const shownBackend = running && lora.backend_req ? lora.backend_req : state.lora.backend;
+    get("lora-backend").value = shownBackend;
     get("lora-backend").disabled = locked || running;
     get("lora-live-notice").hidden = !current.running || running;
-    const startDisabled = locked || running || captureBusy || !baseReady || !chosenSession || !chosenSession.has_neutral;
+    const startDisabled = locked || running || captureBusy || pendingSessionUnresolved || !baseReady || !chosenSession || !chosenSession.has_neutral;
     get("lora-start").disabled = startDisabled;
     get("lora-start").hidden = running;
-    const startReasonKey = (!running && startDisabled && current.current && !sealed && !readOnly && !state.stoppedByUser && !state.busy && !state.lora.busyAction)
-      ? (!baseReady ? "loraStartReasonBase" : captureBusy ? "loraStartReasonCapture" : !chosenSession ? "loraStartReasonSession" : !chosenSession.has_neutral ? "loraStartReasonNeutral" : "")
+    const startReasonKey = (!running && startDisabled && current.current && !sealed && !readOnly && !state.stoppedByUser && !state.busy)
+      ? (state.lora.busyAction ? "loraStartReasonBusy" : pendingSessionUnresolved ? (state.lora.refreshPending ? "loraStartReasonSyncing" : "loraStartReasonNotFound") : !baseReady ? "loraStartReasonBase" : captureBusy ? "loraStartReasonCapture" : !chosenSession ? "loraStartReasonSession" : !chosenSession.has_neutral ? "loraStartReasonNeutral" : "")
       : "";
     get("lora-start-reason").hidden = !startReasonKey;
-    get("lora-start-reason").textContent = startReasonKey ? t(startReasonKey) : "";
+    const reasonText = startReasonKey ? t(startReasonKey) : "";
+    if (get("lora-start-reason").textContent !== reasonText) get("lora-start-reason").textContent = reasonText;
     get("lora-cancel").hidden = !running;
-    get("lora-cancel").disabled = !current.current || !running || lora.state === "cancelling" || state.stoppedByUser;
+    get("lora-cancel").disabled = !current.current || !running || readOnly || sealed || lora.state === "cancelling" || state.stoppedByUser;
     get("lora-cancel").textContent = t(lora.state === "cancelling" ? "loraStateCancelling" : "cancel");
     const prog = lora.progress;
     get("lora-progress-box").hidden = !running || !prog;
@@ -888,9 +898,11 @@ export function createApp(doc, options = {}) {
       const etaPart = (prog.phase === "training" && prog.epoch >= 2 && prog.total_epochs > prog.epoch && prog.elapsed_s > 0)
         ? ` · ${t("loraProgressEtaPrefix")}${Math.max(1, Math.round((prog.elapsed_s / prog.epoch) * (prog.total_epochs - prog.epoch)))}${t("loraProgressEtaSuffix")}`
         : "";
-      get("lora-progress-phase").textContent = phaseText;
-      get("lora-progress-meta").textContent = `${devTag} · ${prog.n_frames} ${t("frames")} · ${fixed(prog.elapsed_s, 1)} s${etaPart}`;
+      if (get("lora-progress-phase").textContent !== phaseText) get("lora-progress-phase").textContent = phaseText;
+      const metaText = `${devTag} · ${prog.n_frames} ${t("frames")} · ${fixed(prog.elapsed_s, 1)} s${etaPart}`;
+      if (get("lora-progress-meta").textContent !== metaText) get("lora-progress-meta").textContent = metaText;
       const bar = get("lora-progress");
+      bar.setAttribute("aria-label", t("loraProgressAriaLabel"));
       bar.max = Math.max(1, prog.total_epochs || 30);
       if (["loading", "preparing", "epoch0"].includes(prog.phase)) {
         bar.removeAttribute("value");
@@ -902,23 +914,34 @@ export function createApp(doc, options = {}) {
     const summary = !running && lora.state === "completed" ? lora.summary : null;
     get("lora-result-box").hidden = !summary;
     if (summary) {
-      get("lora-result-title").textContent = t(summary.kept_epoch0 ? "loraResultTitleKeptBase" : "loraResultTitleImproved");
+      const alreadyActive = models.some(m => m.active && m.path === summary.out_onnx) || (state.config?.model_path ?? "").trim() === summary.out_onnx;
+      const resTitle = t(summary.kept_epoch0 ? "loraResultTitleKeptBase" : "loraResultTitleImproved");
+      if (get("lora-result-title").textContent !== resTitle) get("lora-result-title").textContent = resTitle;
       const devTag = summary.backend === "wgpu" ? "GPU" : "CPU";
       const bestPart = summary.kept_epoch0 ? "" : ` · ${t("loraBestPass")} ${summary.best_epoch}`;
       get("lora-result-metrics").textContent = `${devTag} · ${fixed(summary.elapsed_s, 1)} s · ${summary.n_total_frames} ${t("frames")}${bestPart}`;
-      get("lora-result-note").textContent = t(summary.kept_epoch0 ? "loraResultNoteKeptBase" : "loraResultNoteImproved");
-      const alreadyActive = models.some(m => m.active && m.path === summary.out_onnx) || get("model_path").value.trim() === summary.out_onnx;
+      get("lora-result-note").textContent = alreadyActive
+        ? t("loraResultNoteAlreadyActive")
+        : t(summary.kept_epoch0 ? "loraResultNoteKeptBase" : "loraResultNoteImproved");
       get("lora-apply-latest").hidden = alreadyActive;
       get("lora-apply-latest").disabled = locked || captureBusy || alreadyActive;
     }
+    const committedModel = (state.config?.model_path ?? "").trim();
+    if (state.lora.switchTargetPath && committedModel && committedModel !== state.lora.switchTargetPath) {
+      state.lora.switchMsgKey = "";
+      state.lora.switchTargetPath = "";
+    }
     get("lora-switch-banner").hidden = !state.lora.switchMsgKey;
-    get("lora-switch-text").textContent = state.lora.switchMsgKey ? t(state.lora.switchMsgKey) : "";
+    const swText = state.lora.switchMsgKey ? t(state.lora.switchMsgKey) : "";
+    if (get("lora-switch-text").textContent !== swText) get("lora-switch-text").textContent = swText;
     get("lora-switch-go-tracking").disabled = state.stoppedByUser;
+    get("lora-switch-go-diag").hidden = !current.running;
     get("lora-switch-go-diag").disabled = state.stoppedByUser;
     const rawLoraErr = state.lora.error || lora.error || "";
     get("lora-error-box").hidden = !rawLoraErr;
     get("lora-error").hidden = !rawLoraErr;
-    get("lora-error").textContent = rawLoraErr ? errorMessage(state.language, rawLoraErr) : "";
+    const errText = rawLoraErr ? errorMessage(state.language, rawLoraErr) : "";
+    if (get("lora-error").textContent !== errText) get("lora-error").textContent = errText;
     get("lora-error-diag").hidden = !rawLoraErr;
     get("lora-models-section").hidden = !models.length;
     const mKey = JSON.stringify([state.language, locked, running, captureBusy, models.map(m => [m.path, m.active, m.mode, m.created_at, m.n_frames, m.backend, m.kept_epoch0])]);
@@ -1114,9 +1137,17 @@ export function createApp(doc, options = {}) {
       const nextPrep = nowKind === "calib" ? state.calibPrepareSeconds : nowKind === "lora" ? state.loraPrepareSeconds : state.recordPrepareSeconds;
       get("guide-prepare").value = String(nextPrep);
     }
-    if (nowKind === "lora" && state.status?.recording?.state !== "recording") {
+    if (wasKind !== "lora" && nowKind === "lora" && !["recording", "collecting"].includes(state.status?.recording?.state)) {
+      state.lora.savedRecordOptions = {
+        guided: get("guide-enabled").checked,
+        receiveResults: get("receive-results").checked,
+      };
       get("guide-enabled").checked = true;
       get("receive-results").checked = false;
+    } else if (wasKind === "lora" && nowKind !== "lora" && state.lora.savedRecordOptions && !["recording", "collecting"].includes(state.status?.recording?.state)) {
+      get("guide-enabled").checked = state.lora.savedRecordOptions.guided;
+      get("receive-results").checked = state.lora.savedRecordOptions.receiveResults;
+      state.lora.savedRecordOptions = null;
     }
     if (nowCalib && !state.calib.active) {
       state.calib.phase = "idle";
@@ -1162,6 +1193,7 @@ export function createApp(doc, options = {}) {
     state.referenceAnimated=false; render();
   }
   function renderCalibControls(current) {
+    get("guide-prepare").setAttribute("min", "2");
     const calib = state.calib, active = calib.active, starting = calib.starting;
     const language = state.language === "en" ? "en" : "zh";
     const calibPreset = currentCalibPreset();
@@ -1300,12 +1332,14 @@ export function createApp(doc, options = {}) {
     const prepare=Number(get("guide-prepare").value || 7);
     get("guide-setup").hidden=active || pending || !guided || state.status?.read_only===true;
     get("guide-prepare-field").hidden=!automatic;
-    get("record-start").disabled = !current.current || state.stoppedByUser || incompatibleInput || !managed && (!current.running || state.status?.connected !== true || state.status?.source_mode !== "live") || active || pending || Boolean(state.busy) || state.dirty && !managed || !get("record-consent").checked || !get("person_id").value.trim() || guided && automatic && !(prepare>=3 && prepare<=30);
+    if (isLoraPreset()) get("guide-enabled").checked = true;
+    const loraBusyOrRunning = state.status?.personal_lora?.running === true || Boolean(state.lora.busyAction);
+    get("record-start").disabled = !current.current || state.stoppedByUser || loraBusyOrRunning || incompatibleInput || !managed && (!current.running || state.status?.connected !== true || state.status?.source_mode !== "live") || active || pending || Boolean(state.busy) || state.dirty && !managed || !get("record-consent").checked || !get("person_id").value.trim() || (guided || isLoraPreset()) && automatic && !(prepare>=3 && prepare<=30);
     if (sealed && (spent || state.selectedPreset!==control.preset_id)) get("record-start").disabled = true;
     get("record-stop").disabled = !current.current || state.stoppedByUser || !(active || pending) || control?.state==="stopping" || Boolean(state.busy); get("record-cancel").disabled = get("record-stop").disabled;
     get("record-start").hidden = active || pending; get("record-stop").hidden = !(active || pending); get("record-cancel").hidden = !(active || pending);
     get("record-consent").disabled = active || pending || spent || Boolean(state.busy); get("person_id").disabled = get("record-consent").disabled;
-    get("guide-enabled").disabled = sealed || active || pending || Boolean(state.busy);
+    get("guide-enabled").disabled = sealed || isLoraPreset() || active || pending || Boolean(state.busy);
     get("label-stage").disabled = sealed || active || pending || Boolean(state.busy);
     get("receive-results").disabled = get("label-stage").disabled || get("label-stage").value === "instant";
     if (get("label-stage").value === "instant") get("receive-results").checked = true;
@@ -1460,13 +1494,13 @@ export function createApp(doc, options = {}) {
       const snapGuideSession = record?.session_id, snapGuideFrame = record?.guide?.frame, snapGuidePhase = record?.guide?.phase;
       const snapExtFrame = external?.frame, snapExtIndex = external?.index;
       const images = ["reference-image", "reference-neutral-image", ...(get("reference-profile").hidden ? [] : ["reference-profile-image"])].map(get);
-      const pose=state.reference?.poses?.find(p=>p.id===current.id), textOnly=Boolean(automatic && pose && !pose.front);
+      const pose=state.reference?.poses?.find(p=>p.id===current.id), textOnly=Boolean(automatic && (!pose?.front || state.referenceImageError));
       const rect = get(textOnly?"reference-message":"reference-image").getBoundingClientRect?.();
       const height = doc.documentElement.clientHeight ?? Infinity;
       const inView = !rect || rect.height > 0 && (Math.min(rect.bottom,height)-Math.max(rect.top,0))/rect.height >= .8;
       let ready = (automatic ? current.id===(record.guide.step.demo_id ?? record.guide.step.id) : state.selectedPreset===external.case && current.id === current.step?.visual?.demo_prompt_ids?.[0]) && state.page === "recording" &&
-        inView && !state.referenceImageError && (textOnly ? Boolean(get("reference-message").textContent) :
-          !get("reference-views").hidden && images.every(image => image.complete && image.naturalWidth > 0));
+        inView && (textOnly ? Boolean(get("reference-message").textContent || get("guide-step").textContent) :
+          !state.referenceImageError && !get("reference-views").hidden && images.every(image => image.complete && image.naturalWidth > 0));
       if (ready && state.referencePaintedKey !== key) {
         const paint = options.paint ?? globalThis.requestAnimationFrame;
         await new Promise(resolve => paint(() => paint(resolve)));
@@ -1685,14 +1719,16 @@ export function createApp(doc, options = {}) {
     get("service-state").textContent = t(current.current && !state.stoppedByUser ? "serviceOnline" : "serviceOffline");
     get("service-state").setAttribute("data-online", String(current.current && !state.stoppedByUser));
     const dlBusy = state.downloadingDefault;
-    get("start").disabled = !state.config || !current.current || Boolean(state.busy) || dlBusy || current.running || state.stoppedByUser;
+    const loraBusy = Boolean(state.lora.busyAction);
+    const loraRunning = state.status?.personal_lora?.running === true;
+    get("start").disabled = !state.config || !current.current || Boolean(state.busy) || dlBusy || loraBusy || loraRunning || current.running || state.stoppedByUser;
     get("capture").disabled = get("start").disabled;
-    get("stop").disabled = Boolean(state.busy) || !current.running || state.stoppedByUser; get("replay").disabled = get("start").disabled;
+    get("stop").disabled = Boolean(state.busy) || loraBusy || !current.running || state.stoppedByUser; get("replay").disabled = get("start").disabled;
     get("start").hidden = current.running; get("stop").hidden = !current.running;
     get("capture").hidden = current.running; get("capture-stop").hidden = !current.running;
-    get("save").disabled = !state.config || Boolean(state.busy) || dlBusy || !state.dirty || state.stoppedByUser;
+    get("save").disabled = !state.config || Boolean(state.busy) || dlBusy || loraBusy || !state.dirty || state.stoppedByUser;
     get("discard-settings").hidden = !state.dirty || !state.config || state.stoppedByUser;
-    get("discard-settings").disabled = Boolean(state.busy) || dlBusy;
+    get("discard-settings").disabled = Boolean(state.busy) || dlBusy || loraBusy;
     const trainingPageAvailable = state.status?.personal_lora?.available === true || state.status?.training?.available !== false;
     get("nav-training").hidden = !trainingPageAvailable;
     if (!trainingPageAvailable && state.page === "training") {
@@ -2061,7 +2097,8 @@ export function createApp(doc, options = {}) {
     if (showLiveHint) get("hybrid-live-hint").textContent = t(state.status?.live_stock?.fresh ? "hybridStockFresh" : "hybridStockWaiting");
     const liveAppliedOutputOff = Boolean(state.config) && state.config.output_enabled === false && !state.status?.capture_control?.sealed_c;
     const liveAppliedStockMissing = current.running && !state.status?.capture_only && state.status?.source_mode === "live" && Boolean(state.status?.live_stock?.wanted) && !state.status?.live_stock?.fresh;
-    const trackingNoticeText = liveAppliedOutputOff ? t("trackingVrcftOff") : liveAppliedStockMissing ? t("hybridStockWaiting") : "";
+    const loraRunning = state.status?.personal_lora?.running === true;
+    const trackingNoticeText = loraRunning ? t("loraRunningTrackingNotice") : liveAppliedOutputOff ? t("trackingVrcftOff") : liveAppliedStockMissing ? t("hybridStockWaiting") : "";
     get("tracking-notice").hidden = !trackingNoticeText;
     get("tracking-notice").textContent = trackingNoticeText;
   }
@@ -2254,7 +2291,7 @@ export function createApp(doc, options = {}) {
       }
     }
     render();
-    if (page === "training" && state.status?.personal_lora?.available === true && !state.status?.personal_lora?.running && !state.busy) {
+    if (page === "training" && state.status?.personal_lora?.available === true && !state.status?.personal_lora?.running && !state.busy && !state.lora.busyAction) {
       void refreshPersonalLora();
     }
     if (updateHash && navigation && navigation.location.hash !== `#/${page}`) navigation.location.hash = `#/${page}`;
@@ -2289,8 +2326,9 @@ export function createApp(doc, options = {}) {
     const loadedId = state.status?.model?.model_id;
     const modelFileExists = state.status?.model_file_exists !== false;
     const isPersonalModel = state.status?.personal_lora?.active_is_personal === true;
+    const loraBaseReady = state.status?.personal_lora?.base_model?.compatible === true;
     const isDefaultReady = Boolean(path) && modelFileExists && (
-      isPersonalModel ||
+      (isPersonalModel && loraBaseReady) ||
       path === state.defaultModelPath ||
       (Boolean(defaultId) && loadedId === defaultId) ||
       /(?:^|[\\/])(?:mouth50-lite-v2[\\/])?pico_mouth50_lite_v2\.onnx$/i.test(path)
@@ -2336,11 +2374,12 @@ export function createApp(doc, options = {}) {
       ? (calibratedCount > 0 ? `${t("headBadgeActive")} (${calibratedCount}/24)` : t("headBadgeActive"))
       : t("headBadgeDefault");
     get("head-status-badge").setAttribute("data-active", String(personalActive || isPersonalModel));
-    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || state.status?.recording?.state === "recording";
-    get("default-download").disabled = state.downloadingDefault || state.pickingModel || calibBusy || Boolean(state.busy) || captureBusy || Boolean(state.status?.capture_control?.sealed_c) || Boolean(state.status?.read_only) || state.stoppedByUser;
-    get("head-guide").disabled = state.downloadingDefault || Boolean(state.status?.read_only) || Boolean(state.status?.capture_control?.sealed_c) || state.stoppedByUser;
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || ["recording", "collecting"].includes(state.status?.recording?.state);
+    const loraBusyOrRunning = state.status?.personal_lora?.running === true || Boolean(state.lora.busyAction);
+    get("default-download").disabled = state.downloadingDefault || state.pickingModel || calibBusy || loraBusyOrRunning || Boolean(state.busy) || captureBusy || Boolean(state.status?.capture_control?.sealed_c) || Boolean(state.status?.read_only) || state.stoppedByUser;
+    get("head-guide").disabled = state.downloadingDefault || loraBusyOrRunning || Boolean(state.status?.read_only) || Boolean(state.status?.capture_control?.sealed_c) || state.stoppedByUser;
     get("head-reset").hidden = !foncEnabled || (!personalActive && state.headMessageKey !== "headRestored");
-    get("head-reset").disabled = state.downloadingDefault || !foncEnabled || calibBusy || Boolean(state.busy) || state.stoppedByUser;
+    get("head-reset").disabled = state.downloadingDefault || loraBusyOrRunning || !foncEnabled || calibBusy || Boolean(state.busy) || state.stoppedByUser;
     const recoveryWarn = state.status?.model?.personal_head?.recovery_warning;
     const headMsg = state.headMessageKey ? t(state.headMessageKey) : recoveryWarn ? t("headRecovered") : "";
     get("head-progress").hidden = !headMsg;
@@ -2348,7 +2387,7 @@ export function createApp(doc, options = {}) {
     get("model-location").textContent = path || t("modelOptional");
     get("model-location").setAttribute("title", path);
     get("model-browse").textContent = t(state.pickingModel ? "choosingModel" : "browseModel");
-    get("model-browse").disabled = state.pickingModel || !current.current || Boolean(state.busy) || current.running || state.stoppedByUser;
+    get("model-browse").disabled = state.pickingModel || loraBusyOrRunning || !current.current || Boolean(state.busy) || current.running || state.stoppedByUser;
   }
   async function discover() {
     if (state.discovering || state.destroyed || view().running || state.status?.read_only) return;
@@ -2378,8 +2417,24 @@ export function createApp(doc, options = {}) {
     try {
       const result = await requestJson(fetcher, "/api/model/select", {initial: get("model_path").value.trim()}, 300000);
       if (!state.destroyed && !result.cancelled) {
-        if(result.default_model) useDefaultModel(result.path);
-        else {get("model_path").value=result.path;state.dirty=true;}
+        if (state.lora.selectingBaseFromTrain) {
+          state.lora.selectingBaseFromTrain = false;
+          state.generation++;
+          const saved = await requestJson(fetcher, "/api/config", {model_path: result.path}, 20000);
+          if (!state.destroyed) {
+            if (result.default_model) state.defaultModelPath = result.path;
+            get("model_path").value = result.path;
+            if (saved) state.config = saved;
+            await pollStatus();
+          }
+        } else if (result.default_model) {
+          useDefaultModel(result.path);
+        } else {
+          get("model_path").value = result.path;
+          state.dirty = true;
+        }
+      } else if (result?.cancelled) {
+        state.lora.selectingBaseFromTrain = false;
       }
     } catch (error) { if (!state.destroyed) state.error = error.message; }
     finally { state.pickingModel = false; if (!state.destroyed) render(); }
@@ -2389,7 +2444,9 @@ export function createApp(doc, options = {}) {
     try {
       const status = await requestJson(fetcher, "/api/status", undefined, 3500);
       if (generation !== state.generation || state.destroyed) return;
-      state.status = status; applyConfig(status.config ?? await requestJson(fetcher, "/api/config")); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = "";
+      const cfg = status.config ?? await requestJson(fetcher, "/api/config");
+      if (generation !== state.generation || state.destroyed) return;
+      state.status = status; applyConfig(cfg); applyCympleRelay(status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = "";
       const isConnected = Boolean(status.running && status.connected && !status.last_error);
       if (!wasOnline || (!wasConnected && isConnected)) state.error = "";
       if (state.calib.active && !status.running) {
@@ -2422,7 +2479,7 @@ export function createApp(doc, options = {}) {
     return {...config, filter_enabled, smoothing_ms, mouth_mode, hybrid_channels: null, channel_sources, output_enabled: get("output_enabled").checked, output_host: "127.0.0.1", model_kind: "face50"};
   }
   async function control(key, action, {reportError = true} = {}) {
-    if (state.busy || state.destroyed || state.status?.read_only) return; state.busy = key; state.generation++;
+    if (state.busy || state.lora.busyAction || state.destroyed || state.status?.read_only) return; state.busy = key; state.generation++;
     if (reportError) { state.error = ""; state.errorKey = ""; }
     render();
     try { await action(); state.status = await requestJson(fetcher, "/api/status"); applyConfig(state.status.config ?? state.config); applyCympleRelay(state.status.cymple_relay); state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = ""; }
@@ -2502,9 +2559,10 @@ export function createApp(doc, options = {}) {
     if (action === "begin" && !validate(state.status?.managed_capture ? "capture" : "live", false)) return;
     await control("working", async () => {
       if (action === "begin" && state.status?.managed_capture && state.dirty) await persistConfig();
-      await requestJson(fetcher, "/api/recording", {action, ...(action === "begin" ? {person_id: get("person_id").value.trim(), confirmed: get("record-consent").checked, guide: get("guide-enabled").checked, stage: get("label-stage").value,
+      const forceGuided = get("guide-enabled").checked || isLoraPreset();
+      await requestJson(fetcher, "/api/recording", {action, ...(action === "begin" ? {person_id: get("person_id").value.trim(), confirmed: get("record-consent").checked, guide: forceGuided, stage: get("label-stage").value,
         receive_results: get("receive-results").checked,
-        ...(get("guide-enabled").checked ? {preset_id:state.selectedPreset,automatic:get("guide-mode").value!=="manual",
+        ...(forceGuided ? {preset_id:state.selectedPreset,automatic:get("guide-mode").value!=="manual",
           prepare_seconds:get("guide-mode").value==="manual"?7:Number(get("guide-prepare").value || 7), step_index:state.startStep,
           ...(state.selectedPreset==="continuation" && state.continuation?.session_id ? {continuation_session_id:state.continuation.session_id} : {})} : {})} :
         {guide_frame:state.status?.recording?.guide?.frame,step_index:stepIndex})}, 20000);
@@ -2517,28 +2575,45 @@ export function createApp(doc, options = {}) {
     const args = Object.fromEntries([...trainInputs].map(([name, {input}]) => [name, input.type === "number" ? Number(input.value) : input.value.trim()]));
     await control("working", () => requestJson(fetcher, "/api/training", {action, operation: get("train-action").value, args}, 20000));
   }
-  async function refreshPersonalLora() {
+  async function refreshPersonalLora({manual = false, allowDuringBusy = false} = {}) {
     if (state.destroyed || state.stoppedByUser || state.status?.personal_lora?.available !== true) return;
+    if (!allowDuringBusy && state.lora.busyAction) return;
+    const mySeq = ++state.lora.refreshSeq;
     const generation = state.generation;
+    state.lora.refreshPending = true;
+    if (manual) state.lora.error = "";
+    if (!availablePresets().length) void loadPresets();
+    render();
     try {
       const res = await requestJson(fetcher, "/api/personal-lora", {action: "refresh"}, 10000);
-      if (generation === state.generation && !state.destroyed && state.status) {
+      if (generation === state.generation && mySeq === state.lora.refreshSeq && (allowDuringBusy || !state.lora.busyAction) && !state.destroyed && state.status) {
         state.status.personal_lora = res;
-        render();
       }
-    } catch {}
+    } catch (error) {
+      if (manual && generation === state.generation && !state.destroyed) state.lora.error = error.message;
+    } finally {
+      if (mySeq === state.lora.refreshSeq) state.lora.refreshPending = false;
+      if (!state.destroyed) render();
+    }
   }
   async function startPersonalLora() {
     if (get("lora-start").disabled || state.destroyed || state.busy || state.lora.busyAction) return;
+    if (state.status?.read_only || state.status?.capture_control?.sealed_c) return;
+    const captureBusy = ["starting", "recording", "stopping"].includes(state.status?.capture_control?.state) || ["recording", "collecting"].includes(state.status?.recording?.state);
+    if (captureBusy) return;
     state.lora.error = "";
     state.lora.switchMsgKey = "";
+    state.lora.switchTargetPath = "";
     state.lora.busyAction = "start";
+    state.lora.refreshSeq++;
     state.generation++;
     render();
+    let stoppedLive = false;
     try {
       if (view().running) {
         if (state.calib.active || state.calib.starting) await cancelCalibration();
         await requestJson(fetcher, "/api/stop", {}, 20000);
+        stoppedLive = true;
         if (state.destroyed) return;
         try {
           const stoppedStatus = await requestJson(fetcher, "/api/status", undefined, 3500);
@@ -2556,15 +2631,32 @@ export function createApp(doc, options = {}) {
       }, 20000);
       if (!state.destroyed && state.status) state.status.personal_lora = res;
     } catch (error) {
-      if (!state.destroyed) state.lora.error = error.message;
+      if (!state.destroyed) {
+        // Resync once in case request timed out after backend actually started.
+        try {
+          const synced = await requestJson(fetcher, "/api/status", undefined, 3500);
+          if (!state.destroyed) {
+            state.status = synced;
+            if (synced?.personal_lora?.running === true) {
+              state.lora.error = "";
+            } else {
+              state.lora.error = stoppedLive ? `${error.message} (${t("loraStoppedTrackingAfterFail")})` : error.message;
+            }
+          }
+        } catch {
+          state.lora.error = stoppedLive ? `${error.message} (${t("loraStoppedTrackingAfterFail")})` : error.message;
+        }
+      }
     } finally {
       state.lora.busyAction = "";
       if (!state.destroyed) render();
     }
   }
   async function cancelPersonalLora() {
-    if (get("lora-cancel").disabled || state.destroyed || state.lora.busyAction) return;
+    if (get("lora-cancel").disabled || state.destroyed || state.lora.busyAction || state.status?.read_only || state.status?.capture_control?.sealed_c) return;
+    state.lora.error = "";
     state.lora.busyAction = "cancel";
+    state.lora.refreshSeq++;
     state.generation++;
     render();
     try {
@@ -2578,10 +2670,11 @@ export function createApp(doc, options = {}) {
     }
   }
   async function applyPersonalModel(modelPath, messageKey = "loraAppliedMsg") {
-    if (!modelPath || state.destroyed || state.busy || state.lora.busyAction || state.status?.personal_lora?.running) return;
+    if (!modelPath || state.destroyed || state.busy || state.lora.busyAction || state.status?.personal_lora?.running || state.status?.read_only || state.status?.capture_control?.sealed_c) return;
     const wasRunning = view().running;
     state.lora.error = "";
     state.lora.busyAction = "apply";
+    state.lora.refreshSeq++;
     state.generation++;
     render();
     try {
@@ -2591,6 +2684,7 @@ export function createApp(doc, options = {}) {
       get("model_path").value = modelPath;
       if (saved) state.config = saved;
       state.lora.switchMsgKey = (messageKey === "loraAppliedMsg" && wasRunning) ? "loraAppliedStoppedMsg" : messageKey;
+      state.lora.switchTargetPath = modelPath;
       try {
         const status = await requestJson(fetcher, "/api/status", undefined, 3500);
         if (!state.destroyed) {
@@ -2600,7 +2694,7 @@ export function createApp(doc, options = {}) {
           state.online = true; state.at = now(); state.guideAt = state.at; state.pollError = "";
         }
       } catch {}
-      await refreshPersonalLora();
+      await refreshPersonalLora({allowDuringBusy: true});
     } catch (error) {
       if (!state.destroyed) state.lora.error = error.message;
     } finally {
@@ -2628,7 +2722,13 @@ export function createApp(doc, options = {}) {
   function openLoraCapture() {
     if (state.status?.read_only || state.status?.capture_control?.sealed_c) return;
     const presetId = LORA_MODE_TO_PRESET[state.lora.mode] ?? "lora_curated";
-    if (availablePresets().some(p => p.id === presetId)) previewPreset(presetId);
+    if (!availablePresets().some(p => p.id === presetId)) {
+      state.lora.error = t("loraErrPresetsLoading");
+      void loadPresets();
+      render();
+      return;
+    }
+    previewPreset(presetId);
     navigate("recording");
   }
   async function checkUpdates(manual = false) {
@@ -2651,6 +2751,7 @@ export function createApp(doc, options = {}) {
   }
   async function quitService() {
     if (get("quit-service").disabled || state.destroyed) return;
+    if (state.status?.personal_lora?.running === true && typeof globalThis.confirm === "function" && !globalThis.confirm(t("loraQuitConfirm"))) return;
     state.busy = "quittingService";
     state.generation++;
     state.error = "";
@@ -3179,6 +3280,7 @@ export function createApp(doc, options = {}) {
       if (state.destroyed) return;
       const saved = await requestJson(fetcher, "/api/config", {model_path: path}, 20000);
       if (state.destroyed) return;
+      state.lora.selectingBaseFromTrain = false;
       state.defaultModelPath = path;
       get("model_path").value = path;
       if (saved) state.config = saved;
@@ -3208,10 +3310,10 @@ export function createApp(doc, options = {}) {
   for (const [id, mode] of [["lora-mode-tongue6", "tongue6"], ["lora-mode-curated24", "curated24"], ["lora-mode-all50", "all50"]]) {
     get(id).addEventListener("click", () => { if (!get(id).disabled) { state.lora.mode = mode; state.lora.error = ""; render(); } });
   }
-  get("lora-session").addEventListener("change", () => { state.lora.sessionPath = get("lora-session").value; state.lora.error = ""; render(); });
+  get("lora-session").addEventListener("change", () => { state.lora.pendingSessionId = ""; state.lora.sessionPath = get("lora-session").value; state.lora.error = ""; render(); });
   get("lora-backend").addEventListener("change", () => { state.lora.backend = get("lora-backend").value; render(); });
   get("lora-go-record").addEventListener("click", openLoraCapture);
-  get("lora-refresh").addEventListener("click", () => void refreshPersonalLora());
+  get("lora-refresh").addEventListener("click", () => void refreshPersonalLora({manual: true}));
   get("lora-start").addEventListener("click", () => void startPersonalLora());
   get("lora-cancel").addEventListener("click", () => void cancelPersonalLora());
   get("lora-apply-latest").addEventListener("click", () => {
@@ -3222,8 +3324,8 @@ export function createApp(doc, options = {}) {
     const basePath = state.status?.personal_lora?.active_base_model_path;
     if (basePath) void applyPersonalModel(basePath, "loraRestoredBaseMsg");
   });
-  get("lora-go-tracking").addEventListener("click", () => navigate("tracking"));
-  get("lora-return-train").addEventListener("click", () => { state.lora.autoPickLatest = true; navigate("training"); });
+  get("lora-go-tracking").addEventListener("click", () => { state.lora.selectingBaseFromTrain = true; navigate("tracking"); });
+  get("lora-return-train").addEventListener("click", () => { state.lora.pendingSessionId = state.status?.recording?.session_id || ""; state.lora.error = ""; navigate("training"); });
   get("lora-match-scope").addEventListener("click", () => {
     const chosen = (state.status?.personal_lora?.sessions ?? []).find(s => s.path === state.lora.sessionPath);
     if (chosen?.suggested_mode && !get("lora-match-scope").disabled) {

@@ -3078,3 +3078,137 @@ test("personal LoRA UX hardening: tracking badge, capture completion return, sco
   assert.equal(f.el("head-status-badge").hidden, false);
   assert.equal(f.el("head-status-badge").textContent, messages.en.loraTagPersonal);
 });
+
+test("personal LoRA R2 hardening: exact session_id binding, stale refresh drop, missing parent base download, forced lora guide, read-only cancel, and image-error text fallback", async t => {
+  const f = setup(t, {paint: fn => fn()});
+  f.server.presets = [
+    {id: "lora_tongue", name: {en: "Personal fine-tune · Tongue", zh: "个人微调 · 舌头专项"}, description: {en: "Tongue", zh: "舌头"}, steps: [f.server.reference.poses[0]]},
+    {id: "lora_curated", name: {en: "Personal fine-tune · Curated 24", zh: "个人微调 · 精选 24 项"}, description: {en: "Curated", zh: "精选"}, steps: [f.server.reference.poses[0]]},
+    ...f.server.presets,
+  ];
+  const basePath = "D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx";
+  const personalPath = "D:/data/models/personal/pico_mouth50_personal_tongue6_20261203.onnx";
+  f.server.config.model_path = personalPath;
+  f.server.status.personal_lora = {
+    available: true, running: false, state: "idle", mode: null, backend_req: null, session_path: null,
+    progress: null, summary: null, error: null, has_hardware_gpu: true,
+    base_model: {path: "", compatible: false, from_personal_parent: true, error: "missing base"},
+    active_is_personal: true, active_base_model_path: null,
+    sessions: [
+      {session_id: "s_old", path: "D:/data/recordings/s_old/samples.jsonl", dir: "D:/data/recordings/s_old", preset_id: "lora_curated", created_at: "2026-12-02T09:00:00Z", usable_frames: 200, unique_steps: 24, has_neutral: true, suggested_mode: "curated24"},
+    ],
+    models: [],
+  };
+
+  let holdRefresh = false;
+  let releaseRefresh = null;
+  f.server.before = (path, opts) => {
+    if (path === "/api/personal-lora") {
+      const body = JSON.parse(opts.body);
+      if (body.action === "refresh" && holdRefresh) {
+        holdRefresh = false;
+        const snap = structuredClone(f.server.status.personal_lora);
+        return new Promise(resolve => {
+          releaseRefresh = () => resolve(Response.json(snap));
+        });
+      }
+      if (body.action === "start") {
+        f.server.status.personal_lora.running = true;
+        f.server.status.personal_lora.state = "running";
+        f.server.status.personal_lora.mode = body.mode;
+        f.server.status.personal_lora.backend_req = body.backend;
+        f.server.status.personal_lora.session_path = body.session_path;
+      }
+      return Response.json(f.server.status.personal_lora);
+    }
+    return null;
+  };
+
+  await f.app.init();
+
+  // Active personal model with MISSING parent base keeps Download visible on Tracking and hides Restore on Train.
+  assert.equal(f.el("default-download").hidden, false);
+  f.app.navigate("training");
+  assert.equal(f.el("lora-restore-base").hidden, true);
+  assert.equal(f.el("lora-go-tracking").hidden, false);
+
+  // Clicking Go to Tracking from Train and choosing a base file commits ONLY model_path immediately.
+  f.el("lora-go-tracking").emit("click");
+  assert.equal(f.app.state.lora.selectingBaseFromTrain, true);
+  f.server.selectedModel = {cancelled: false, path: basePath, default_model: true};
+  await f.app.chooseModel();
+  const cfgPost = f.server.calls.filter(c => c.path === "/api/config" && c.method === "POST").at(-1);
+  assert.deepEqual(JSON.parse(cfgPost.body), {model_path: basePath});
+  assert.equal(f.app.state.lora.selectingBaseFromTrain, false);
+
+  // Restore base ready; test exact session_id binding on Return to Train (must NOT start on s_old before s_brand_new arrives).
+  f.server.status.personal_lora.base_model = {path: basePath, compatible: true, from_personal_parent: false, error: null};
+  f.server.status.personal_lora.active_is_personal = false;
+  f.server.status.recording = {state: "stopped", session_id: "s_brand_new", guide: {preset_id: "lora_tongue", phase: "finished"}};
+  f.server.status.capture_control = {state: "completed", sealed_c: false};
+  f.app.navigate("recording");
+  f.app.selectPreset("lora_tongue");
+  assert.equal(f.el("guide-enabled").checked, true);
+  assert.equal(f.el("guide-enabled").disabled, true);
+  f.app.state.presetPreview = false;
+  await f.app.pollStatus();
+
+  holdRefresh = true;
+  f.el("lora-return-train").emit("click");
+  assert.equal(f.app.state.page, "training");
+  assert.equal(f.app.state.lora.pendingSessionId, "s_brand_new");
+  // While refresh is still in flight and s_brand_new is not yet in catalog, Start MUST stay disabled!
+  assert.equal(f.el("lora-start").disabled, true);
+  assert.equal(f.el("lora-start-reason").textContent, messages.en.loraStartReasonSyncing);
+
+  // Release stale refresh without s_brand_new, then deliver s_brand_new on next refresh -> binds s_brand_new & tongue6.
+  releaseRefresh?.();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(f.el("lora-start").disabled, true);
+  assert.equal(f.el("lora-start-reason").textContent, messages.en.loraStartReasonNotFound);
+
+  f.server.status.personal_lora.sessions.unshift(
+    {session_id: "s_brand_new", path: "D:/data/recordings/s_brand_new/samples.jsonl", dir: "D:/data/recordings/s_brand_new", preset_id: "lora_tongue", created_at: "2026-12-03T12:00:00Z", usable_frames: 150, unique_steps: 10, has_neutral: true, suggested_mode: "tongue6"},
+  );
+  await f.app.refreshPersonalLora({manual: true});
+  assert.equal(f.app.state.lora.sessionPath, "D:/data/recordings/s_brand_new/samples.jsonl");
+  assert.equal(f.app.state.lora.mode, "tongue6");
+  assert.equal(f.el("lora-start").disabled, false);
+
+  // Stale refresh in-flight during startPersonalLora must NOT overwrite running=true back to idle.
+  holdRefresh = true;
+  const staleRefresh = f.app.refreshPersonalLora();
+  await f.app.startPersonalLora();
+  assert.equal(f.app.state.status.personal_lora.running, true);
+  releaseRefresh?.();
+  await staleRefresh;
+  assert.equal(f.app.state.status.personal_lora.running, true);
+
+  // While LoRA is running, global Start is disabled and read_only disables Cancel.
+  assert.equal(f.el("start").disabled, true);
+  f.server.status.read_only = true;
+  await f.app.pollStatus();
+  assert.equal(f.el("lora-cancel").disabled, true);
+  const callsBeforeReadOnlyCancel = f.server.calls.length;
+  await f.app.cancelPersonalLora();
+  assert.equal(f.server.calls.length, callsBeforeReadOnlyCancel);
+
+  // Automatic capture text fallback: broken reference image must still allow media_ready=true via text fallback!
+  f.server.status.read_only = false;
+  f.server.status.personal_lora.running = false;
+  f.server.status.personal_lora.state = "idle";
+  f.server.status.running = true;
+  f.server.status.recording = {
+    state: "recording", session_id: "s_auto",
+    guide: {automatic: true, frame: "f1", phase: "prepare", step: {id: "neutral", demo_id: "neutral", title: {en: "Relax", zh: "放松"}}},
+  };
+  await f.app.pollStatus();
+  f.app.navigate("recording");
+  f.app.state.referenceImageError = true;
+  f.el("reference-image").emit("error");
+  const paintOrig = f.app.state.referencePaintedKey;
+  await f.app.reportVisual();
+  const dispCall = f.server.calls.filter(c => c.path === "/api/recording/display").at(-1);
+  assert.ok(dispCall, "expected display receipt on text fallback");
+  assert.equal(JSON.parse(dispCall.body).media_ready, true);
+});

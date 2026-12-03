@@ -2,8 +2,9 @@ use crate::augment::augment_personal_ir_batch;
 use crate::lora::{tensor_1d, tensor_2d, to_vec_f32};
 use crate::model::{COSINE_NORM_EPS, ConvNeXtLoRAModel};
 use crate::onnx_io::{
-    PersonalLoraMeta, SidecarUpdate, decode_f32_b64, patch_onnx_file, read_onnx_weights,
-    sha256_hex, validate_compatible_base_onnx, write_updated_sidecar,
+    BaseModelSnapshot, PersonalLoraMeta, SidecarUpdate, build_updated_sidecar_bytes,
+    decode_f32_b64, load_compatible_base_snapshot, patch_onnx_initializers_bytes,
+    sha256_hex, write_model_pair_atomic,
 };
 use crate::supervision::{
     FinetuneMode, LoadedDataset, TONGUE_DIR_IDXS, build_step_supervision_matrix,
@@ -16,7 +17,6 @@ use rand::seq::SliceRandom;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const CANCELLED_ERR_MSG: &str = "Personal fine-tuning cancelled";
+
+#[derive(Debug, Clone, Copy)]
+pub struct CancelledError;
+
+impl std::fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(CANCELLED_ERR_MSG)
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CancelledError>().is_some()
+        || err.to_string().contains(CANCELLED_ERR_MSG)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FinetuneProgress {
@@ -593,7 +609,7 @@ impl PersonalAdamW {
         grads: &Gradients,
         lr_mult: f32,
         cfg: &FinetuneConfig,
-    ) {
+    ) -> bool {
         self.step += 1;
         let bc1 = 1.0 - self.beta1.powi(self.step as i32);
         let bc2 = 1.0 - self.beta2.powi(self.step as i32);
@@ -638,6 +654,9 @@ impl PersonalAdamW {
             norm_sq_t = norm_sq_t + (g.clone() * g.clone()).sum();
         }
         let total_norm = to_vec_f32(&norm_sq_t)[0].sqrt();
+        if !total_norm.is_finite() {
+            return false;
+        }
         let clip_coef = (1.0f32 / (total_norm + 1e-6)).min(1.0);
 
         // 4. Update all 34 LoRA 2D tensors (0..24 backbone, 24..34 head)
@@ -746,6 +765,7 @@ impl PersonalAdamW {
             }
             model.cos_bias = p_new.autodiff().require_grad();
         }
+        true
     }
 }
 
@@ -766,7 +786,10 @@ pub fn select_device_with_gpu_hint(backend: &str, allow_wgpu: Option<bool>) -> R
     let try_wgpu = || -> Result<Device> {
         let res = std::panic::catch_unwind(|| {
             let d = Device::wgpu(Default::default());
-            let _probe = Tensor::<1>::zeros([4], &d);
+            let a = Tensor::<2>::from_data([[1.0f32, 2.0], [3.0, 4.0]], &d);
+            let b = Tensor::<2>::from_data([[0.5f32, 0.25], [0.25, 0.5]], &d);
+            let out = to_vec_f32(&a.matmul(b));
+            assert!(out.len() == 4 && out.iter().all(|v| v.is_finite()));
             d
         });
         res.map_err(|_| {
@@ -823,6 +846,16 @@ pub fn finetune_and_export(
     )
 }
 
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// Run personal LoRA fine-tuning with cooperative cancellation and structured progress callbacks.
 #[allow(clippy::too_many_arguments)]
 pub fn finetune_and_export_with_hooks(
@@ -835,9 +868,61 @@ pub fn finetune_and_export_with_hooks(
     note: &str,
     hooks: &FinetuneHooks,
 ) -> Result<TrainSummary> {
+    if hooks.is_cancelled() {
+        return Err(anyhow::Error::new(CancelledError));
+    }
+    let snapshot = load_compatible_base_snapshot(base_onnx, base_json)?;
+    finetune_and_export_from_snapshot(
+        &snapshot,
+        base_onnx,
+        base_json,
+        dataset,
+        out_onnx,
+        cfg,
+        backend_req,
+        note,
+        hooks,
+    )
+}
+
+/// Run personal LoRA fine-tuning using an already-loaded immutable `BaseModelSnapshot`.
+#[allow(clippy::too_many_arguments)]
+pub fn finetune_and_export_from_snapshot(
+    snapshot: &BaseModelSnapshot,
+    base_onnx: &Path,
+    base_json: &Path,
+    dataset: &LoadedDataset,
+    out_onnx: &Path,
+    cfg: &FinetuneConfig,
+    backend_req: &str,
+    note: &str,
+    hooks: &FinetuneHooks,
+) -> Result<TrainSummary> {
     let t0 = Instant::now();
     if hooks.is_cancelled() {
-        bail!("{CANCELLED_ERR_MSG}");
+        return Err(anyhow::Error::new(CancelledError));
+    }
+    if cfg.batch_size == 0 {
+        bail!("Invalid fine-tuning config: batch_size must be >= 1");
+    }
+    if dataset.images_u8.len() != dataset.actions.len() {
+        bail!(
+            "Dataset mismatch: {} images vs {} action labels",
+            dataset.images_u8.len(),
+            dataset.actions.len()
+        );
+    }
+    for (i, img) in dataset.images_u8.iter().enumerate() {
+        if img.len() != 400 * 400 {
+            bail!(
+                "Dataset image #{i} has {} bytes, expected 160000 (400x400 grayscale)",
+                img.len()
+            );
+        }
+    }
+    let out_json: PathBuf = out_onnx.with_extension("json");
+    if paths_alias(out_onnx, base_onnx) || paths_alias(&out_json, base_json) {
+        bail!("Output personal model path must not overwrite the base model.");
     }
     let mode = FinetuneMode::parse(&cfg.mode)?;
     let rest_idx = dataset.rest_indices();
@@ -845,7 +930,6 @@ pub fn finetune_and_export_with_hooks(
         bail!("Guided dataset must include 'neutral' or 'rest' frames for personal fine-tuning.");
     }
 
-    let _compat = validate_compatible_base_onnx(base_onnx, base_json)?;
     let (device, backend_name) = select_device_with_gpu_hint(backend_req, hooks.allow_wgpu)?;
 
     hooks.emit(FinetuneProgress {
@@ -861,16 +945,13 @@ pub fn finetune_and_export_with_hooks(
     });
 
     if hooks.is_cancelled() {
-        bail!("{CANCELLED_ERR_MSG}");
+        return Err(anyhow::Error::new(CancelledError));
     }
-    let base_bytes = fs::read(base_onnx)
-        .with_context(|| format!("failed to read base ONNX {}", base_onnx.display()))?;
-    let base_onnx_sha256 = sha256_hex(&base_bytes);
-    let weights = read_onnx_weights(base_onnx)?;
+    let base_onnx_sha256 = snapshot.onnx_sha256.clone();
     let mut rng = StdRng::seed_from_u64(cfg.seed);
 
     let mut model = ConvNeXtLoRAModel::from_onnx(
-        &weights,
+        &snapshot.weights,
         cfg.lora_rank,
         cfg.lora_alpha,
         cfg.lora_dropout,
@@ -901,6 +982,34 @@ pub fn finetune_and_export_with_hooks(
         ((0..dataset.actions.len()).collect(), Vec::new())
     };
     let has_val = !va_idx.is_empty();
+    if cfg.val_frac > 0.0 {
+        let mut val_has_pos_and_neg = false;
+        if has_val {
+            for ch in 0..50 {
+                if !sup.active_ch_mask[ch] {
+                    continue;
+                }
+                let mut any_pos = false;
+                let mut any_neg = false;
+                for &vi in &va_idx {
+                    if sup.weights[vi][ch] > 0.0 {
+                        if sup.is_pos[vi][ch] {
+                            any_pos = true;
+                        } else {
+                            any_neg = true;
+                        }
+                    }
+                }
+                if any_pos && any_neg {
+                    val_has_pos_and_neg = true;
+                    break;
+                }
+            }
+        }
+        if !val_has_pos_and_neg {
+            bail!("This recording does not have enough usable expression frames for personal fine-tuning (validation holdout requires at least 5 frames per pose including Relax).");
+        }
+    }
 
     hooks.emit(FinetuneProgress {
         phase: "preparing".to_string(),
@@ -928,7 +1037,7 @@ pub fn finetune_and_export_with_hooks(
         }
         for chunk in va_idx.chunks(cfg.batch_size) {
             if hooks.is_cancelled() {
-                bail!("{CANCELLED_ERR_MSG}");
+                return Err(anyhow::Error::new(CancelledError));
             }
             let f32_frames: Vec<Vec<f32>> = chunk
                 .iter()
@@ -954,11 +1063,11 @@ pub fn finetune_and_export_with_hooks(
     }
 
     if hooks.is_cancelled() {
-        bail!("{CANCELLED_ERR_MSG}");
+        return Err(anyhow::Error::new(CancelledError));
     }
 
     let ep0_metrics = if has_val {
-        score_internal_holdout(
+        let m = score_internal_holdout(
             &model,
             &val_prefixes,
             &base_probs_val,
@@ -967,11 +1076,15 @@ pub fn finetune_and_export_with_hooks(
             &is_pos_val,
             0,
             hooks.cancel.as_deref(),
-        )?
+        )?;
+        if !m.score.is_finite() {
+            bail!("Baseline evaluation produced a non-finite score; aborting personal fine-tuning.");
+        }
+        m
     } else {
         HoldoutMetrics {
             epoch: 0,
-            score: -1e9,
+            score: 0.0,
             ..Default::default()
         }
     };
@@ -1004,15 +1117,15 @@ pub fn finetune_and_export_with_hooks(
 
     for ep in 1..=cfg.epochs {
         if hooks.is_cancelled() {
-            bail!("{CANCELLED_ERR_MSG}");
+            return Err(anyhow::Error::new(CancelledError));
         }
         perm.shuffle(&mut rng);
         for start in (0..n_tr).step_by(cfg.batch_size) {
             if hooks.is_cancelled() {
-                bail!("{CANCELLED_ERR_MSG}");
+                return Err(anyhow::Error::new(CancelledError));
             }
             let mut end = (start + cfg.batch_size).min(n_tr);
-            let b_idx: &[usize] = if end - start < 2 && n_tr >= 2 {
+            let b_idx: &[usize] = if cfg.batch_size >= 2 && end - start < 2 && n_tr >= 2 {
                 let s = n_tr.saturating_sub(cfg.batch_size.min(n_tr));
                 end = n_tr;
                 &perm[s..end]
@@ -1064,12 +1177,15 @@ pub fn finetune_and_export_with_hooks(
 
             let grads = loss.backward();
             let lr_mult = compute_lr_mult(global_step, warmup_steps, total_steps);
-            opt.step_model(&mut model, &grads, lr_mult, cfg);
+            if !opt.step_model(&mut model, &grads, lr_mult, cfg) {
+                // Non-finite gradient encountered — halt optimization cleanly and keep last valid best snapshot.
+                break;
+            }
             global_step += 1;
         }
 
         if hooks.is_cancelled() {
-            bail!("{CANCELLED_ERR_MSG}");
+            return Err(anyhow::Error::new(CancelledError));
         }
 
         if has_val {
@@ -1090,8 +1206,15 @@ pub fn finetune_and_export_with_hooks(
                 best_snap = model.snapshot_trainable();
             }
         } else {
-            let cos_check = to_vec_f32(&model.cos_weight.clone().inner());
-            if cos_check.iter().all(|v| v.is_finite()) {
+            let (w_u, sc, bi) = model.extract_cosine_sidecar();
+            let all_ok = w_u.iter().all(|v| v.is_finite())
+                && sc.iter().all(|v| v.is_finite())
+                && bi.iter().all(|v| v.is_finite())
+                && model
+                    .lora_params_2d()
+                    .iter()
+                    .all(|p| to_vec_f32(&(*p).clone().inner()).iter().all(|v| v.is_finite()));
+            if all_ok {
                 best_epoch = ep;
                 best_snap = model.snapshot_trainable();
             }
@@ -1111,7 +1234,7 @@ pub fn finetune_and_export_with_hooks(
     }
 
     if hooks.is_cancelled() {
-        bail!("{CANCELLED_ERR_MSG}");
+        return Err(anyhow::Error::new(CancelledError));
     }
 
     hooks.emit(FinetuneProgress {
@@ -1134,7 +1257,7 @@ pub fn finetune_and_export_with_hooks(
     let mut r0_acc = [0.0f64; 384];
     for chunk in rest_idx.chunks(cfg.batch_size) {
         if hooks.is_cancelled() {
-            bail!("{CANCELLED_ERR_MSG}");
+            return Err(anyhow::Error::new(CancelledError));
         }
         let f32_frames: Vec<Vec<f32>> = chunk
             .iter()
@@ -1155,10 +1278,8 @@ pub fn finetune_and_export_with_hooks(
 
     let r0_anchor: Vec<f32> = match cfg.r0_mode.as_str() {
         "base" | "blend_50" => {
-            let base_meta: serde_json::Value = serde_json::from_str(
-                &fs::read_to_string(base_json)
-                    .with_context(|| format!("read {}", base_json.display()))?,
-            )?;
+            let base_meta: serde_json::Value = serde_json::from_str(&snapshot.sidecar_raw)
+                .context("parse cached base sidecar JSON")?;
             let b64 = base_meta["fonc"]["r0_anchor_f32_b64"]
                 .as_str()
                 .context("missing base fonc.r0_anchor_f32_b64")?;
@@ -1184,21 +1305,23 @@ pub fn finetune_and_export_with_hooks(
         bail!("Fine-tuning produced a degenerate resting anchor (r0_norm={r0_norm}); aborting export to protect model integrity.");
     }
 
-    if hooks.is_cancelled() {
-        bail!("{CANCELLED_ERR_MSG}");
-    }
-
-    // Build patches & sidecar cosine head arrays.
-    // When kept_epoch0, pass empty patches so output ONNX is bit-identical to base ONNX!
-    let (patches, w_unit, scale, bias) = model.build_onnx_patches_and_sidecar();
-    let effective_patches = if kept_epoch0 {
-        HashMap::new()
+    // Build patches & sidecar cosine head arrays from the immutable base snapshot.
+    // When kept_epoch0, skip unused LoRA merge math and keep ONNX bytes bit-identical to base snapshot.
+    let (patched_onnx_bytes, w_unit, scale, bias) = if kept_epoch0 {
+        let (w_u, sc, bi) = model.extract_cosine_sidecar();
+        (snapshot.onnx_bytes.clone(), w_u, sc, bi)
     } else {
-        patches
+        let (patches, w_u, sc, bi) = model.build_onnx_patches_and_sidecar();
+        for (name, vals) in &patches {
+            if !vals.iter().all(|v| v.is_finite()) {
+                bail!("Fine-tuning produced non-finite values in weight '{name}'; aborting export.");
+            }
+        }
+        let bytes = patch_onnx_initializers_bytes(&snapshot.onnx_bytes, &patches)?;
+        (bytes, w_u, sc, bi)
     };
-    let onnx_sha256 = patch_onnx_file(base_onnx, out_onnx, &effective_patches)?;
+    let onnx_sha256 = sha256_hex(&patched_onnx_bytes);
 
-    let out_json: PathBuf = out_onnx.with_extension("json");
     let r0_source = format!("personal_{}_n{}", cfg.r0_mode, rest_idx.len());
     let personal_meta = PersonalLoraMeta {
         mode: cfg.mode.clone(),
@@ -1213,9 +1336,8 @@ pub fn finetune_and_export_with_hooks(
         n_frames: dataset.actions.len(),
         backend: backend_name.to_string(),
     };
-    write_updated_sidecar(
-        base_json,
-        &out_json,
+    let sidecar_bytes = build_updated_sidecar_bytes(
+        &snapshot.sidecar_raw,
         &SidecarUpdate {
             onnx_sha256: &onnx_sha256,
             note,
@@ -1227,6 +1349,12 @@ pub fn finetune_and_export_with_hooks(
             personal_lora: Some(&personal_meta),
         },
     )?;
+
+    // Final cancellation check immediately before atomic pair commit.
+    if hooks.is_cancelled() {
+        return Err(anyhow::Error::new(CancelledError));
+    }
+    write_model_pair_atomic(out_onnx, &patched_onnx_bytes, &out_json, &sidecar_bytes)?;
 
     let elapsed_s = t0.elapsed().as_secs_f64();
     hooks.emit(FinetuneProgress {
@@ -1264,6 +1392,7 @@ pub fn finetune_and_export_with_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onnx_io::read_onnx_weights;
     use crate::supervision::load_grayscale_400;
 
     fn test_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {

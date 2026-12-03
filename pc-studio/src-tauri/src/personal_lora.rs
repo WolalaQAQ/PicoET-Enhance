@@ -2,13 +2,16 @@
 
 use crate::face_model::enumerate_gpu_adapters;
 use chrono::{DateTime, Utc};
-use picoet_personal_lora::onnx_io::{validate_compatible_base_onnx, BaseModelInfo};
+use picoet_personal_lora::onnx_io::{
+    load_compatible_base_snapshot, validate_compatible_base_onnx, BaseModelInfo, BaseModelSnapshot,
+};
 use picoet_personal_lora::supervision::{
-    inspect_capture_jsonl, load_capture_jsonl_cancellable, CaptureInspection, FinetuneMode,
+    inspect_capture_jsonl, load_capture_jsonl_cancellable, validate_session_manifest,
+    CaptureInspection, FinetuneMode,
 };
 use picoet_personal_lora::train::{
-    finetune_and_export_with_hooks, FinetuneConfig, FinetuneHooks, FinetuneProgress, TrainSummary,
-    CANCELLED_ERR_MSG,
+    finetune_and_export_from_snapshot, is_cancelled_error, FinetuneConfig, FinetuneHooks,
+    FinetuneProgress, TrainSummary, CANCELLED_ERR_MSG,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +43,12 @@ fn file_mtime_rfc3339(path: &Path) -> String {
         .and_then(|m| m.modified().ok())
         .map(|st| DateTime::<Utc>::from(st).to_rfc3339())
         .unwrap_or_default()
+}
+
+fn parse_rfc3339_utc_nanos(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .and_then(|dt| dt.with_timezone(&Utc).timestamp_nanos_opt())
 }
 
 fn strip_win_verbatim_prefix(path: &Path) -> String {
@@ -142,11 +151,46 @@ fn default_backend() -> String {
     "auto".to_string()
 }
 
+struct PrepareSlotGuard {
+    inner: Arc<Mutex<RunnerInner>>,
+    job_id: u64,
+    armed: bool,
+}
+
+impl PrepareSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrepareSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.preparing_job_id == Some(self.job_id) {
+                st.preparing_job_id = None;
+                if !st.running {
+                    st.cancel_flag = None;
+                    if st.state == "cancelling" {
+                        st.state = "cancelled".to_string();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct PreparedPersonalLoraJob {
+    guard: PrepareSlotGuard,
+    job_id: u64,
+    cancel_flag: Arc<AtomicBool>,
     session_path: PathBuf,
     base_onnx: PathBuf,
     base_json: PathBuf,
     base_record: String,
+    snapshot: BaseModelSnapshot,
+    expected_config_model_path: String,
+    explicit_base: bool,
     mode: FinetuneMode,
     backend_req: String,
     usable_frames: usize,
@@ -163,6 +207,8 @@ struct CachedCatalog {
 
 struct RunnerInner {
     job_id: u64,
+    preparing_job_id: Option<u64>,
+    closing: bool,
     running: bool,
     state: String,
     mode: Option<String>,
@@ -172,6 +218,7 @@ struct RunnerInner {
     summary: Option<TrainSummary>,
     error: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    catalog_gen: u64,
     catalog_cache: Option<Arc<CachedCatalog>>,
     has_hardware_gpu: bool,
 }
@@ -180,6 +227,8 @@ impl RunnerInner {
     fn new(has_hardware_gpu: bool) -> Self {
         Self {
             job_id: 0,
+            preparing_job_id: None,
+            closing: false,
             running: false,
             state: "idle".to_string(),
             mode: None,
@@ -189,6 +238,7 @@ impl RunnerInner {
             summary: None,
             error: None,
             cancel_flag: None,
+            catalog_gen: 0,
             catalog_cache: None,
             has_hardware_gpu,
         }
@@ -223,14 +273,13 @@ impl PersonalLoraRunner {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .running
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.running || st.preparing_job_id.is_some()
     }
 
     pub fn invalidate_cache(&self) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.catalog_gen = st.catalog_gen.wrapping_add(1);
         st.catalog_cache = None;
     }
 
@@ -300,15 +349,22 @@ impl PersonalLoraRunner {
         Some(info)
     }
 
+    fn is_valid_non_personal_base(&self, path: &Path) -> bool {
+        match self.cached_validate_onnx(path) {
+            Ok(info) => !info.is_personal_lora,
+            Err(_) => false,
+        }
+    }
+
     fn resolve_verified_restore_base(&self, recorded_base: Option<&str>) -> Option<String> {
         if let Some(orig) = recorded_base {
             let p = Path::new(orig);
-            if self.cached_validate_onnx(p).is_ok() {
+            if self.is_valid_non_personal_base(p) {
                 return Some(orig.to_string());
             }
         }
         let def = self.default_lite_model_path();
-        if self.cached_validate_onnx(&def).is_ok() {
+        if self.is_valid_non_personal_base(&def) {
             return Some(def.to_string_lossy().into_owned());
         }
         None
@@ -357,7 +413,8 @@ impl PersonalLoraRunner {
             };
         }
 
-        // 2. If active model is already a personal fine-tuned model, fine-tune cleanly from its verified base model
+        // 2. If active model is already a personal fine-tuned model, NEVER stack on top of it:
+        // either resolve its verified non-personal base model, or require downloading/selecting the base model.
         if active_is_personal {
             if let Some(ref orig_base) = verified_restore_base {
                 return (
@@ -371,6 +428,19 @@ impl PersonalLoraRunner {
                     verified_restore_base,
                 );
             }
+            return (
+                BaseModelStatus {
+                    path: String::new(),
+                    compatible: false,
+                    from_personal_parent: true,
+                    error: Some(
+                        "The original Lite v2 base model for this personal model was not found. Re-download or select the Lite v2 base model on the Tracking page before fine-tuning again."
+                            .to_string(),
+                    ),
+                },
+                active_is_personal,
+                None,
+            );
         }
 
         // 3. Active model directly if compatible
@@ -461,18 +531,14 @@ impl PersonalLoraRunner {
             if !samples_jsonl.is_file() {
                 continue;
             }
+            // Enforce identical sealed/role-C/corrupt-manifest policy across scan, prepare, and load.
+            let Ok(manifest_info) = validate_session_manifest(&dir) else {
+                continue;
+            };
             let manifest_path = dir.join("manifest.json");
             let manifest: Option<Value> = fs::read_to_string(&manifest_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok());
-            if manifest
-                .as_ref()
-                .and_then(|m| m.get("evaluation_only"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                continue;
-            }
             let Some(info) = self.cached_inspect_session(&samples_jsonl) else {
                 continue;
             };
@@ -493,20 +559,14 @@ impl PersonalLoraRunner {
             let preset_id = manifest
                 .as_ref()
                 .and_then(|m| m.get("capture_plan"))
-                .and_then(|p| p.get("id"))
+                .and_then(|p| p.get("id").or_else(|| p.get("preset_id")))
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created_at = manifest
-                .as_ref()
-                .and_then(|m| {
-                    m.get("created_utc")
-                        .or_else(|| m.get("started_at"))
-                        .or_else(|| m.get("created_at"))
-                })
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
                 .map(String::from)
+                .or_else(|| manifest_info.as_ref().and_then(|mi| mi.preset_id.clone()))
+                .unwrap_or_default();
+            let created_at = manifest_info
+                .as_ref()
+                .and_then(|mi| mi.created_at.clone())
                 .unwrap_or_else(|| file_mtime_rfc3339(&samples_jsonl));
             out.push(RecordingSessionSummary {
                 session_id,
@@ -521,8 +581,9 @@ impl PersonalLoraRunner {
             });
         }
         out.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            parse_rfc3339_utc_nanos(&b.created_at)
+                .cmp(&parse_rfc3339_utc_nanos(&a.created_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| b.session_id.cmp(&a.session_id))
         });
         out
@@ -556,7 +617,10 @@ impl PersonalLoraRunner {
             let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            let pl = meta.get("personal_lora");
+            let Some(pl) = meta.get("personal_lora").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let pl = Some(pl);
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -607,8 +671,9 @@ impl PersonalLoraRunner {
             });
         }
         out.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            parse_rfc3339_utc_nanos(&b.created_at)
+                .cmp(&parse_rfc3339_utc_nanos(&a.created_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| b.name.cmp(&a.name))
         });
         out
@@ -616,14 +681,17 @@ impl PersonalLoraRunner {
 
     /// Build status JSON without any TOCTOU `.unwrap()` race and without timer-driven polling I/O.
     fn build_status(&self, current_model_path: &str, force_scan: bool) -> Value {
-        let cached: Option<Arc<CachedCatalog>> = if force_scan {
-            None
-        } else {
+        let (cached, scan_gen): (Option<Arc<CachedCatalog>>, u64) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.catalog_cache
-                .as_ref()
-                .filter(|c| c.for_model_path == current_model_path)
-                .cloned()
+            let c = if force_scan {
+                None
+            } else {
+                st.catalog_cache
+                    .as_ref()
+                    .filter(|c| c.for_model_path == current_model_path)
+                    .cloned()
+            };
+            (c, st.catalog_gen)
         };
 
         let catalog = match cached {
@@ -642,7 +710,9 @@ impl PersonalLoraRunner {
                     active_base_model_path,
                 });
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                st.catalog_cache = Some(Arc::clone(&fresh));
+                if st.catalog_gen == scan_gen {
+                    st.catalog_cache = Some(Arc::clone(&fresh));
+                }
                 fresh
             }
         };
@@ -676,6 +746,7 @@ impl PersonalLoraRunner {
     }
 
     /// Perform all potentially slow file-system and ONNX validation outside `runtime_control`.
+    /// Registers a `Preparing` slot with a cancel flag first so `cancel()` and `close()` never miss in-flight setup.
     pub fn prepare_start(
         &self,
         req: StartPersonalLoraRequest,
@@ -690,6 +761,31 @@ impl PersonalLoraRunner {
                 ))
             }
         };
+
+        let (job_id, cancel_flag) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closing {
+                return Err("Application is shutting down.".to_string());
+            }
+            if st.running || st.preparing_job_id.is_some() {
+                return Err("Personal model fine-tuning is already running.".to_string());
+            }
+            st.job_id = st.job_id.wrapping_add(1);
+            let jid = st.job_id;
+            let flag = Arc::new(AtomicBool::new(false));
+            st.preparing_job_id = Some(jid);
+            st.cancel_flag = Some(Arc::clone(&flag));
+            (jid, flag)
+        };
+        let guard = PrepareSlotGuard {
+            inner: Arc::clone(&self.inner),
+            job_id,
+            armed: true,
+        };
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CANCELLED_ERR_MSG.to_string());
+        }
 
         let raw_session = PathBuf::from(req.session_path.trim());
         if !raw_session.is_file() {
@@ -710,19 +806,9 @@ impl PersonalLoraRunner {
             );
         }
 
-        // Reject sealed evaluation-only sessions
+        // Enforce identical manifest policy (rejects corrupt manifest, evaluation_only, sealed_c, role C)
         if let Some(parent) = session_canon.parent() {
-            let manifest_path = parent.join("manifest.json");
-            if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                if let Ok(m) = serde_json::from_str::<Value>(&raw) {
-                    if m.get("evaluation_only").and_then(|v| v.as_bool()) == Some(true) {
-                        return Err(
-                            "Sealed evaluation archives cannot be used for personal fine-tuning."
-                                .to_string(),
-                        );
-                    }
-                }
-            }
+            validate_session_manifest(parent).map_err(|e| e.to_string())?;
         }
 
         let inspection = inspect_capture_jsonl(&session_canon).map_err(|e| e.to_string())?;
@@ -739,6 +825,10 @@ impl PersonalLoraRunner {
             );
         }
 
+        let explicit_base = req
+            .base_model_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let (base_status, _, _) =
             self.resolve_base_model(current_model_path, req.base_model_path.as_deref());
         if !base_status.compatible {
@@ -748,24 +838,56 @@ impl PersonalLoraRunner {
         }
         let base_onnx = PathBuf::from(&base_status.path);
         let base_json = base_onnx.with_extension("json");
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CANCELLED_ERR_MSG.to_string());
+        }
+        // Load single immutable base snapshot ONCE so validation, training, and export share identical bytes.
+        let snapshot = load_compatible_base_snapshot(&base_onnx, &base_json)
+            .map_err(|e| e.to_string())?;
+        if snapshot.info.is_personal_lora && !explicit_base {
+            return Err(
+                "Cannot stack personal fine-tuning onto another personal model; select or download the Lite v2 base model first."
+                    .to_string(),
+            );
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CANCELLED_ERR_MSG.to_string());
+        }
 
         Ok(PreparedPersonalLoraJob {
+            guard,
+            job_id,
+            cancel_flag,
             session_path: session_canon,
             base_onnx,
             base_json,
             base_record: base_status.path,
+            snapshot,
+            expected_config_model_path: current_model_path.trim().to_string(),
+            explicit_base,
             mode,
             backend_req,
             usable_frames: inspection.total_usable_frames,
         })
     }
 
-    /// Fast state transition and worker spawn (safe to call while holding `runtime_control`).
+    /// Fast state transition and worker spawn (safe to call while holding `runtime_control`;
+    /// performs zero directory scans while locked).
     pub fn spawn_prepared(
         &self,
-        job: PreparedPersonalLoraJob,
+        mut job: PreparedPersonalLoraJob,
         current_model_path: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<(), String> {
+        if !job.explicit_base
+            && job.expected_config_model_path != current_model_path.trim()
+            && !paths_same_file(&job.expected_config_model_path, current_model_path)
+        {
+            return Err(
+                "Active model changed while preparing personal fine-tuning; please try starting again."
+                    .to_string(),
+            );
+        }
+
         let now_utc = Utc::now();
         let stamp = now_utc.format("%Y%m%d_%H%M%S").to_string();
         let created_at_utc = now_utc.to_rfc3339();
@@ -785,27 +907,31 @@ impl PersonalLoraRunner {
             ..Default::default()
         };
 
-        // Reap any previously finished worker handle safely before starting a new job
-        {
-            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.running {
-                return Err("Personal model fine-tuning is already running.".to_string());
-            }
-        }
+        // Reap any previously finished worker handle before acquiring state lock
         if let Some(prev) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = prev.join();
         }
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
         let inner_arc = Arc::clone(&self.inner);
         let mut worker_slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.running {
+        if st.closing {
+            return Err("Application is shutting down.".to_string());
+        }
+        if st.running || st.preparing_job_id != Some(job.job_id) {
             return Err("Personal model fine-tuning is already running.".to_string());
         }
-        st.job_id = st.job_id.wrapping_add(1);
-        let job_id = st.job_id;
+        if job.cancel_flag.load(Ordering::Acquire) {
+            st.preparing_job_id = None;
+            st.cancel_flag = None;
+            st.state = "cancelled".to_string();
+            job.guard.disarm();
+            return Err(CANCELLED_ERR_MSG.to_string());
+        }
+
+        let job_id = job.job_id;
         let has_hw_gpu = st.has_hardware_gpu;
+        st.preparing_job_id = None;
         st.running = true;
         st.state = "running".to_string();
         st.mode = Some(job.mode.as_str().to_string());
@@ -824,10 +950,12 @@ impl PersonalLoraRunner {
         });
         st.summary = None;
         st.error = None;
-        st.cancel_flag = Some(Arc::clone(&cancel_flag));
+        st.cancel_flag = Some(Arc::clone(&job.cancel_flag));
+        st.catalog_gen = st.catalog_gen.wrapping_add(1);
         st.catalog_cache = None;
+        job.guard.disarm();
 
-        let cancel_for_worker = Arc::clone(&cancel_flag);
+        let cancel_for_worker = Arc::clone(&job.cancel_flag);
         let inner_for_progress = Arc::clone(&inner_arc);
         let note = format!(
             "Personal fine-tuned model ({}, {} frames max/step)",
@@ -839,6 +967,7 @@ impl PersonalLoraRunner {
             base_onnx,
             base_json,
             base_record,
+            snapshot,
             backend_req,
             ..
         } = job;
@@ -860,17 +989,31 @@ impl PersonalLoraRunner {
                     created_at_utc: Some(created_at_utc),
                 };
 
-                let caught = catch_unwind(AssertUnwindSafe(|| -> Result<TrainSummary, String> {
+                enum WorkerOutcome {
+                    Completed(TrainSummary),
+                    Cancelled,
+                    Failed(String),
+                }
+                let caught = catch_unwind(AssertUnwindSafe(|| -> WorkerOutcome {
                     if cancel_for_worker.load(Ordering::Acquire) {
-                        return Err(CANCELLED_ERR_MSG.to_string());
+                        return WorkerOutcome::Cancelled;
                     }
-                    let dataset = load_capture_jsonl_cancellable(
+                    let dataset = match load_capture_jsonl_cancellable(
                         &session_path,
                         max_per_step,
                         Some(cancel_for_worker.as_ref()),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    finetune_and_export_with_hooks(
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return if is_cancelled_error(&e) {
+                                WorkerOutcome::Cancelled
+                            } else {
+                                WorkerOutcome::Failed(e.to_string())
+                            };
+                        }
+                    };
+                    match finetune_and_export_from_snapshot(
+                        &snapshot,
                         &base_onnx,
                         &base_json,
                         &dataset,
@@ -879,19 +1022,27 @@ impl PersonalLoraRunner {
                         &backend_req,
                         &note,
                         &hooks,
-                    )
-                    .map_err(|e| e.to_string())
+                    ) {
+                        Ok(summary) => WorkerOutcome::Completed(summary),
+                        Err(e) => {
+                            if is_cancelled_error(&e) {
+                                WorkerOutcome::Cancelled
+                            } else {
+                                WorkerOutcome::Failed(e.to_string())
+                            }
+                        }
+                    }
                 }));
 
-                let res: Result<TrainSummary, String> = match caught {
-                    Ok(inner_res) => inner_res,
+                let outcome = match caught {
+                    Ok(o) => o,
                     Err(panic_payload) => {
                         let msg = panic_payload
                             .downcast_ref::<&str>()
                             .map(|s| (*s).to_string())
                             .or_else(|| panic_payload.downcast_ref::<String>().cloned())
                             .unwrap_or_else(|| "Unexpected compute backend panic".to_string());
-                        Err(format!("Personal fine-tuning compute error: {msg}"))
+                        WorkerOutcome::Failed(format!("Personal fine-tuning compute error: {msg}"))
                     }
                 };
 
@@ -901,23 +1052,21 @@ impl PersonalLoraRunner {
                 }
                 g.running = false;
                 g.cancel_flag = None;
+                g.catalog_gen = g.catalog_gen.wrapping_add(1);
                 g.catalog_cache = None;
-                match res {
-                    Ok(summary) => {
+                match outcome {
+                    WorkerOutcome::Completed(summary) => {
                         g.state = "completed".to_string();
                         g.summary = Some(summary);
                         g.error = None;
                     }
-                    Err(msg) => {
-                        if cancel_for_worker.load(Ordering::Acquire)
-                            || msg.contains(CANCELLED_ERR_MSG)
-                        {
-                            g.state = "cancelled".to_string();
-                            g.error = None;
-                        } else {
-                            g.state = "failed".to_string();
-                            g.error = Some(msg);
-                        }
+                    WorkerOutcome::Cancelled => {
+                        g.state = "cancelled".to_string();
+                        g.error = None;
+                    }
+                    WorkerOutcome::Failed(msg) => {
+                        g.state = "failed".to_string();
+                        g.error = Some(msg);
                     }
                 }
             })
@@ -930,10 +1079,7 @@ impl PersonalLoraRunner {
             })?;
 
         *worker_slot = Some(handle);
-        drop(st);
-        drop(worker_slot);
-
-        Ok(self.build_status(current_model_path, false))
+        Ok(())
     }
 
     pub fn start(
@@ -942,28 +1088,31 @@ impl PersonalLoraRunner {
         current_model_path: &str,
     ) -> Result<Value, String> {
         let prepared = self.prepare_start(req, current_model_path)?;
-        self.spawn_prepared(prepared, current_model_path)
+        self.spawn_prepared(prepared, current_model_path)?;
+        Ok(self.build_status(current_model_path, false))
     }
 
-    /// Non-blocking cancel: signals the worker immediately and transitions state to `"cancelling"`.
+    /// Non-blocking cancel: signals the worker (or preparing job) immediately and transitions state to `"cancelling"`.
     pub fn cancel(&self, current_model_path: &str) -> Value {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref flag) = st.cancel_flag {
                 flag.store(true, Ordering::Release);
             }
-            if st.running {
+            if st.running || st.preparing_job_id.is_some() {
                 st.state = "cancelling".to_string();
             }
         }
         self.build_status(current_model_path, false)
     }
 
-    pub fn delete_model(
+    /// Fast, validated deletion of a generated personal model pair (safe to call under `runtime_control`;
+    /// caller refreshes status outside `runtime_control`).
+    pub fn delete_model_files(
         &self,
         model_path: &str,
         current_model_path: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<(), String> {
         if self.is_running() {
             return Err("Stop fine-tuning before deleting a personal model.".to_string());
         }
@@ -984,6 +1133,9 @@ impl PersonalLoraRunner {
         if !target_canon.starts_with(&root_canon) || target_canon == root_canon {
             return Err("Only generated personal models can be deleted here.".to_string());
         }
+        if !read_sidecar_personal_info(&target_canon).0 {
+            return Err("Only generated personal models with valid metadata can be deleted here.".to_string());
+        }
         if !current_model_path.trim().is_empty() {
             if let Ok(active_canon) = fs::canonicalize(current_model_path.trim()) {
                 if active_canon == target_canon {
@@ -998,9 +1150,13 @@ impl PersonalLoraRunner {
         let json_path = target_canon.with_extension("json");
         fs::remove_file(&target_canon)
             .map_err(|e| format!("Failed to remove personal model: {e}"))?;
-        if json_path.is_file() {
-            let _ = fs::remove_file(&json_path);
-        }
+        let json_err = if json_path.is_file() {
+            fs::remove_file(&json_path)
+                .err()
+                .map(|e| format!("Removed model file, but failed to remove sidecar JSON: {e}"))
+        } else {
+            None
+        };
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref summary) = st.summary {
@@ -1013,20 +1169,37 @@ impl PersonalLoraRunner {
                     }
                 }
             }
+            st.catalog_gen = st.catalog_gen.wrapping_add(1);
             st.catalog_cache = None;
         }
+        if let Some(err) = json_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn delete_model(
+        &self,
+        model_path: &str,
+        current_model_path: &str,
+    ) -> Result<Value, String> {
+        self.delete_model_files(model_path, current_model_path)?;
         Ok(self.build_status(current_model_path, true))
     }
 
-    /// Always synchronizes with any active worker thread on application shutdown.
+    /// Irreversibly marks the runner closing, cancels any preparing or active job,
+    /// and joins any registered worker thread.
     pub fn close(&self) {
-        {
-            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = {
+            let mut worker_slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.closing = true;
             if let Some(ref flag) = st.cancel_flag {
                 flag.store(true, Ordering::Release);
             }
-        }
-        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            worker_slot.take()
+        };
+        if let Some(h) = handle {
             let _ = h.join();
         }
     }
@@ -1276,5 +1449,50 @@ mod tests {
         runner.delete_model(&active_str, "").unwrap();
         assert!(!personal_onnx.exists());
         assert!(!personal_json.exists());
+    }
+
+    #[test]
+    fn release_id_conflict_rejected_and_close_blocks_start_and_delete_requires_personal_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_onnx = tmp.path().join("fake.onnx");
+        fs::write(&fake_onnx, b"tampered").unwrap();
+
+        // A sidecar with the official release model_id + "personal_lora": null must ERROR, never downgrade!
+        let conflicting = json!({
+            "model_id": crate::default_model::default_model_id(),
+            "candidate_only": false,
+            "personal_lora": Value::Null,
+        });
+        assert!(
+            is_release_pair(&fake_onnx, &conflicting).is_err(),
+            "release model_id with personal_lora key must not silently downgrade"
+        );
+
+        // delete_model_files must refuse an .onnx inside personal dir lacking a valid personal_lora object sidecar.
+        let personal_dir = tmp.path().join("models").join("personal");
+        fs::create_dir_all(&personal_dir).unwrap();
+        let rogue = personal_dir.join("rogue.onnx");
+        fs::write(&rogue, b"rogue").unwrap();
+        let runner = PersonalLoraRunner::with_gpu_hint(tmp.path().to_path_buf(), false);
+        assert!(runner
+            .delete_model_files(&rogue.to_string_lossy(), "")
+            .is_err());
+        assert!(rogue.is_file());
+
+        // After close(), prepare_start must refuse to start new jobs.
+        runner.close();
+        let err = runner
+            .prepare_start(
+                StartPersonalLoraRequest {
+                    session_path: String::new(),
+                    mode: "tongue6".into(),
+                    backend: "cpu".into(),
+                    base_model_path: None,
+                },
+                "",
+            )
+            .err()
+            .unwrap();
+        assert!(err.contains("shutting down"), "unexpected err: {err}");
     }
 }
