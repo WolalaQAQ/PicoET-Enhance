@@ -245,6 +245,9 @@ pub fn default_model_id() -> String {
 }
 
 pub fn is_release_pair(path: &Path, sidecar: &serde_json::Value) -> Result<bool, String> {
+    if sidecar.get("personal_lora").is_some() {
+        return Ok(false);
+    }
     let manifest = manifest();
     if sidecar["model_id"].as_str() != Some(&manifest.model_id)
         || sidecar["candidate_only"] != false

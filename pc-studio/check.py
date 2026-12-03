@@ -50,6 +50,21 @@ def main(argv=None):
         cwd=TAURI_DIR,
         check=True,
     )
+    subprocess.run(
+        [
+            cargo,
+            'test',
+            '--locked',
+            '--manifest-path',
+            str(TAURI_DIR / 'Cargo.toml'),
+            '-p',
+            'picoet-personal-lora',
+            '--',
+            '--test-threads=1',
+        ],
+        cwd=TAURI_DIR,
+        check=True,
+    )
     for js in ('web/app.mjs', 'web/i18n.mjs'):
         subprocess.run(['node', '--check', str(ROOT / js)], cwd=ROOT, check=True)
     subprocess.run(['node', '--test', str(ROOT / 'web-checks/app.test.mjs')], cwd=ROOT, check=True)

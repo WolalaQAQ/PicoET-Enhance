@@ -3,7 +3,8 @@ use image::imageops::FilterType;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const CHANNELS_50: [&str; 50] = [
     "CheekPuff",
@@ -490,7 +491,18 @@ pub fn split_chronological_holdout(actions: &[String], val_frac: f64) -> (Vec<us
 #[derive(Debug, Deserialize)]
 struct PromptCandidateRef {
     #[serde(default)]
+    prompt_id: Option<String>,
+    #[serde(default)]
     id: Option<String>,
+}
+
+impl PromptCandidateRef {
+    fn step_id(&self) -> Option<&str> {
+        self.prompt_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.id.as_deref().filter(|s| !s.is_empty()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,26 +521,31 @@ struct SampleRow {
     #[serde(default)]
     review_excluded: Option<bool>,
     #[serde(default)]
+    evaluation_only: Option<bool>,
+    #[serde(default)]
     mouth_sensor_ns: Option<i64>,
     #[serde(default)]
     source_seq: Option<i64>,
 }
 
 impl SampleRow {
-    fn effective_step(&self) -> Option<&str> {
-        self.action
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.prompt_id.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| {
-                self.prompt_candidate
-                    .as_ref()
-                    .and_then(|c| c.id.as_deref())
-                    .filter(|s| !s.is_empty())
-            })
+    fn candidate_step(&self) -> Option<&str> {
+        self.prompt_candidate.as_ref().and_then(|c| c.step_id())
     }
 
-    fn is_usable_phase(&self) -> bool {
+    fn effective_step(&self, prefer_candidate_only: bool) -> Option<&str> {
+        if prefer_candidate_only {
+            return self.candidate_step();
+        }
+        self.candidate_step()
+            .or_else(|| self.action.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| self.prompt_id.as_deref().filter(|s| !s.is_empty()))
+    }
+
+    fn is_usable_phase(&self, prefer_candidate_only: bool) -> bool {
+        if prefer_candidate_only {
+            return self.candidate_step().is_some();
+        }
         let p = self
             .prompt_phase
             .as_deref()
@@ -536,6 +553,59 @@ impl SampleRow {
             .unwrap_or("");
         p.is_empty() || p == "hold" || p == "neutral_or_released"
     }
+}
+
+/// Parse all non-excluded, non-evaluation-only rows from a `samples.jsonl` file.
+/// When ANY row carries a `prompt_candidate` marker (true for all guided PC Studio captures),
+/// restrict strictly to steady-state `prompt_candidate` frames so reaction ramp-up, release-tail,
+/// paused, and skipped-step frames never contaminate training or validation.
+fn parse_usable_rows(samples_jsonl: &Path) -> Result<(Vec<SampleRow>, bool)> {
+    let content = fs::read_to_string(samples_jsonl)
+        .with_context(|| format!("failed to read {}", samples_jsonl.display()))?;
+    let mut rows = Vec::new();
+    let mut has_any_candidate = false;
+
+    for (line_no, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: SampleRow = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "invalid JSON on line {} of {}",
+                line_no + 1,
+                samples_jsonl.display()
+            )
+        })?;
+        if row.evaluation_only.unwrap_or(false) {
+            bail!("Sealed evaluation archives cannot be used for personal fine-tuning.");
+        }
+        if row.review_excluded.unwrap_or(false) {
+            continue;
+        }
+        if row.candidate_step().is_some() {
+            has_any_candidate = true;
+        }
+        rows.push(row);
+    }
+
+    Ok((rows, has_any_candidate))
+}
+
+fn resolve_session_image_path(session_root: &Path, rel_or_abs: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(rel_or_abs);
+    if p.is_absolute() {
+        return Ok(p);
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_) | Component::RootDir) {
+            bail!(
+                "Unsafe relative image path '{}' escapes session directory",
+                rel_or_abs
+            );
+        }
+    }
+    Ok(session_root.join(p))
 }
 
 /// Fast metadata summary of a PC Studio recording's `samples.jsonl` (without decoding images).
@@ -552,23 +622,15 @@ pub struct CaptureInspection {
 
 /// Inspect a PC Studio `samples.jsonl` without loading images so the UI can show readiness & suggested mode.
 pub fn inspect_capture_jsonl(samples_jsonl: &Path) -> Result<CaptureInspection> {
-    let content = fs::read_to_string(samples_jsonl)
-        .with_context(|| format!("failed to read {}", samples_jsonl.display()))?;
+    let (rows, use_candidates_only) = parse_usable_rows(samples_jsonl)?;
     let mut step_counts: HashMap<String, usize> = HashMap::new();
     let mut total_usable_frames = 0usize;
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for row in &rows {
+        if !row.is_usable_phase(use_candidates_only) {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<SampleRow>(trimmed) else {
-            continue;
-        };
-        if row.review_excluded.unwrap_or(false) || !row.is_usable_phase() {
-            continue;
-        }
-        let Some(step) = row.effective_step() else {
+        let Some(step) = row.effective_step(use_candidates_only) else {
             continue;
         };
         let norm = normalize_action(step).to_string();
@@ -649,32 +711,33 @@ pub fn load_grayscale_400(path: &Path) -> Result<Vec<u8>> {
 
 /// Load guided calibration/recording frames from a PC Studio `samples.jsonl` file.
 pub fn load_capture_jsonl(samples_jsonl: &Path, max_per_step: usize) -> Result<LoadedDataset> {
+    load_capture_jsonl_cancellable(samples_jsonl, max_per_step, None)
+}
+
+/// Cancellable variant of `load_capture_jsonl` for responsive UI cancellation on large sessions.
+pub fn load_capture_jsonl_cancellable(
+    samples_jsonl: &Path,
+    max_per_step: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<LoadedDataset> {
     let root = samples_jsonl.parent().unwrap_or_else(|| Path::new("."));
-    let content = fs::read_to_string(samples_jsonl)
-        .with_context(|| format!("failed to read {}", samples_jsonl.display()))?;
+    let (raw_rows, use_candidates_only) = parse_usable_rows(samples_jsonl)?;
 
     let mut step_order: Vec<String> = Vec::new();
     let mut by_step: HashMap<String, Vec<SampleRow>> = HashMap::new();
 
-    for (line_no, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for row in raw_rows {
+        if !row.is_usable_phase(use_candidates_only) {
             continue;
         }
-        let row: SampleRow = serde_json::from_str(trimmed).with_context(|| {
-            format!("invalid JSON on line {} of {}", line_no + 1, samples_jsonl.display())
-        })?;
-        if row.review_excluded.unwrap_or(false) || !row.is_usable_phase() {
+        let Some(step) = row.effective_step(use_candidates_only) else {
             continue;
-        }
-        let step = match row.effective_step() {
-            Some(s) => s.to_string(),
-            None => continue,
         };
-        if !by_step.contains_key(&step) {
-            step_order.push(step.clone());
+        let step_s = step.to_string();
+        if !by_step.contains_key(&step_s) {
+            step_order.push(step_s.clone());
         }
-        by_step.entry(step).or_default().push(row);
+        by_step.entry(step_s).or_default().push(row);
     }
 
     let mut images_u8 = Vec::new();
@@ -701,8 +764,10 @@ pub fn load_capture_jsonl(samples_jsonl: &Path, max_per_step: usize) -> Result<L
         };
 
         for r in selected {
-            let p = PathBuf::from(&r.image);
-            let full_path = if p.is_absolute() { p } else { root.join(p) };
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("Personal fine-tuning cancelled");
+            }
+            let full_path = resolve_session_image_path(root, &r.image)?;
             let arr = load_grayscale_400(&full_path)?;
             images_u8.push(arr);
             actions.push(step.clone());
@@ -724,7 +789,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_inspect_pc_studio_prompt_phase_and_exclusions() {
+    fn test_inspect_pc_studio_prompt_candidate_filters_reaction_tail_and_skipped() {
         let dir = std::env::temp_dir().join(format!(
             "picoet_lora_inspect_test_{}",
             std::process::id()
@@ -732,19 +797,38 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let jsonl = dir.join("samples.jsonl");
         let lines = [
-            r#"{"image":"images/f0.jpg","prompt_id":"neutral","prompt_phase":"hold","source_seq":1}"#,
+            // Confirmed neutral candidate
+            r#"{"image":"images/f0.jpg","prompt_id":"neutral","prompt_phase":"hold","prompt_candidate":{"prompt_id":"neutral","step_index":0},"source_seq":1}"#,
+            // Prepare frame (excluded)
             r#"{"image":"images/f1.jpg","prompt_id":"TongueDown","prompt_phase":"prepare","source_seq":2}"#,
+            // Reaction ramp-up hold frame WITHOUT prompt_candidate (must be excluded when candidates exist!)
             r#"{"image":"images/f2.jpg","prompt_id":"TongueDown","prompt_phase":"hold","source_seq":3}"#,
-            r#"{"image":"images/f3.jpg","prompt_candidate":{"id":"TongueUp"},"prompt_phase":"hold","source_seq":4}"#,
-            r#"{"image":"images/f4.jpg","prompt_id":"TongueLeft","prompt_phase":"hold","review_excluded":true,"source_seq":5}"#,
+            // Confirmed steady-state TongueDown candidate
+            r#"{"image":"images/f3.jpg","prompt_id":"TongueDown","prompt_phase":"hold","prompt_candidate":{"prompt_id":"TongueDown","step_index":1},"source_seq":4}"#,
+            // Skipped step hold frame WITHOUT prompt_candidate (must be excluded!)
+            r#"{"image":"images/f4.jpg","prompt_id":"TongueRoll","prompt_phase":"hold","source_seq":5}"#,
+            // Explicitly review_excluded candidate (must be excluded!)
+            r#"{"image":"images/f5.jpg","prompt_id":"TongueLeft","prompt_phase":"hold","prompt_candidate":{"prompt_id":"TongueLeft"},"review_excluded":true,"source_seq":6}"#,
         ];
         fs::write(&jsonl, lines.join("\n")).unwrap();
         let info = inspect_capture_jsonl(&jsonl).unwrap();
-        assert_eq!(info.total_usable_frames, 3);
-        assert_eq!(info.unique_steps, 3);
+        assert_eq!(info.total_usable_frames, 2);
+        assert_eq!(info.unique_steps, 2);
         assert!(info.has_neutral);
         assert!(info.has_tongue_poses);
         assert_eq!(info.suggested_mode, "tongue6");
+
+        // Per-row evaluation_only: true must be rejected
+        let eval_jsonl = dir.join("eval_samples.jsonl");
+        fs::write(
+            &eval_jsonl,
+            r#"{"image":"images/f0.jpg","prompt_id":"neutral","prompt_phase":"hold","evaluation_only":true}"#,
+        )
+        .unwrap();
+        assert!(inspect_capture_jsonl(&eval_jsonl).is_err());
+
+        // Relative path traversal must be rejected
+        assert!(resolve_session_image_path(&dir, "../escape.jpg").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -348,6 +348,7 @@ fn np_median(vals: &[f32]) -> f32 {
 }
 
 /// Score internal holdout using precomputed frozen validation prefixes (no autodiff).
+#[allow(clippy::too_many_arguments)]
 fn score_internal_holdout(
     model: &ConvNeXtLoRAModel,
     val_prefixes: &[(Tensor<4>, Tensor<3>)],
@@ -356,12 +357,16 @@ fn score_internal_holdout(
     sup_w_val: &[[f32; 50]],
     is_pos_val: &[[bool; 50]],
     epoch: usize,
-) -> HoldoutMetrics {
+    cancel: Option<&AtomicBool>,
+) -> Result<HoldoutMetrics> {
     let n_val = base_probs_val.len();
     let mut probs: Vec<[f32; 50]> = Vec::with_capacity(n_val);
     let mut h_all: Vec<[f32; 384]> = Vec::with_capacity(n_val);
 
     for (f2_mid, t1) in val_prefixes {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("{CANCELLED_ERR_MSG}");
+        }
         let (h_t, logits_t) = model.forward_eval_tail(f2_mid.clone(), t1.clone());
         let p_vec = to_vec_f32(&sigmoid(logits_t));
         let h_vec = to_vec_f32(&h_t);
@@ -465,7 +470,7 @@ fn score_internal_holdout(
         - 2.00 * anchor_mae
         - 0.50 * emb_cos_drift;
 
-    HoldoutMetrics {
+    Ok(HoldoutMetrics {
         epoch,
         score,
         mean_sep,
@@ -474,7 +479,7 @@ fn score_internal_holdout(
         mean_neg_p90,
         anchor_mae,
         emb_cos_drift,
-    }
+    })
 }
 
 /// Custom exact PyTorch-matching AdamW optimizer over the 37 trainable tensors (34 LoRA 2D + 3 Cosine).
@@ -755,27 +760,34 @@ fn compute_lr_mult(step: usize, warmup_steps: usize, total_steps: usize) -> f32 
     }
 }
 
-/// Select Burn device from `auto|wgpu|cpu|flex`, respecting `allow_wgpu` so builds with
-/// `panic = "abort"` never attempt `wgpu` initialization on machines without a hardware GPU.
+/// Select Burn device from `auto|wgpu|cpu|flex`, respecting `allow_wgpu` and wrapping `wgpu`
+/// initialization inside `catch_unwind` (requires `panic = "unwind"` in release).
 pub fn select_device_with_gpu_hint(backend: &str, allow_wgpu: Option<bool>) -> Result<(Device, &'static str)> {
+    let try_wgpu = || -> Result<Device> {
+        let res = std::panic::catch_unwind(|| {
+            let d = Device::wgpu(Default::default());
+            let _probe = Tensor::<1>::zeros([4], &d);
+            d
+        });
+        res.map_err(|_| {
+            anyhow::anyhow!(
+                "No compatible GPU compute device could be initialized for GPU fine-tuning. Switch compute backend to Auto or CPU."
+            )
+        })
+    };
     match backend {
         "wgpu" => {
             if allow_wgpu == Some(false) {
                 bail!("No hardware GPU adapter was detected for GPU fine-tuning. Switch compute backend to Auto or CPU.");
             }
-            Ok((Device::wgpu(Default::default()), "wgpu"))
+            Ok((try_wgpu()?, "wgpu"))
         }
         "cpu" | "flex" => Ok((Device::flex(), "cpu-flex")),
         "auto" => {
             if allow_wgpu == Some(false) {
                 return Ok((Device::flex(), "cpu-flex"));
             }
-            let res = std::panic::catch_unwind(|| {
-                let d = Device::wgpu(Default::default());
-                let _probe = Tensor::<1>::zeros([4], &d);
-                d
-            });
-            match res {
+            match try_wgpu() {
                 Ok(d) => Ok((d, "wgpu")),
                 Err(_) => Ok((Device::flex(), "cpu-flex")),
             }
@@ -876,6 +888,12 @@ pub fn finetune_and_export_with_hooks(
         cfg.w_hard_neg,
         cfg.w_bilateral_neg,
     );
+    if !sup.active_ch_mask.iter().any(|&a| a) {
+        bail!(
+            "This recording has no matching positive poses for the selected fine-tuning scope ({}). Choose a matching scope or record a guided session first.",
+            mode.as_str()
+        );
+    }
 
     let (tr_idx, va_idx) = if cfg.val_frac > 0.0 {
         split_chronological_holdout(&dataset.actions, cfg.val_frac)
@@ -948,7 +966,8 @@ pub fn finetune_and_export_with_hooks(
             &sup_w_val,
             &is_pos_val,
             0,
-        )
+            hooks.cancel.as_deref(),
+        )?
     } else {
         HoldoutMetrics {
             epoch: 0,
@@ -1062,16 +1081,20 @@ pub fn finetune_and_export_with_hooks(
                 &sup_w_val,
                 &is_pos_val,
                 ep,
-            );
-            if val_m.score > best_score + 1e-5 {
+                hooks.cancel.as_deref(),
+            )?;
+            if val_m.score.is_finite() && val_m.score > best_score + 1e-5 {
                 best_score = val_m.score;
                 best_epoch = ep;
                 best_metrics = val_m;
                 best_snap = model.snapshot_trainable();
             }
         } else {
-            best_epoch = ep;
-            best_snap = model.snapshot_trainable();
+            let cos_check = to_vec_f32(&model.cos_weight.clone().inner());
+            if cos_check.iter().all(|v| v.is_finite()) {
+                best_epoch = ep;
+                best_snap = model.snapshot_trainable();
+            }
         }
 
         hooks.emit(FinetuneProgress {
@@ -1157,6 +1180,9 @@ pub fn finetune_and_export_with_hooks(
         .map(|&v| (v as f64) * (v as f64))
         .sum::<f64>()
         .sqrt() as f32;
+    if !r0_norm.is_finite() || r0_norm < 1e-6 || !r0_anchor.iter().all(|v| v.is_finite()) {
+        bail!("Fine-tuning produced a degenerate resting anchor (r0_norm={r0_norm}); aborting export to protect model integrity.");
+    }
 
     if hooks.is_cancelled() {
         bail!("{CANCELLED_ERR_MSG}");

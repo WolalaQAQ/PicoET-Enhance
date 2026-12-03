@@ -2940,3 +2940,141 @@ test("createTauriFetcher maps /api/personal-lora to personal_lora_action", async
   assert.equal(res.available, true);
   assert.deepEqual(calls, [{command: "personal_lora_action", args: {payload: {action: "refresh"}}}]);
 });
+
+test("personal LoRA UX hardening: tracking badge, capture completion return, scope mismatch, auto-stop live, poll race, no-GPU guard, and voice persistence", async t => {
+  const f = setup(t);
+  f.server.presets = [
+    {id: "lora_tongue", name: {en: "Personal fine-tune · Tongue", zh: "个人微调 · 舌头专项"}, description: {en: "Tongue", zh: "舌头"}, steps: [f.server.reference.poses[0]]},
+    {id: "lora_curated", name: {en: "Personal fine-tune · Curated 24", zh: "个人微调 · 精选 24 项"}, description: {en: "Curated", zh: "精选"}, steps: [f.server.reference.poses[0]]},
+    {id: "lora_all50", name: {en: "Personal fine-tune · All 50", zh: "个人微调 · 全嘴 50 项"}, description: {en: "All 50", zh: "全嘴"}, steps: [f.server.reference.poses[0]]},
+    ...f.server.presets,
+  ];
+  const basePath = "D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx";
+  const personalPath = "D:/data/models/personal/pico_mouth50_personal_tongue6_20261203.onnx";
+  f.server.config.model_path = basePath;
+  f.server.status.model.fonc_enabled = true;
+  f.server.status.model.personal_head_active = false;
+  f.server.status.personal_lora = {
+    available: true, running: false, state: "idle", mode: null, backend_req: null, session_path: null,
+    progress: null, summary: null, error: null, has_hardware_gpu: false,
+    base_model: {path: basePath, compatible: true, from_personal_parent: false, error: null},
+    active_is_personal: false, active_base_model_path: null,
+    sessions: [
+      {session_id: "s_old", path: "D:/data/recordings/s_old/samples.jsonl", dir: "D:/data/recordings/s_old", preset_id: "lora_curated", created_at: "2026-12-02T09:00:00Z", usable_frames: 200, unique_steps: 24, has_neutral: true, suggested_mode: "curated24"},
+    ],
+    models: [
+      {path: personalPath, name: "pico_mouth50_personal_tongue6_20261203.onnx", mode: "tongue6", created_at: "2026-12-03T10:00:00Z", base_model_path: basePath, kept_epoch0: false, best_epoch: 18, n_frames: 160, backend: "cpu-flex", active: false},
+    ],
+  };
+
+  let releaseStalePoll = null;
+  let interceptNextStatus = false;
+  const loraActions = [];
+  f.server.before = (path, opts) => {
+    if (path === "/api/status" && interceptNextStatus) {
+      interceptNextStatus = false;
+      const staleSnapshot = structuredClone(f.server.status);
+      return new Promise(resolve => {
+        releaseStalePoll = () => resolve(Response.json(staleSnapshot));
+      });
+    }
+    if (path === "/api/personal-lora") {
+      const body = JSON.parse(opts.body);
+      loraActions.push(body);
+      if (body.action === "start") {
+        f.server.status.personal_lora.running = true;
+        f.server.status.personal_lora.state = "running";
+        f.server.status.personal_lora.progress = {phase: "loading", epoch: 0, total_epochs: 30, backend: "auto", n_frames: 0, ep0_score: 0, best_score: 0, best_epoch: 0, elapsed_s: 0.2};
+      }
+      return Response.json(f.server.status.personal_lora);
+    }
+    return null;
+  };
+
+  await f.app.init();
+
+  // Voice toggle persists into storage and restores across reloads.
+  f.el("voice-enabled").checked = true;
+  f.el("voice-enabled").emit("change");
+  assert.equal(f.saved.get("pico-mouth-voice-enabled"), "true");
+
+  // No hardware GPU disables WGPU option and falls back to auto.
+  f.app.navigate("training");
+  assert.equal(f.el("lora-backend-wgpu").disabled, true);
+  assert.equal(f.el("lora-backend-wgpu").textContent, messages.en.loraBackendWgpuUnavailable);
+
+  // Clicking Record with Capture Guide configures lora preset (3s prep, guide on, receive-results off, review hidden).
+  f.el("lora-mode-tongue6").emit("click");
+  f.el("lora-go-record").emit("click");
+  assert.equal(f.app.state.page, "recording");
+  assert.equal(f.app.state.selectedPreset, "lora_tongue");
+  assert.equal(f.el("guide-prepare").value, "3");
+  assert.equal(f.el("guide-enabled").checked, true);
+  assert.equal(f.el("receive-results").checked, false);
+  assert.equal(f.el("review").hidden, true);
+  assert.equal(f.el("record-help").textContent, messages.en.loraRecordHelp);
+
+  // Completing lora_tongue recording shows return-to-train banner and suppresses recordRefit.
+  f.app.state.presetPreview = false;
+  f.server.status.managed_capture = true;
+  f.server.status.capture_control = {state: "completed", sealed_c: false};
+  f.server.status.recording = {state: "stopped", session_id: "s_new", guide: {preset_id: "lora_tongue", phase: "finished"}};
+  f.server.status.personal_lora.sessions.unshift(
+    {session_id: "s_new", path: "D:/data/recordings/s_new/samples.jsonl", dir: "D:/data/recordings/s_new", preset_id: "lora_tongue", created_at: "2026-12-03T11:00:00Z", usable_frames: 150, unique_steps: 10, has_neutral: true, suggested_mode: "tongue6"},
+  );
+  await f.app.pollStatus();
+  assert.equal(f.el("lora-capture-done").hidden, false);
+  assert.equal(f.el("record-next").textContent, "");
+
+  // Clicking Return to Personal fine-tuning auto-selects s_new and sets mode=tongue6.
+  f.app.state.lora.mode = "all50";
+  f.el("lora-return-train").emit("click");
+  assert.equal(f.app.state.page, "training");
+  assert.equal(f.app.state.lora.sessionPath, "D:/data/recordings/s_new/samples.jsonl");
+  assert.equal(f.app.state.lora.mode, "tongue6");
+
+  // Switching scope to curated24 while s_new is tongue6 shows mismatch bar; clicking Match aligns it.
+  f.el("lora-mode-curated24").emit("click");
+  assert.equal(f.el("lora-mismatch-bar").hidden, false);
+  f.el("lora-match-scope").emit("click");
+  assert.equal(f.app.state.lora.mode, "tongue6");
+  assert.equal(f.el("lora-mismatch-bar").hidden, true);
+
+  // Starting LoRA while live tracking is running shows live notice and auto-calls /api/stop before /api/personal-lora start.
+  f.server.status.running = true;
+  f.server.status.connected = true;
+  await f.app.pollStatus();
+  assert.equal(f.el("lora-live-notice").hidden, false);
+  const stopsBefore = f.server.calls.filter(c => c.path === "/api/stop").length;
+  await f.app.startPersonalLora();
+  assert.equal(f.server.calls.filter(c => c.path === "/api/stop").length, stopsBefore + 1);
+  assert.equal(loraActions.at(-1).action, "start");
+  assert.equal(f.el("lora-progress-box").hidden, false);
+  assert.match(f.el("lora-progress-meta").textContent, /Detecting device/);
+
+  // Stop running LoRA, then test applyPersonalModel racing with an in-flight stale pollStatus().
+  f.server.status.personal_lora.running = false;
+  f.server.status.personal_lora.state = "idle";
+  f.server.status.running = true;
+  await f.app.pollStatus();
+  interceptNextStatus = true;
+  const stalePollPromise = f.app.pollStatus();
+  const applyPromise = f.app.applyPersonalModel(personalPath);
+  f.server.status.personal_lora.active_is_personal = true;
+  f.server.status.personal_lora.active_base_model_path = basePath;
+  await applyPromise;
+  releaseStalePoll?.();
+  await stalePollPromise;
+
+  // Stale poll must NOT revert model_path back to basePath; switch banner indicates paused live tracking.
+  assert.equal(f.el("model_path").value, personalPath);
+  assert.equal(f.el("lora-switch-banner").hidden, false);
+  assert.equal(f.el("lora-switch-text").textContent, messages.en.loraAppliedStoppedMsg);
+
+  // On Tracking page, active personal model keeps download button hidden and badge shows Personal fine-tuned.
+  f.app.navigate("tracking");
+  assert.equal(f.el("default-download").hidden, true);
+  assert.equal(f.el("model-mirror-box").hidden, true);
+  assert.equal(f.el("head-status-badge").hidden, false);
+  assert.equal(f.el("head-status-badge").textContent, messages.en.loraTagPersonal);
+});

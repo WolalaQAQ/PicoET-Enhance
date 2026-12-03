@@ -24,12 +24,21 @@ pub struct OnnxTensor {
 }
 
 impl OnnxTensor {
-    pub fn numel(&self) -> usize {
-        if self.dims.is_empty() {
-            1
-        } else {
-            self.dims.iter().map(|&d| d as usize).product()
+    pub fn checked_numel(&self) -> Result<usize> {
+        let mut acc: usize = 1;
+        for &d in &self.dims {
+            if d < 0 {
+                bail!("Tensor '{}' has negative dimension {}", self.name, d);
+            }
+            acc = acc
+                .checked_mul(d as usize)
+                .ok_or_else(|| anyhow::anyhow!("Tensor '{}' dimension product overflow", self.name))?;
         }
+        Ok(acc)
+    }
+
+    pub fn numel(&self) -> usize {
+        self.checked_numel().unwrap_or(0)
     }
 
     pub fn as_f32(&self) -> Result<&[f32]> {
@@ -39,6 +48,16 @@ impl OnnxTensor {
                 self.name,
                 self.data_type,
                 ONNX_DTYPE_FLOAT
+            );
+        }
+        let expected = self.checked_numel()?;
+        if self.float_data.len() != expected {
+            bail!(
+                "Tensor '{}' float payload length {} does not match dims {:?} (expected {})",
+                self.name,
+                self.float_data.len(),
+                self.dims,
+                expected
             );
         }
         Ok(&self.float_data)
@@ -180,13 +199,24 @@ fn parse_tensor_proto(mut buf: &[u8]) -> Result<OnnxTensor> {
         }
     }
 
-    Ok(OnnxTensor {
+    let tensor = OnnxTensor {
         name,
         dims,
         data_type,
         float_data,
         int64_data,
-    })
+    };
+    let expected = tensor.checked_numel()?;
+    if tensor.data_type == ONNX_DTYPE_FLOAT && tensor.float_data.len() != expected {
+        bail!(
+            "TensorProto '{}' truncated/malformed FLOAT payload: got {} floats, expected {} (dims {:?})",
+            tensor.name,
+            tensor.float_data.len(),
+            expected,
+            tensor.dims
+        );
+    }
+    Ok(tensor)
 }
 
 /// Extract TensorProto from a Constant NodeProto if op_type == "Constant".
@@ -532,9 +562,9 @@ pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Resu
             )
         })?;
     let r0 = decode_f32_b64(r0_b64)?;
-    if r0.len() != 384 {
+    if r0.len() != 384 || !r0.iter().all(|v| v.is_finite()) {
         bail!(
-            "Incompatible model for personal fine-tuning: expected 384-d anchor, got {}",
+            "Incompatible model for personal fine-tuning: expected finite 384-d anchor, got len {}",
             r0.len()
         );
     }
@@ -555,6 +585,7 @@ pub fn validate_compatible_base_onnx(base_onnx: &Path, base_json: &Path) -> Resu
                 expected_dims
             );
         }
+        let _ = t.as_f32()?;
     }
 
     let personal_obj = meta.get("personal_lora").and_then(|v| v.as_object());
@@ -734,7 +765,32 @@ pub fn write_updated_sidecar(
         serde_json::Value::String(upd.onnx_sha256.to_string()),
     );
     if let Some(pl) = upd.personal_lora {
-        obj.insert("personal_lora".to_string(), serde_json::to_value(pl)?);
+        let orig_model_id = obj
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mouth50-lite-v2")
+            .to_string();
+        let base_root_id = orig_model_id
+            .split(":personal:")
+            .next()
+            .unwrap_or(&orig_model_id);
+        let id_seed = format!(
+            "{}:{}:{}:{}",
+            upd.onnx_sha256, pl.mode, pl.created_at_utc, pl.n_frames
+        );
+        let short_tag = &sha256_hex(id_seed.as_bytes())[..12];
+        obj.insert(
+            "model_id".to_string(),
+            serde_json::Value::String(format!("{base_root_id}:personal:{short_tag}")),
+        );
+        let mut pl_val = serde_json::to_value(pl)?;
+        if let Some(pl_obj) = pl_val.as_object_mut() {
+            pl_obj.insert(
+                "base_model_id".to_string(),
+                serde_json::Value::String(base_root_id.to_string()),
+            );
+        }
+        obj.insert("personal_lora".to_string(), pl_val);
     }
 
     let fonc = obj
@@ -782,6 +838,26 @@ pub fn write_updated_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_corrupted_tensor_proto_rejected_without_panic() {
+        // Negative dimension in TensorProto -> must return Err, never panic
+        let mut neg_tensor = Vec::new();
+        encode_key(1, WireType::Varint, &mut neg_tensor);
+        encode_varint((-4i64) as u64, &mut neg_tensor);
+        encode_key(2, WireType::Varint, &mut neg_tensor);
+        encode_varint(ONNX_DTYPE_FLOAT as u64, &mut neg_tensor);
+        assert!(parse_tensor_proto(&neg_tensor).is_err());
+
+        // Truncated float raw_data (dims=[4], only 2 floats present) -> must return Err
+        let mut trunc = Vec::new();
+        encode_key(1, WireType::Varint, &mut trunc);
+        encode_varint(4, &mut trunc);
+        encode_key(2, WireType::Varint, &mut trunc);
+        encode_varint(ONNX_DTYPE_FLOAT as u64, &mut trunc);
+        write_raw_data_field(&mut trunc, &[1.0, 2.0]);
+        assert!(parse_tensor_proto(&trunc).is_err());
+    }
 
     #[test]
     fn test_f32_base64_and_atomic_write_roundtrip() {

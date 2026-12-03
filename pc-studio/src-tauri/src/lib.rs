@@ -448,6 +448,15 @@ impl AppState {
         Ok(())
     }
 
+    fn check_personal_lora_not_running(&self) -> Result<(), String> {
+        if self.personal_lora.is_running() {
+            return Err(
+                "Wait for personal model fine-tuning to finish or cancel it first".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     fn check_not_sealed_c(&self, msg: &str) -> Result<(), String> {
         if self.is_sealed_c() {
             return Err(msg.to_string());
@@ -487,6 +496,7 @@ impl AppState {
         let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
         self.check_not_exiting()?;
         self.check_capture_not_active()?;
+        self.check_personal_lora_not_running()?;
         if self.is_sealed_c()
             && (self.capture.state() != "idle" || req.mode.as_deref() != Some("capture"))
         {
@@ -595,7 +605,14 @@ impl AppState {
         };
         let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
         self.check_not_exiting()?;
-        self.capture.recording(action, opts)
+        if action == "begin" {
+            self.check_personal_lora_not_running()?;
+        }
+        let res = self.capture.recording(action, opts);
+        if matches!(action, "stop" | "cancel") {
+            self.personal_lora.invalidate_cache();
+        }
+        res
     }
 
     fn handle_recording_display(&self, payload: Value) -> Result<Value, String> {
@@ -707,24 +724,58 @@ impl AppState {
             .as_object()
             .ok_or_else(|| "JSON object required".to_string())?;
         let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let current_model = self.runtime.config().model_path;
         match action {
-            "refresh" => Ok(self.personal_lora.refresh(&current_model)),
-            "cancel" => Ok(self.personal_lora.cancel(&current_model)),
+            "refresh" => {
+                let current_model = self.runtime.config().model_path;
+                Ok(self.personal_lora.refresh(&current_model))
+            }
+            "cancel" => {
+                let current_model = self.runtime.config().model_path;
+                Ok(self.personal_lora.cancel(&current_model))
+            }
             "start" => {
                 self.check_capture_not_active()?;
+                self.check_personal_lora_not_running()?;
+                if self.runtime.is_active_or_starting() {
+                    return Err(
+                        "Stop live tracking before starting personal model fine-tuning".to_string(),
+                    );
+                }
+                if self.active_downloads.load(Ordering::Acquire) > 0 {
+                    return Err(
+                        "Wait for the model download to finish before starting fine-tuning".to_string(),
+                    );
+                }
+                let req: StartPersonalLoraRequest =
+                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                let current_model = self.runtime.config().model_path;
+                // Perform slow recording/ONNX validation outside runtime_control.
+                let prepared = self.personal_lora.prepare_start(req, &current_model)?;
                 let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
                 self.check_not_exiting()?;
                 self.check_capture_not_active()?;
-                let req: StartPersonalLoraRequest =
-                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                self.personal_lora.start(req, &current_model)
+                self.check_personal_lora_not_running()?;
+                if self.runtime.is_active_or_starting() {
+                    return Err(
+                        "Stop live tracking before starting personal model fine-tuning".to_string(),
+                    );
+                }
+                if self.active_downloads.load(Ordering::Acquire) > 0 {
+                    return Err(
+                        "Wait for the model download to finish before starting fine-tuning".to_string(),
+                    );
+                }
+                let locked_model = self.runtime.config().model_path;
+                self.personal_lora.spawn_prepared(prepared, &locked_model)
             }
             "delete" => {
                 let model_path = obj
                     .get("model_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let _guard = self.runtime_control.lock().map_err(|e| e.to_string())?;
+                self.check_not_exiting()?;
+                let current_model = self.runtime.config().model_path;
                 self.personal_lora.delete_model(model_path, &current_model)
             }
             _ => Err("Unknown personal fine-tuning action".to_string()),
@@ -1475,6 +1526,7 @@ async fn download_default(
         state_arc.check_not_exiting()?;
         state_arc.check_not_sealed_c("Unavailable during sealed capture")?;
         state_arc.check_capture_not_active()?;
+        state_arc.check_personal_lora_not_running()?;
         let root = state_arc
             .runtime
             .config_path()

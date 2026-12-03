@@ -597,7 +597,15 @@ impl FeatureHead {
         expected_dim: Option<usize>,
         recover_corrupt: bool,
     ) -> Result<Self, String> {
-        let path = dir.join(format!("tongue-head-{hash}.json"));
+        let path = if id.contains(":personal:") {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(id.as_bytes());
+            let tag = format!("{:x}", h.finalize());
+            dir.join(format!("tongue-head-{hash}-{}.json", &tag[..16]))
+        } else {
+            dir.join(format!("tongue-head-{hash}.json"))
+        };
         let parse_profile = |bytes: &[u8]| -> Result<ProfileV2, String> {
             let stored: StoredProfile =
                 serde_json::from_slice(bytes).map_err(|e| e.to_string())?;

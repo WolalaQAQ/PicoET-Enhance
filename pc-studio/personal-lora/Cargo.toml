@@ -9,7 +9,7 @@ description = "Pure-Rust local personal LoRA fine-tuning engine for PicoET mouth
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
-burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "wgpu", "flex", "simd", "rayon", "optim"] }
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "wgpu", "flex", "simd", "rayon"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 prost = "0.14"
 rand = "0.9"

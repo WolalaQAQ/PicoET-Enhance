@@ -59,5 +59,17 @@ windows-sys = { version = "0.59", features = [
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+panic = "unwind"
 strip = true
+
+[profile.release.package.picoet-personal-lora]
+opt-level = 3
+
+[profile.release.package.burn-flex]
+opt-level = 3
+
+[profile.release.package.burn-tensor]
+opt-level = 3
+
+[profile.release.package.burn-autodiff]
+opt-level = 3

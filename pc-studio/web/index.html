@@ -153,6 +153,7 @@
           <button id="record-continue" type="button" hidden>Continue last recording</button>
           <div class="actions"><button id="record-start" type="button" disabled>Start recording</button><button id="record-stop" type="button" disabled>Finish recording</button><button id="record-cancel" type="button" disabled>Cancel</button><button id="calib-reset-group" type="button" hidden>Reset this group</button><button id="calib-reset" type="button" hidden>Restore default head</button><span id="record-state" role="status"></span></div>
           <p id="record-next" class="hint"></p>
+          <div id="lora-capture-done" class="lora-capture-done" hidden role="status"><p id="lora-capture-done-text"></p><button id="lora-return-train" type="button">Go to Personal fine-tuning →</button></div>
           <div id="guide" hidden><h2 id="guide-step"></h2><output id="guide-countdown" hidden></output><p id="guide-hint"></p><progress id="guide-progress" max="1" value="0"></progress><div class="actions"><button id="guide-pause" type="button" hidden>Pause</button><button id="guide-ready" type="button">Start holding</button><button id="guide-finish" type="button">Finish holding</button><button id="guide-confirm" type="button">Confirm action done</button><button id="guide-skip" type="button">Skip</button></div></div>
           <p id="record-error" role="alert" hidden></p>
           <p id="receive-results-warning" class="hint" role="status" hidden></p>
@@ -195,6 +196,7 @@
           <div id="lora-base-strip" class="lora-base-strip">
             <span id="lora-base-badge" class="small-badge"></span>
             <p id="lora-base-info" class="hint"></p>
+            <button id="lora-go-tracking" type="button" hidden>Go to Tracking →</button>
             <button id="lora-restore-base" type="button" hidden>Restore default base model</button>
           </div>
           <div class="lora-section">
@@ -215,12 +217,14 @@
               </div>
             </div>
             <p id="lora-session-hint" class="hint"></p>
+            <div id="lora-mismatch-bar" class="lora-mismatch-bar" hidden><span id="lora-mismatch-text"></span><button id="lora-match-scope" type="button">Match recording scope</button></div>
           </div>
           <div class="lora-section">
             <div class="lora-section-head">
               <span class="step-number">2</span>
               <strong id="lora-step2-title">Fine-tune on this PC &amp; activate</strong>
             </div>
+            <p id="lora-live-notice" class="lora-live-notice" hidden></p>
             <div class="lora-run-row">
               <label class="lora-backend-field"><span id="lora-backend-label">Compute device</span><select id="lora-backend"><option id="lora-backend-auto" value="auto">Auto (GPU first, CPU fallback)</option><option id="lora-backend-wgpu" value="wgpu">GPU (DX12 / Vulkan)</option><option id="lora-backend-cpu" value="cpu">CPU (0% GPU load)</option></select></label>
               <div class="actions lora-run-actions">
@@ -228,16 +232,22 @@
                 <button id="lora-cancel" type="button" disabled hidden>Cancel</button>
               </div>
             </div>
+            <p id="lora-start-reason" class="hint" hidden></p>
             <div id="lora-progress-box" class="lora-progress-box" hidden aria-live="polite">
               <div class="lora-progress-line"><strong id="lora-progress-phase"></strong><span id="lora-progress-meta" class="hint"></span></div>
               <progress id="lora-progress" max="30" value="0" aria-label="Fine-tuning progress"></progress>
+              <p id="lora-progress-tray-hint" class="hint"></p>
             </div>
             <div id="lora-result-box" class="lora-result-box" hidden role="status">
               <div class="lora-result-head"><strong id="lora-result-title"></strong><span id="lora-result-metrics" class="hint"></span></div>
               <p id="lora-result-note" class="hint"></p>
               <div class="actions"><button id="lora-apply-latest" type="button">Use this personal model</button></div>
             </div>
-            <p id="lora-error" role="alert" hidden></p>
+            <div id="lora-switch-banner" class="lora-switch-banner" hidden role="status">
+              <p id="lora-switch-text"></p>
+              <div class="actions"><button id="lora-switch-go-tracking" type="button">Go to Tracking →</button><button id="lora-switch-go-diag" type="button">Open Diagnostics →</button></div>
+            </div>
+            <div id="lora-error-box" class="lora-error-box" hidden role="alert"><p id="lora-error"></p><button id="lora-error-diag" type="button" hidden>Open Diagnostics →</button></div>
           </div>
           <div id="lora-models-section" class="lora-section lora-models-section" hidden>
             <div class="lora-section-head"><strong id="lora-models-title">Saved personal models</strong></div>

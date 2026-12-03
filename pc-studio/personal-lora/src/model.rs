@@ -262,6 +262,39 @@ impl FrozenLinear {
     }
 }
 
+fn require_dim(t: &crate::onnx_io::OnnxTensor, idx: usize) -> Result<usize> {
+    let d = *t.dims.get(idx).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ONNX tensor '{}' missing dimension {} (dims={:?})",
+            t.name,
+            idx,
+            t.dims
+        )
+    })?;
+    if d <= 0 {
+        bail!(
+            "ONNX tensor '{}' has non-positive dimension {} at axis {}",
+            t.name,
+            d,
+            idx
+        );
+    }
+    Ok(d as usize)
+}
+
+fn require_len<'a>(t: &'a crate::onnx_io::OnnxTensor, expected: usize) -> Result<&'a [f32]> {
+    let vals = t.as_f32()?;
+    if vals.len() != expected {
+        bail!(
+            "ONNX tensor '{}' has {} floats, expected {}",
+            t.name,
+            vals.len(),
+            expected
+        );
+    }
+    Ok(vals)
+}
+
 #[derive(Clone)]
 struct FrozenConv1x1 {
     w_t: Tensor<2>,
@@ -273,12 +306,14 @@ impl FrozenConv1x1 {
     fn from_onnx(w: &OnnxWeights, prefix: &str, device: &Device) -> Result<Self> {
         let wt = w.get_f32(&format!("{prefix}.weight"))?;
         let bt = w.get_f32(&format!("{prefix}.bias"))?;
-        let out_c = wt.dims[0] as usize;
-        let in_c = wt.dims[1] as usize;
-        let w_out_in = tensor_2d(wt.as_f32()?, [out_c, in_c], device);
+        let out_c = require_dim(wt, 0)?;
+        let in_c = require_dim(wt, 1)?;
+        let w_vals = require_len(wt, out_c * in_c)?;
+        let b_vals = require_len(bt, out_c)?;
+        let w_out_in = tensor_2d(w_vals, [out_c, in_c], device);
         Ok(Self {
             w_t: w_out_in.transpose(),
-            bias: tensor_1d(bt.as_f32()?, device),
+            bias: tensor_1d(b_vals, device),
             out_channels: out_c,
         })
     }
@@ -317,7 +352,7 @@ impl FrozenConvNeXtBlock {
         let fc1 = FrozenConv1x1::from_onnx(w, &format!("{p}.mlp.fc1"), device)?;
         let fc2 = FrozenConv1x1::from_onnx(w, &format!("{p}.mlp.fc2"), device)?;
         let gt = w.get_f32(gamma_name)?;
-        let gamma = tensor_4d(gt.as_f32()?, [1, channels, 1, 1], device);
+        let gamma = tensor_4d(require_len(gt, channels)?, [1, channels, 1, 1], device);
         Ok(Self {
             conv_dw,
             norm,
@@ -367,12 +402,14 @@ impl LoRAConvNeXtBlock {
         let fc1_w_name = format!("{p}.mlp.fc1.weight");
         let fc1_wt = w.get_f32(&fc1_w_name)?;
         let fc1_bt = w.get_f32(&format!("{p}.mlp.fc1.bias"))?;
+        let fc1_out = require_dim(fc1_wt, 0)?;
+        let fc1_in = require_dim(fc1_wt, 1)?;
         let fc1 = LoRAConv1x1::new(
             fc1_w_name,
-            fc1_wt.as_f32()?,
-            Some(fc1_bt.as_f32()?),
-            fc1_wt.dims[0] as usize,
-            fc1_wt.dims[1] as usize,
+            require_len(fc1_wt, fc1_out * fc1_in)?,
+            Some(require_len(fc1_bt, fc1_out)?),
+            fc1_out,
+            fc1_in,
             rank,
             alpha,
             dropout,
@@ -383,12 +420,14 @@ impl LoRAConvNeXtBlock {
         let fc2_w_name = format!("{p}.mlp.fc2.weight");
         let fc2_wt = w.get_f32(&fc2_w_name)?;
         let fc2_bt = w.get_f32(&format!("{p}.mlp.fc2.bias"))?;
+        let fc2_out = require_dim(fc2_wt, 0)?;
+        let fc2_in = require_dim(fc2_wt, 1)?;
         let fc2 = LoRAConv1x1::new(
             fc2_w_name,
-            fc2_wt.as_f32()?,
-            Some(fc2_bt.as_f32()?),
-            fc2_wt.dims[0] as usize,
-            fc2_wt.dims[1] as usize,
+            require_len(fc2_wt, fc2_out * fc2_in)?,
+            Some(require_len(fc2_bt, fc2_out)?),
+            fc2_out,
+            fc2_in,
             rank,
             alpha,
             dropout,
@@ -397,7 +436,7 @@ impl LoRAConvNeXtBlock {
         );
 
         let gt = w.get_f32(gamma_name)?;
-        let gamma = tensor_4d(gt.as_f32()?, [1, channels, 1, 1], device);
+        let gamma = tensor_4d(require_len(gt, channels)?, [1, channels, 1, 1], device);
         Ok(Self {
             conv_dw,
             norm,
@@ -740,9 +779,9 @@ impl ConvNeXtLoRAModel {
         )?;
         let cls_ln2 = FrozenLayerNorm::from_onnx(w, "cls_proj.2", HEAD_LN_EPS, &inner_device)?;
 
-        let sw0 = w.get_f32("onnx::Mul_580")?.as_f32()?[0];
-        let sw1 = w.get_f32("onnx::Mul_581")?.as_f32()?[0];
-        let sw2 = w.get_f32("onnx::Mul_582")?.as_f32()?[0];
+        let sw0 = *require_len(w.get_f32("onnx::Mul_580")?, 1)?.first().unwrap();
+        let sw1 = *require_len(w.get_f32("onnx::Mul_581")?, 1)?.first().unwrap();
+        let sw2 = *require_len(w.get_f32("onnx::Mul_582")?, 1)?.first().unwrap();
 
         let (c6, c2) = build_spatial_coords(&inner_device);
         let attn_proj = load_lora_linear_from_onnx(
@@ -796,9 +835,9 @@ impl ConvNeXtLoRAModel {
         let cls_t = w.get_f32("sattn_head.mlp.4.log_scale")?;
         let cb_t = w.get_f32("onnx::Add_603")?;
 
-        let base_cos_weight = tensor_2d(cw_t.as_f32()?, [50, 384], &inner_device);
-        let base_cos_log_scale = tensor_1d(cls_t.as_f32()?, &inner_device);
-        let base_cos_bias = tensor_1d(cb_t.as_f32()?, &inner_device);
+        let base_cos_weight = tensor_2d(require_len(cw_t, 50 * 384)?, [50, 384], &inner_device);
+        let base_cos_log_scale = tensor_1d(require_len(cls_t, 50)?, &inner_device);
+        let base_cos_bias = tensor_1d(require_len(cb_t, 50)?, &inner_device);
 
         let cos_weight = base_cos_weight.clone().autodiff().require_grad();
         let cos_log_scale = base_cos_log_scale.clone().autodiff().require_grad();
