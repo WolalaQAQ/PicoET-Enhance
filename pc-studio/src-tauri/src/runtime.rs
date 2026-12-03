@@ -6355,10 +6355,14 @@ mod tests {
         })
         .unwrap();
 
+        // Preview JPEG encoding completes asynchronously after `inferred` increments,
+        // so poll `preview_jpeg()` inside `wait_for` until the encoded frame lands.
         wait_for(
             || {
                 let s = rt.status();
-                s["replay"]["finished"] == true && s["metrics"]["inferred"].as_u64().unwrap_or(0) >= 1
+                s["replay"]["finished"] == true
+                    && s["metrics"]["inferred"].as_u64().unwrap_or(0) >= 1
+                    && rt.preview_jpeg().is_some()
             },
             Duration::from_secs(5),
         );
