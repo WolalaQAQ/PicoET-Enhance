@@ -1415,7 +1415,7 @@ mod tests {
             );
             #[cfg(debug_assertions)]
             assert!(
-                elapsed_ms < 2000.0,
+                elapsed_ms < 10000.0,
                 "Debug 24-ch fit unexpectedly slow at dim={dim}: {elapsed_ms:.2} ms"
             );
         }

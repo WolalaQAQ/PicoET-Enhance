@@ -6346,13 +6346,14 @@ mod tests {
         }))
         .unwrap();
 
+        // Arm active UI preview polling before starting replay so on-demand preview
+        // encoding cannot lose a race when all 4 synthetic frames finish quickly.
+        let _ = rt.preview_jpeg();
         rt.start(StartRequest {
             mode: Some("replay".into()),
             ..Default::default()
         })
         .unwrap();
-        // Simulate active UI preview polling so on-demand preview encoding runs during replay.
-        let _ = rt.preview_jpeg();
 
         wait_for(
             || {
