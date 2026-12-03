@@ -1,6 +1,6 @@
 [package]
 name = "picoet-pc-studio"
-version = "2.9.0-beta.5"
+version = "2.9.0-beta.6"
 description = "PicoET-Enhance PC Studio whole-mouth inference, capture, and Cymple eye relay"
 license = "MIT"
 edition = "2021"

@@ -192,7 +192,7 @@ includes both in `licenses/libjpeg-turbo/`. Keep those notices and this
 attribution when distributing a linked daemon. ShadowHook and the Android C++
 runtime use the existing notices above.
 
-## PC Studio (Rust, Tauri v2, ort, ONNX Runtime, WebView2, Inno Setup 6)
+## PC Studio (Rust, Tauri v2, Burn / WGPU, ort, ONNX Runtime, WebView2, Inno Setup 6)
 
 The Windows PC Studio desktop app (`pc-studio/src-tauri/`) is compiled from Rust
 with Tauri v2 into a standalone executable (`PicoET-PC-Studio.exe`). No
@@ -205,13 +205,15 @@ repository; exact crate versions and checksums are pinned in
 
 `PicoET-PC-Studio.exe` statically links the following unmodified third-party
 Rust crates licensed under the **Mozilla Public License, v. 2.0 (MPL-2.0)**
-(transitive dependencies of `tauri`):
+(transitive dependencies of `tauri` and `burn` / `cubecl`):
 
 - `option-ext` (`0.2.0`) — <https://github.com/soc/option-ext>
 - `cssparser` (`0.37.0`) — <https://github.com/servo/rust-cssparser>
 - `cssparser-macros` (`0.7.1`) — <https://github.com/servo/rust-cssparser>
 - `dtoa-short` (`0.3.5`) — <https://github.com/upsuper/dtoa-short>
 - `selectors` (`0.38.0`) — <https://github.com/servo/stylo>
+- `buildid` (`1.1.0`) — <https://github.com/jmesmon/buildid>
+- `colored` (`3.1.1`) — <https://github.com/mackwic/colored>
 
 These components are subject to the terms of the Mozilla Public License, v. 2.0
 (<https://www.mozilla.org/en-US/MPL/2.0/>) and are combined with this
@@ -228,11 +230,13 @@ licenses:
 
 - **Apache-2.0 / MIT** (single- or dual-licensed, including `tauri`,
   `tauri-plugin-single-instance`, `tao` [Apache-2.0], `wry`, `webview2-com`
-  [MIT], `ort`, `ort-sys`, `rfd` [MIT], `zip` [MIT], `crc32fast`, `uuid`,
-  `chrono`, `reqwest`, `schannel` [MIT], `image`, `serde`, `serde_json`,
+  [MIT], `burn`, `burn-autodiff`, `burn-wgpu`, `burn-flex`, `cubecl`, `wgpu`,
+  `prost` [Apache-2.0], `ort`, `ort-sys`, `rfd` [MIT], `zip` [MIT], `crc32fast`,
+  `uuid`, `chrono`, `reqwest`, `schannel` [MIT], `image`, `serde`, `serde_json`,
   `socket2`, `windows-sys`, `dpi`, `sync_wrapper` [Apache-2.0], `zopfli`
   [Apache-2.0], and their transitive dependencies). The Apache License 2.0 text
   is available at <https://www.apache.org/licenses/LICENSE-2.0>.
+- **CDLA-Permissive-2.0**: `webpki-roots`.
 - **ISC**: `libloading` (used by `ort` for dynamic loading of `onnxruntime.dll`).
 - **BSD-3-Clause** (single- or dual-licensed with MIT / Apache-2.0): `brotli`,
   `brotli-decompressor`, `alloc-stdlib`, `alloc-no-stdlib`, `moxcms`, `pxfm`,

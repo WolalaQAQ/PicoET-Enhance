@@ -34,7 +34,7 @@ jobs:
     name: Build Magisk module and PC Studio
     needs: test-native
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh

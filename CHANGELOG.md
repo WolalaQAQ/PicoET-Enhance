@@ -2,6 +2,18 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0-beta.6] - 2026-12-03
+
+### Features
+- **Pure-Rust on-device personal LoRA fine-tuning (up to all 50 morph targets)**: Added a built-in personal model fine-tuning engine (`Burn` + `WGPU/DX12` GPU with automatic `burn-flex` CPU fallback) directly inside PC Studio—no Python, PyTorch, or CUDA toolkit required. Fine-tunes the Lite v2 base model (`pico_mouth50_lite_v2.onnx`) across three scopes: **6-channel Tongue** (~1 min guided capture), **24-channel Curated** (~2 min), and **Full 50-channel** (~4 min), using matching guided presets on the Capture page.
+- **Zero-overhead merged ONNX export & safe holdout validation**: Rank-16 LoRA adapters are merged back into a standard standalone `.onnx` + `.json` model pair so live inference keeps the exact same ~1.2 ms DirectML / ~8 ms CPU latency and full FONC online drift calibration. Chronological holdout validation automatically keeps Epoch 0 if fine-tuning does not improve the holdout score, and exported personal models carry distinct `model_id`s so legacy feature-head profiles stay cleanly isolated.
+- **Personal model lifecycle & VR-wearer UX**: Added a dedicated Personal Fine-Tuning workflow on the Calibration page with automatic stopping of live tracking before GPU training, real-time progress and non-blocking cancellation, one-click activate / restore Lite v2 base / delete management, and safeguards preventing stacking personal fine-tuning onto an already-personalized model.
+
+### Notes & Caveats
+- `versionCode` is 38. Headset native hooks and the companion app have no functional changes from `v2.9.0-beta.5`; headsets already on `v2.9.0-beta.5` only need to update PC Studio on Windows.
+- Existing Lite v2 base model weights, calibration profiles, recordings, and settings are preserved across upgrades.
+- Because PC Studio now embeds the pure-Rust WGPU/CPU fine-tuning runtime, `PicoET-PC-Studio.exe` increases from ~9.8 MB to ~44.5 MB uncompressed.
+
 ## [2.9.0-beta.5] - 2026-12-03
 
 ### Fixed
