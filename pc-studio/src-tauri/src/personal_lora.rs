@@ -6,8 +6,8 @@ use picoet_personal_lora::onnx_io::{
     load_compatible_base_snapshot, validate_compatible_base_onnx, BaseModelInfo, BaseModelSnapshot,
 };
 use picoet_personal_lora::supervision::{
-    inspect_capture_jsonl, load_capture_jsonl_cancellable, validate_session_manifest,
-    CaptureInspection, FinetuneMode,
+    inspect_capture_jsonl, inspect_capture_jsonl_cancellable, load_capture_jsonl_cancellable,
+    validate_studio_session_manifest, CaptureInspection, FinetuneMode,
 };
 use picoet_personal_lora::train::{
     finetune_and_export_from_snapshot, is_cancelled_error, FinetuneConfig, FinetuneHooks,
@@ -531,8 +531,8 @@ impl PersonalLoraRunner {
             if !samples_jsonl.is_file() {
                 continue;
             }
-            // Enforce identical sealed/role-C/corrupt-manifest policy across scan, prepare, and load.
-            let Ok(manifest_info) = validate_session_manifest(&dir) else {
+            // Enforce identical sealed/role-C/complete-manifest policy across scan, prepare, and load.
+            let Ok(manifest_info) = validate_studio_session_manifest(&dir) else {
                 continue;
             };
             let manifest_path = dir.join("manifest.json");
@@ -562,11 +562,11 @@ impl PersonalLoraRunner {
                 .and_then(|p| p.get("id").or_else(|| p.get("preset_id")))
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .or_else(|| manifest_info.as_ref().and_then(|mi| mi.preset_id.clone()))
+                .or_else(|| manifest_info.preset_id.clone())
                 .unwrap_or_default();
             let created_at = manifest_info
-                .as_ref()
-                .and_then(|mi| mi.created_at.clone())
+                .created_at
+                .clone()
                 .unwrap_or_else(|| file_mtime_rfc3339(&samples_jsonl));
             out.push(RecordingSessionSummary {
                 session_id,
@@ -718,10 +718,13 @@ impl PersonalLoraRunner {
         };
 
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_preparing = !st.running && st.preparing_job_id.is_some();
+        let state_str = if is_preparing { "preparing" } else { st.state.as_str() };
         json!({
             "available": true,
-            "running": st.running,
-            "state": st.state,
+            "running": st.running || is_preparing,
+            "preparing": is_preparing,
+            "state": state_str,
             "mode": st.mode,
             "backend_req": st.backend_req,
             "session_path": st.session_path,
@@ -797,21 +800,29 @@ impl PersonalLoraRunner {
             .map_err(|_| "Recordings directory does not exist.".to_string())?;
         let session_canon = fs::canonicalize(&raw_session)
             .map_err(|e| format!("Failed to resolve recording path: {e}"))?;
-        if !session_canon.starts_with(&rec_canon)
+        // Strictly require <recordings>/<session_dir>/samples.jsonl (depth 1) — never recordings/samples.jsonl!
+        let session_dir = session_canon.parent();
+        let is_depth1_session = session_dir
+            .and_then(|d| d.parent())
+            .is_some_and(|p| p == rec_canon.as_path());
+        if !is_depth1_session
             || session_canon.file_name().and_then(|n| n.to_str()) != Some("samples.jsonl")
         {
             return Err(
-                "Only recordings inside this studio's recordings folder can be used for personal fine-tuning."
+                "Only individual recordings inside this studio's recordings folder can be used for personal fine-tuning."
                     .to_string(),
             );
         }
 
-        // Enforce identical manifest policy (rejects corrupt manifest, evaluation_only, sealed_c, role C)
-        if let Some(parent) = session_canon.parent() {
-            validate_session_manifest(parent).map_err(|e| e.to_string())?;
-        }
+        // Enforce identical strict Studio manifest policy (requires complete non-sealed manifest.json)
+        let session_dir = session_dir.unwrap();
+        validate_studio_session_manifest(session_dir).map_err(|e| e.to_string())?;
 
-        let inspection = inspect_capture_jsonl(&session_canon).map_err(|e| e.to_string())?;
+        let inspection = inspect_capture_jsonl_cancellable(
+            &session_canon,
+            Some(cancel_flag.as_ref()),
+        )
+        .map_err(|e| e.to_string())?;
         if !inspection.has_neutral {
             return Err(
                 "This recording has no relaxed (neutral) frames. Record a guided session that includes the Relax step first."
@@ -844,7 +855,7 @@ impl PersonalLoraRunner {
         // Load single immutable base snapshot ONCE so validation, training, and export share identical bytes.
         let snapshot = load_compatible_base_snapshot(&base_onnx, &base_json)
             .map_err(|e| e.to_string())?;
-        if snapshot.info.is_personal_lora && !explicit_base {
+        if snapshot.info().is_personal_lora && !explicit_base {
             return Err(
                 "Cannot stack personal fine-tuning onto another personal model; select or download the Lite v2 base model first."
                     .to_string(),
@@ -878,10 +889,13 @@ impl PersonalLoraRunner {
         mut job: PreparedPersonalLoraJob,
         current_model_path: &str,
     ) -> Result<(), String> {
-        if !job.explicit_base
-            && job.expected_config_model_path != current_model_path.trim()
-            && !paths_same_file(&job.expected_config_model_path, current_model_path)
-        {
+        let same_model_pair = job.expected_config_model_path == current_model_path.trim()
+            || (paths_same_file(&job.expected_config_model_path, current_model_path)
+                && paths_same_file(
+                    &Path::new(&job.expected_config_model_path).with_extension("json").to_string_lossy(),
+                    &Path::new(current_model_path.trim()).with_extension("json").to_string_lossy(),
+                ));
+        if !job.explicit_base && !same_model_pair {
             return Err(
                 "Active model changed while preparing personal fine-tuning; please try starting again."
                     .to_string(),
@@ -893,8 +907,9 @@ impl PersonalLoraRunner {
         let created_at_utc = now_utc.to_rfc3339();
         let out_dir = self.personal_models_dir();
         let out_onnx = out_dir.join(format!(
-            "pico_mouth50_personal_{}_{stamp}.onnx",
-            job.mode.as_str()
+            "pico_mouth50_personal_{}_{stamp}_j{}.onnx",
+            job.mode.as_str(),
+            job.job_id
         ));
 
         let max_per_step = match job.mode {

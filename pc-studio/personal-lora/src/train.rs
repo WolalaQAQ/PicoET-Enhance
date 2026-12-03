@@ -920,9 +920,24 @@ pub fn finetune_and_export_from_snapshot(
             );
         }
     }
+    if !out_onnx
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+    {
+        bail!("Output personal model path must have a .onnx extension.");
+    }
     let out_json: PathBuf = out_onnx.with_extension("json");
-    if paths_alias(out_onnx, base_onnx) || paths_alias(&out_json, base_json) {
-        bail!("Output personal model path must not overwrite the base model.");
+    if paths_alias(out_onnx, &out_json)
+        || paths_alias(out_onnx, base_onnx)
+        || paths_alias(out_onnx, base_json)
+        || paths_alias(&out_json, base_onnx)
+        || paths_alias(&out_json, base_json)
+    {
+        bail!("Output personal model paths must be distinct and must not alias the base model.");
+    }
+    if !cfg.val_frac.is_finite() || cfg.val_frac <= 0.0 || cfg.val_frac >= 1.0 {
+        bail!("Invalid fine-tuning config: val_frac must be finite and in (0, 1) so Epoch-0 validation guard can run.");
     }
     let mode = FinetuneMode::parse(&cfg.mode)?;
     let rest_idx = dataset.rest_indices();
@@ -947,11 +962,11 @@ pub fn finetune_and_export_from_snapshot(
     if hooks.is_cancelled() {
         return Err(anyhow::Error::new(CancelledError));
     }
-    let base_onnx_sha256 = snapshot.onnx_sha256.clone();
+    let base_onnx_sha256 = snapshot.onnx_sha256().to_string();
     let mut rng = StdRng::seed_from_u64(cfg.seed);
 
     let mut model = ConvNeXtLoRAModel::from_onnx(
-        &snapshot.weights,
+        snapshot.weights(),
         cfg.lora_rank,
         cfg.lora_alpha,
         cfg.lora_dropout,
@@ -1115,7 +1130,7 @@ pub fn finetune_and_export_from_snapshot(
     let mut global_step = 0usize;
     let mut perm = tr_idx.clone();
 
-    for ep in 1..=cfg.epochs {
+    'epochs: for ep in 1..=cfg.epochs {
         if hooks.is_cancelled() {
             return Err(anyhow::Error::new(CancelledError));
         }
@@ -1179,7 +1194,7 @@ pub fn finetune_and_export_from_snapshot(
             let lr_mult = compute_lr_mult(global_step, warmup_steps, total_steps);
             if !opt.step_model(&mut model, &grads, lr_mult, cfg) {
                 // Non-finite gradient encountered — halt optimization cleanly and keep last valid best snapshot.
-                break;
+                break 'epochs;
             }
             global_step += 1;
         }
@@ -1278,7 +1293,7 @@ pub fn finetune_and_export_from_snapshot(
 
     let r0_anchor: Vec<f32> = match cfg.r0_mode.as_str() {
         "base" | "blend_50" => {
-            let base_meta: serde_json::Value = serde_json::from_str(&snapshot.sidecar_raw)
+            let base_meta: serde_json::Value = serde_json::from_str(snapshot.sidecar_raw())
                 .context("parse cached base sidecar JSON")?;
             let b64 = base_meta["fonc"]["r0_anchor_f32_b64"]
                 .as_str()
@@ -1309,7 +1324,7 @@ pub fn finetune_and_export_from_snapshot(
     // When kept_epoch0, skip unused LoRA merge math and keep ONNX bytes bit-identical to base snapshot.
     let (patched_onnx_bytes, w_unit, scale, bias) = if kept_epoch0 {
         let (w_u, sc, bi) = model.extract_cosine_sidecar();
-        (snapshot.onnx_bytes.clone(), w_u, sc, bi)
+        (snapshot.onnx_bytes().to_vec(), w_u, sc, bi)
     } else {
         let (patches, w_u, sc, bi) = model.build_onnx_patches_and_sidecar();
         for (name, vals) in &patches {
@@ -1317,7 +1332,7 @@ pub fn finetune_and_export_from_snapshot(
                 bail!("Fine-tuning produced non-finite values in weight '{name}'; aborting export.");
             }
         }
-        let bytes = patch_onnx_initializers_bytes(&snapshot.onnx_bytes, &patches)?;
+        let bytes = patch_onnx_initializers_bytes(snapshot.onnx_bytes(), &patches)?;
         (bytes, w_u, sc, bi)
     };
     let onnx_sha256 = sha256_hex(&patched_onnx_bytes);
@@ -1337,7 +1352,7 @@ pub fn finetune_and_export_from_snapshot(
         backend: backend_name.to_string(),
     };
     let sidecar_bytes = build_updated_sidecar_bytes(
-        &snapshot.sidecar_raw,
+        snapshot.sidecar_raw(),
         &SidecarUpdate {
             onnx_sha256: &onnx_sha256,
             note,

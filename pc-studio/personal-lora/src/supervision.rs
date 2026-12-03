@@ -3,7 +3,7 @@ use image::imageops::FilterType;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -315,7 +315,10 @@ pub fn build_step_supervision_matrix(
     ];
 
     for (i, raw_act) in actions.iter().enumerate() {
-        let step = normalize_action(raw_act);
+        if !is_known_supervision_action(raw_act) {
+            continue;
+        }
+        let step = normalize_action(raw_act.trim());
 
         // 1. Neutral / rest -> ALL active channels are negative!
         if step == "neutral" {
@@ -497,12 +500,36 @@ struct PromptCandidateRef {
     id: Option<String>,
 }
 
+pub fn is_known_supervision_action(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let step = normalize_action(trimmed);
+    step == "neutral"
+        || channel_index(step).is_some()
+        || combo_positives(step).is_some()
+        || !mutex_opposites(step).is_empty()
+        || TONGUE_STEP_SET.contains(&step)
+        || matches!(
+            step,
+            "negative_wide_open"
+                | "negative_teeth"
+                | "negative_speech"
+                | "negative_pucker_release"
+                | "tongue_sweep"
+                | "tongue_long"
+                | "tongue_tip"
+        )
+}
+
 impl PromptCandidateRef {
     fn step_id(&self) -> Option<&str> {
         self.prompt_id
             .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.id.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     }
 }
 
@@ -535,11 +562,17 @@ impl SampleRow {
     }
 
     fn effective_step(&self, strict_candidate_only: bool) -> Option<&str> {
-        if strict_candidate_only {
-            return self.candidate_step();
+        let raw = if strict_candidate_only {
+            self.candidate_step()
+        } else {
+            self.candidate_step()
+                .or_else(|| self.action.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        }?;
+        if is_known_supervision_action(raw) {
+            Some(raw)
+        } else {
+            None
         }
-        self.candidate_step()
-            .or_else(|| self.action.as_deref().filter(|s| !s.is_empty()))
     }
 
     fn is_usable_phase(&self, strict_candidate_only: bool) -> bool {
@@ -563,11 +596,30 @@ pub struct SessionManifestInfo {
     pub created_at: Option<String>,
 }
 
+const MAX_JSONL_LINES: usize = 200_000;
+const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Strictly validate `manifest.json` if present in `session_dir`.
 /// Rejects unreadable/corrupt manifests and any sealed evaluation (`evaluation_only`, `sealed_c`, role `C`) archive.
 pub fn validate_session_manifest(session_dir: &Path) -> Result<Option<SessionManifestInfo>> {
+    validate_session_manifest_inner(session_dir, false)
+}
+
+/// Strict Studio recording manifest check: requires a valid, non-empty, non-sealed `manifest.json`.
+pub fn validate_studio_session_manifest(session_dir: &Path) -> Result<SessionManifestInfo> {
+    validate_session_manifest_inner(session_dir, true)?
+        .ok_or_else(|| anyhow::anyhow!("Recording is missing required manifest.json metadata."))
+}
+
+fn validate_session_manifest_inner(
+    session_dir: &Path,
+    require_complete_studio: bool,
+) -> Result<Option<SessionManifestInfo>> {
     let manifest_path = session_dir.join("manifest.json");
     if !manifest_path.exists() {
+        if require_complete_studio {
+            bail!("Recording is missing required manifest.json metadata.");
+        }
         return Ok(None);
     }
     let raw = fs::read_to_string(&manifest_path)
@@ -585,6 +637,22 @@ pub fn validate_session_manifest(session_dir: &Path) -> Result<Option<SessionMan
         .is_some_and(|r| r.eq_ignore_ascii_case("C"));
     if eval_only || sealed_c || role_c {
         bail!("Sealed evaluation archives cannot be used for personal fine-tuning.");
+    }
+    if require_complete_studio {
+        if obj.is_empty() {
+            bail!("Recording manifest.json is empty or incomplete.");
+        }
+        if obj.get("session_id").and_then(|x| x.as_str()).map(str::trim).is_none_or(|s| s.is_empty())
+            && obj.get("created_utc").and_then(|x| x.as_str()).is_none()
+            && obj.get("capture_plan").is_none()
+        {
+            bail!("Recording manifest.json is missing required session metadata.");
+        }
+        if let Some(state) = obj.get("state").and_then(|x| x.as_str()) {
+            if matches!(state, "recording" | "collecting" | "starting" | "stopping") {
+                bail!("Recording has not finished yet.");
+            }
+        }
     }
     let preset_id = obj
         .get("capture_plan")
@@ -628,6 +696,9 @@ fn parse_usable_rows(
     let mut is_guided_schema = manifest_guided;
 
     for (line_no, line_res) in reader.lines().enumerate() {
+        if line_no >= MAX_JSONL_LINES {
+            bail!("Recording ledger exceeds maximum supported line count ({MAX_JSONL_LINES}).");
+        }
         if line_no % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             bail!("Personal fine-tuning cancelled");
         }
@@ -682,9 +753,17 @@ fn resolve_session_image_path(canon_session_root: &Path, rel_path: &str) -> Resu
     let canon_target = fs::canonicalize(&joined).with_context(|| {
         format!("failed to resolve session image {}", joined.display())
     })?;
-    if !canon_target.starts_with(canon_session_root) {
+    let allowed_root = {
+        let img_dir = canon_session_root.join("images");
+        if img_dir.is_dir() {
+            fs::canonicalize(&img_dir).unwrap_or_else(|_| canon_session_root.to_path_buf())
+        } else {
+            canon_session_root.to_path_buf()
+        }
+    };
+    if !canon_target.starts_with(&allowed_root) || !canon_target.starts_with(canon_session_root) {
         bail!(
-            "Unsafe image path '{}' resolves outside session directory",
+            "Unsafe image path '{}' resolves outside session images directory",
             rel_path
         );
     }
@@ -705,7 +784,14 @@ pub struct CaptureInspection {
 
 /// Inspect a PC Studio `samples.jsonl` without loading images so the UI can show readiness & suggested mode.
 pub fn inspect_capture_jsonl(samples_jsonl: &Path) -> Result<CaptureInspection> {
-    let (rows, use_candidates_only) = parse_usable_rows(samples_jsonl, None)?;
+    inspect_capture_jsonl_cancellable(samples_jsonl, None)
+}
+
+pub fn inspect_capture_jsonl_cancellable(
+    samples_jsonl: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<CaptureInspection> {
+    let (rows, use_candidates_only) = parse_usable_rows(samples_jsonl, cancel)?;
     let mut step_counts: HashMap<String, usize> = HashMap::new();
     let mut total_usable_frames = 0usize;
 
@@ -785,7 +871,22 @@ const MAX_UNIQUE_STEPS: usize = 256;
 const MAX_TOTAL_FRAMES: usize = 4096;
 
 pub fn load_grayscale_400(path: &Path) -> Result<Vec<u8>> {
-    let (w, h) = image::image_dimensions(path)
+    // Read file once into memory so dimension check and decode operate on the exact same bytes (no TOCTOU).
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat image {}", path.display()))?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        bail!(
+            "Image file {} exceeds max supported size ({} bytes)",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES
+        );
+    }
+    let raw_bytes = fs::read(path)
+        .with_context(|| format!("failed to read image {}", path.display()))?;
+    let (w, h) = image::ImageReader::new(Cursor::new(&raw_bytes))
+        .with_guessed_format()
+        .with_context(|| format!("failed to detect image format {}", path.display()))?
+        .into_dimensions()
         .with_context(|| format!("failed to read image dimensions {}", path.display()))?;
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
         bail!(
@@ -797,8 +898,11 @@ pub fn load_grayscale_400(path: &Path) -> Result<Vec<u8>> {
             MAX_IMAGE_DIM
         );
     }
-    let img = image::open(path)
-        .with_context(|| format!("failed to open image {}", path.display()))?
+    let img = image::ImageReader::new(Cursor::new(&raw_bytes))
+        .with_guessed_format()
+        .with_context(|| format!("failed to detect image format {}", path.display()))?
+        .decode()
+        .with_context(|| format!("failed to decode image {}", path.display()))?
         .into_luma8();
     if img.width() == 400 && img.height() == 400 {
         Ok(img.into_raw())
@@ -971,10 +1075,14 @@ mod tests {
         assert!(err.contains("Sealed evaluation archives"), "unexpected err: {err}");
 
         let canon = fs::canonicalize(&dir).unwrap();
-        let abs_err = resolve_session_image_path(&canon, r"C:\Windows\System32\cmd.exe")
+        let abs_sample = if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/etc/passwd" };
+        let abs_err = resolve_session_image_path(&canon, abs_sample)
             .unwrap_err()
             .to_string();
         assert!(abs_err.contains("Unsafe absolute image path"), "unexpected err: {abs_err}");
+        // Blank / unknown actions must NOT become negative labels in supervision matrix.
+        let sup = build_step_supervision_matrix(&["   ".into(), "unknown_garbage_pose".into()], FinetuneMode::Tongue6, 0.9, 0.02, 2.0, 0.5);
+        assert!(sup.weights.iter().all(|row| row.iter().all(|&w| w == 0.0)));
         let _ = fs::remove_dir_all(&dir);
     }
 

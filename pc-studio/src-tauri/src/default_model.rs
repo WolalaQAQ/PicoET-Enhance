@@ -246,17 +246,17 @@ pub fn default_model_id() -> String {
 
 pub fn is_release_pair(path: &Path, sidecar: &serde_json::Value) -> Result<bool, String> {
     let manifest = manifest();
-    if let Some(pl) = sidecar.get("personal_lora") {
-        if sidecar["model_id"].as_str() == Some(&manifest.model_id) {
-            return Err("Conflicting release model_id and personal_lora metadata".to_string());
+    let is_release_id = sidecar["model_id"].as_str() == Some(&manifest.model_id);
+    if is_release_id {
+        if sidecar.get("personal_lora").is_some() || sidecar["candidate_only"] != false {
+            return Err("Conflicting release model_id metadata".to_string());
         }
-        if pl.is_object() {
-            return Ok(false);
+    } else {
+        if let Some(pl) = sidecar.get("personal_lora") {
+            if !pl.is_object() {
+                return Err("Invalid personal_lora metadata in model manifest".to_string());
+            }
         }
-    }
-    if sidecar["model_id"].as_str() != Some(&manifest.model_id)
-        || sidecar["candidate_only"] != false
-    {
         return Ok(false);
     }
     for asset in manifest.files {

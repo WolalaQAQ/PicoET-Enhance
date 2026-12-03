@@ -75,6 +75,7 @@ pub struct OnnxWeights {
     pub initializer_order: Vec<String>,
     pub constants: HashMap<String, OnnxTensor>,
     pub op_types: HashSet<String>,
+    pub op_counts: HashMap<String, usize>,
     pub node_count: usize,
 }
 
@@ -394,6 +395,7 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
     let mut initializer_order = Vec::new();
     let mut constants = HashMap::new();
     let mut op_types = HashSet::new();
+    let mut op_counts: HashMap<String, usize> = HashMap::new();
     let mut node_count = 0usize;
 
     while !gbuf.is_empty() {
@@ -404,6 +406,7 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
                 let nbytes = read_len_delimited(&mut gbuf)?;
                 node_count += 1;
                 if let Some(op) = peek_node_op_type(nbytes)? {
+                    *op_counts.entry(op.clone()).or_insert(0) += 1;
                     op_types.insert(op);
                 }
                 if let Some((out_name, tensor)) = parse_constant_node(nbytes)? {
@@ -429,6 +432,7 @@ pub fn read_onnx_weights_from_bytes(model_bytes: &[u8]) -> Result<OnnxWeights> {
         initializer_order,
         constants,
         op_types,
+        op_counts,
         node_count,
     })
 }
@@ -568,14 +572,22 @@ pub struct BaseModelInfo {
 /// Loaded once per job so validation, training, and export never suffer disk TOCTOU.
 #[derive(Debug, Clone)]
 pub struct BaseModelSnapshot {
-    pub info: BaseModelInfo,
-    pub onnx_bytes: Vec<u8>,
-    pub sidecar_raw: String,
-    pub onnx_sha256: String,
-    pub weights: OnnxWeights,
+    info: BaseModelInfo,
+    onnx_bytes: Vec<u8>,
+    sidecar_raw: String,
+    onnx_sha256: String,
+    weights: OnnxWeights,
 }
 
-/// Load and validate `(base_onnx, base_json)` into a single immutable snapshot.
+impl BaseModelSnapshot {
+    pub fn info(&self) -> &BaseModelInfo { &self.info }
+    pub fn onnx_sha256(&self) -> &str { &self.onnx_sha256 }
+    pub(crate) fn onnx_bytes(&self) -> &[u8] { &self.onnx_bytes }
+    pub(crate) fn sidecar_raw(&self) -> &str { &self.sidecar_raw }
+    pub(crate) fn weights(&self) -> &OnnxWeights { &self.weights }
+}
+
+/// Load and validate `(base_onnx, base_json)` into a single cryptographically paired immutable snapshot.
 pub fn load_compatible_base_snapshot(base_onnx: &Path, base_json: &Path) -> Result<BaseModelSnapshot> {
     if !base_onnx.is_file() {
         bail!("Base ONNX model not found: {}", base_onnx.display());
@@ -587,9 +599,26 @@ pub fn load_compatible_base_snapshot(base_onnx: &Path, base_json: &Path) -> Resu
         .with_context(|| format!("failed to read model manifest {}", base_json.display()))?;
     let meta: serde_json::Value =
         serde_json::from_str(&sidecar_raw).context("failed to parse model manifest JSON")?;
-    let r0_b64 = meta
+    if let Some(pl_val) = meta.get("personal_lora") {
+        if !pl_val.is_object() {
+            bail!("Incompatible model manifest: personal_lora metadata must be a JSON object.");
+        }
+    }
+    let fonc = meta
         .get("fonc")
-        .and_then(|f| f.get("r0_anchor_f32_b64"))
+        .and_then(|f| f.as_object())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Incompatible model for personal fine-tuning: missing cosine-head manifest metadata (Lite v2 required)"
+            )
+        })?;
+    if let Some(dim) = fonc.get("embedding_dim").and_then(|v| v.as_u64()) {
+        if dim != 384 {
+            bail!("Incompatible model for personal fine-tuning: expected embedding_dim=384, got {dim}");
+        }
+    }
+    let r0_b64 = fonc
+        .get("r0_anchor_f32_b64")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -607,11 +636,25 @@ pub fn load_compatible_base_snapshot(base_onnx: &Path, base_json: &Path) -> Resu
     let onnx_bytes = fs::read(base_onnx)
         .with_context(|| format!("failed to read ONNX file {}", base_onnx.display()))?;
     let onnx_sha256 = sha256_hex(&onnx_bytes);
+    // Enforce cryptographic pairing between sidecar JSON and ONNX weights when sidecar declares onnx_sha256.
+    if let Some(expected_sha) = meta.get("onnx_sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if !expected_sha.eq_ignore_ascii_case(&onnx_sha256) {
+            bail!(
+                "Model manifest onnx_sha256 does not match {} (mismatched ONNX/JSON pair).",
+                base_onnx.display()
+            );
+        }
+    }
+
     let weights = read_onnx_weights_from_bytes(&onnx_bytes)?;
-    if weights.node_count < 120 {
+    let conv_count = weights.op_counts.get("Conv").copied().unwrap_or(0);
+    let matmul_count = weights.op_counts.get("MatMul").copied().unwrap_or(0);
+    if weights.node_count < 120 || conv_count < 20 || matmul_count < 3 {
         bail!(
-            "Incompatible model for personal fine-tuning: expected Lite v2 ConvNeXt graph (too few nodes: {})",
-            weights.node_count
+            "Incompatible model for personal fine-tuning: expected Lite v2 ConvNeXt graph (nodes={}, Conv={}, MatMul={})",
+            weights.node_count,
+            conv_count,
+            matmul_count
         );
     }
     for &op in REQUIRED_COMPAT_OPS {
@@ -638,6 +681,12 @@ pub fn load_compatible_base_snapshot(base_onnx: &Path, base_json: &Path) -> Resu
             );
         }
         let _ = t.as_f32()?;
+    }
+    // Validate finiteness across ALL FLOAT initializers and Constant nodes in the graph.
+    for t in weights.initializers.values().chain(weights.constants.values()) {
+        if t.data_type == ONNX_DTYPE_FLOAT {
+            let _ = t.as_f32()?;
+        }
     }
 
     let personal_obj = meta.get("personal_lora").and_then(|v| v.as_object());
@@ -777,13 +826,19 @@ pub fn write_model_pair_atomic(
             return Err(e);
         }
     };
-    let json_existed = out_json.exists();
+    let prev_json_backup = if out_json.is_file() {
+        fs::read(out_json).ok()
+    } else {
+        None
+    };
     if let Err(e) = commit_staged_file(&tmp_json, out_json) {
         let _ = fs::remove_file(&tmp_onnx);
         return Err(e);
     }
     if let Err(e) = commit_staged_file(&tmp_onnx, out_onnx) {
-        if !json_existed {
+        if let Some(prev) = prev_json_backup {
+            let _ = write_bytes_atomic(out_json, &prev);
+        } else {
             let _ = fs::remove_file(out_json);
         }
         return Err(e);
@@ -885,7 +940,8 @@ pub fn build_updated_sidecar_bytes(
         .map(|&v| (v as f64) * (v as f64))
         .sum::<f64>()
         .sqrt();
-    if !r0_norm.is_finite() || r0_norm < 1e-6 {
+    let r0_norm_f32 = r0_norm as f32;
+    if !r0_norm.is_finite() || !r0_norm_f32.is_finite() || r0_norm_f32 < 1e-6 {
         bail!("Sidecar r0_norm is non-finite or degenerate ({r0_norm})");
     }
 

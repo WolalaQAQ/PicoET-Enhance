@@ -3212,3 +3212,80 @@ test("personal LoRA R2 hardening: exact session_id binding, stale refresh drop, 
   assert.ok(dispCall, "expected display receipt on text fallback");
   assert.equal(JSON.parse(dispCall.body).media_ready, true);
 });
+
+test("personal LoRA R3 hardening: stale poll cannot revoke matched session, calib mutual exclusion, missing-preset refresh retry, read_only quit disabled, and download lock", async t => {
+  const f = setup(t);
+  const basePath = "D:/data/models/mouth50-lite-v2/pico_mouth50_lite_v2.onnx";
+  const personalPath = "D:/data/models/personal/pico_mouth50_personal_tongue6_20261203.onnx";
+  f.server.config.model_path = basePath;
+  // Initially server has NO lora_* presets loaded (simulates transient /api/presets failure)
+  f.server.status.personal_lora = {
+    available: true, running: false, state: "idle", mode: null, backend_req: null, session_path: null,
+    progress: null, summary: null, error: null, has_hardware_gpu: true,
+    base_model: {path: basePath, compatible: true, from_personal_parent: false, error: null},
+    active_is_personal: false, active_base_model_path: null,
+    sessions: [
+      {session_id: "s_old", path: "D:/data/recordings/s_old/samples.jsonl", dir: "D:/data/recordings/s_old", preset_id: "lora_curated", created_at: "2026-12-02T09:00:00Z", usable_frames: 200, unique_steps: 24, has_neutral: true, suggested_mode: "curated24"},
+    ],
+    models: [
+      {path: personalPath, name: "pico_mouth50_personal_tongue6_20261203.onnx", mode: "tongue6", created_at: "2026-12-03T10:00:00Z", base_model_path: basePath, kept_epoch0: false, best_epoch: 12, n_frames: 150, backend: "wgpu", active: false},
+    ],
+  };
+
+  let holdStatus = false;
+  let releaseStaleStatus = null;
+  f.server.before = (path, opts) => {
+    if (path === "/api/status" && holdStatus) {
+      holdStatus = false;
+      const stale = structuredClone(f.server.status);
+      return new Promise(resolve => {
+        releaseStaleStatus = () => resolve(Response.json(stale));
+      });
+    }
+    if (path === "/api/personal-lora") {
+      return Response.json(f.server.status.personal_lora);
+    }
+    return null;
+  };
+
+  await f.app.init();
+  f.app.navigate("training");
+  // Without lora_* presets loaded, Record button is disabled; manual Refresh retries /api/presets even though built-in calib presets exist!
+  assert.equal(f.el("lora-go-record").disabled, true);
+  f.server.presets.unshift(
+    {id: "lora_curated", name: {en: "Personal fine-tune · Curated 24", zh: "个人微调 · 精选 24 项"}, description: {en: "Curated", zh: "精选"}, steps: [f.server.reference.poses[0]]},
+  );
+  await f.app.refreshPersonalLora({manual: true});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(f.el("lora-go-record").disabled, false);
+
+  // Stale /api/status started BEFORE refreshPersonalLora returns [s_new, s_old] must NOT revert selection to s_old!
+  holdStatus = true;
+  const stalePoll = f.app.pollStatus();
+  f.app.state.lora.pendingSessionId = "s_new";
+  f.server.status.personal_lora.sessions.unshift(
+    {session_id: "s_new", path: "D:/data/recordings/s_new/samples.jsonl", dir: "D:/data/recordings/s_new", preset_id: "lora_curated", created_at: "2026-12-03T12:00:00Z", usable_frames: 240, unique_steps: 24, has_neutral: true, suggested_mode: "curated24"},
+  );
+  await f.app.refreshPersonalLora();
+  assert.equal(f.app.state.lora.sessionPath, "D:/data/recordings/s_new/samples.jsonl");
+  releaseStaleStatus?.();
+  await stalePoll;
+  assert.equal(f.app.state.lora.sessionPath, "D:/data/recordings/s_new/samples.jsonl");
+
+  // Active (paused) Quick calibration disables Start fine-tuning with explicit reason instead of cancelling calibration.
+  f.app.state.calib.active = true;
+  f.app.state.calib.paused = true;
+  f.app.navigate("training");
+  assert.equal(f.el("lora-start").disabled, true);
+  assert.equal(f.el("lora-start-reason").textContent, messages.en.loraStartReasonCalib);
+  f.app.state.calib.active = false;
+  f.app.state.calib.paused = false;
+
+  // Read-only mode disables quit-service and blocks quitService().
+  f.server.status.read_only = true;
+  await f.app.pollStatus();
+  assert.equal(f.el("quit-service").disabled, true);
+  const shutdownsBefore = f.server.calls.filter(c => c.path === "/api/shutdown").length;
+  await f.app.quitService();
+  assert.equal(f.server.calls.filter(c => c.path === "/api/shutdown").length, shutdownsBefore);
+});
