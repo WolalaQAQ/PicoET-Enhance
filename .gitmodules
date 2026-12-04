@@ -1,0 +1,3 @@
+[submodule "hook/third_party/shadowhook"]
+	path = hook/third_party/shadowhook
+	url = https://github.com/WolalaQAQ/shadowhook-static.git

@@ -294,6 +294,7 @@ sh "$MOD/picoet.sh" reload-processing
 ## 从源码构建
 
 构建依赖：
+- **Git 子模块**：使用 `git clone --recursive` 克隆（或执行 `git submodule update --init` 拉取 `hook/third_party/shadowhook`）。
 - **头显模块**：**Python 3**、**JDK 17+**（`JAVA_HOME`）、**Android SDK Platform 35** 与 **Build-Tools 35.0.0**（`ANDROID_HOME`）、**NDK 26.1.10909125** 以及 **CMake 3.22.1 / Ninja**。
 - **PC Studio**：**Rust / Cargo `>= 1.90`**、**Visual Studio / MSVC Build Tools**（Windows x64）、**Microsoft Edge WebView2 Runtime**、**Node.js**（前端 JS 检查）以及 **Inno Setup 6**（构建 Windows 安装程序）。
 
@@ -346,4 +347,4 @@ pwsh -File build-picoet-enhance.ps1 -Python python
 
 ## 许可证
 
-本项目原创代码与脚本采用 [MIT 许可证](LICENSE)。内置的 **ShadowHook 2.0.1** 包含 MIT / BSD 许可依赖，相机传输模块内置 **libjpeg-turbo**，PC Studio 静态链接 Rust / Tauri v2 依赖（包含 MIT、Apache-2.0、BSD、Zlib、Unicode-3.0 与未修改的 MPL-2.0 crates）；所有第三方声明均随 Magisk ZIP 与 PC Studio 安装包一并分发并汇总于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目不包含也不分发任何 PICO 二进制。
+本项目原创代码与脚本采用 [MIT 许可证](LICENSE)。**ShadowHook 2.0.1**（通过 `hook/third_party/shadowhook` Git 子模块引入）包含 MIT / BSD 许可依赖，相机传输模块内置 **libjpeg-turbo**，PC Studio 静态链接 Rust / Tauri v2 依赖（包含 MIT、Apache-2.0、BSD、Zlib、Unicode-3.0 与未修改的 MPL-2.0 crates）；所有第三方声明均随 Magisk ZIP 与 PC Studio 安装包一并分发并汇总于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目不包含也不分发任何 PICO 二进制。

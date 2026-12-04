@@ -2,12 +2,14 @@
 
 ## ShadowHook 2.0.1
 
-`hook/third_party/shadowhook-2.0.1/` is vendored source from
-[bytedance/android-inline-hook](https://github.com/bytedance/android-inline-hook) release
-v2.0.1, licensed under the MIT License. The vendored copy carries integration patches
-documented in `hook/third_party/shadowhook-2.0.1/VENDOR.txt`: the linker monitor is
-disabled for the static build via `PICOET_SHADOWHOOK_NO_LINKER_MONITOR`, and ELF-gap
-allocation is disabled via `PICOET_SHADOWHOOK_NO_ELF_GAP`, so hook islands use owned
+`hook/third_party/shadowhook/` is a Git submodule pointing to
+[WolalaQAQ/shadowhook-static](https://github.com/WolalaQAQ/shadowhook-static)
+(tag `v2.0.1-static.1`, commit `b9168ca49bcf06b74fac95ee161ba44448cc9632`),
+which packages [bytedance/android-inline-hook](https://github.com/bytedance/android-inline-hook)
+release `v2.0.1` under the MIT License. The minimal static-integration patches
+are documented in `hook/third_party/shadowhook/README.md`: the linker monitor is
+disabled for the static build via `SHADOWHOOK_STATIC_NO_LINKER_MONITOR`, and ELF-gap
+allocation is disabled via `SHADOWHOOK_STATIC_NO_ELF_GAP`, so hook islands use owned
 anonymous mappings. The Android syscall extensions in `cpp/third_party/lss/` are
 also covered by ByteDance's MIT notice.
 

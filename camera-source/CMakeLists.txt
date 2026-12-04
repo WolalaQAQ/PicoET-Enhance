@@ -43,13 +43,12 @@ if(WIN32)
   target_compile_options(stock_test PRIVATE /fp:strict)
   list(APPEND PTJ_TARGETS ipc_test_probe ipc_core_test camera_source_test camera_bridge_test stock_test camera_service_test)
 elseif(ANDROID)
-  # Compile the reviewed vendored ShadowHook source, never archived object files.
+  # Compile the pinned ShadowHook submodule objects directly, never archived object files.
   # Keep its constructor objects before the adapter's constructor, as in hook/.
   add_subdirectory(../hook "${CMAKE_CURRENT_BINARY_DIR}/hook" EXCLUDE_FROM_ALL)
-  set(SH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../hook/third_party/shadowhook-2.0.1/cpp")
   add_library(picoet_camera_jpeg SHARED $<TARGET_OBJECTS:shadowhook_obj>
     camera/camera_payload.cpp camera/camera_bridge.cpp)
-  target_include_directories(picoet_camera_jpeg PRIVATE "${SH_DIR}/include")
+  target_include_directories(picoet_camera_jpeg PRIVATE $<TARGET_PROPERTY:shadowhook::obj,INTERFACE_INCLUDE_DIRECTORIES>)
   target_compile_options(picoet_camera_jpeg PRIVATE -fno-omit-frame-pointer)
   target_link_libraries(picoet_camera_jpeg PRIVATE dl log m)
   target_link_options(picoet_camera_jpeg PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined

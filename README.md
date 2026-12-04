@@ -294,6 +294,7 @@ Median `X`-arrival-to-OSC latency was **9.1 ms** (P95 **12.5 ms**). Combined gaz
 ## Building from Source
 
 Prerequisites:
+- **Submodules**: Clone with `git clone --recursive` (or run `git submodule update --init` to fetch `hook/third_party/shadowhook`).
 - **Headset module**: **Python 3**, **JDK 17+** (`JAVA_HOME`), **Android SDK Platform 35** & **Build-Tools 35.0.0** (`ANDROID_HOME`), **NDK 26.1.10909125**, and **CMake 3.22.1 / Ninja**.
 - **PC Studio**: **Rust / Cargo `>= 1.90`**, **Visual Studio / MSVC Build Tools** (Windows x64), **Microsoft Edge WebView2 Runtime**, **Node.js** (for frontend JS checks), and **Inno Setup 6** (for the Windows installer).
 
@@ -346,4 +347,4 @@ Join the Pico-Enhance community for help, discussion and release announcements.
 
 ## License
 
-Original code and scripts are licensed under the [MIT License](LICENSE). Vendored **ShadowHook 2.0.1** sources include MIT- and BSD-licensed components, the camera transport bundles **libjpeg-turbo**, and PC Studio statically links Rust/Tauri v2 dependencies (including MIT, Apache-2.0, BSD, Zlib, Unicode-3.0, and unmodified MPL-2.0 crates); all notices are shipped with both the Magisk ZIP and PC Studio packages and listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project contains and distributes no PICO binaries.
+Original code and scripts are licensed under the [MIT License](LICENSE). **ShadowHook 2.0.1** (included via the `hook/third_party/shadowhook` Git submodule) includes MIT- and BSD-licensed components, the camera transport bundles **libjpeg-turbo**, and PC Studio statically links Rust/Tauri v2 dependencies (including MIT, Apache-2.0, BSD, Zlib, Unicode-3.0, and unmodified MPL-2.0 crates); all notices are shipped with both the Magisk ZIP and PC Studio packages and listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project contains and distributes no PICO binaries.

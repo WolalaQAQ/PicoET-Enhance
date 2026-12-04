@@ -1,34 +1,23 @@
 cmake_minimum_required(VERSION 3.22)
 project(picoet_hook C CXX ASM)
 
-# ---- ShadowHook 2.0.1 (vendored source, static-in-object form) --------------
-# Vendored upstream source (see third_party/shadowhook-2.0.1/VENDOR.txt). The
-# Local integration patches are documented in VENDOR.txt: no linker monitor
-# and no ELF-gap allocation (islands come from owned anonymous mappings).
-#
+# ---- ShadowHook 2.0.1 (Git submodule: WolalaQAQ/shadowhook-static) ----------
 # Built as an OBJECT library (not an archive) on purpose: ShadowHook's errno
 # module is initialised in its own `__attribute__((constructor))` and our
 # constructor calls shadowhook_init(). Listing the ShadowHook objects before
 # ours makes sh_errno_ctor enter .init_array first, so the TLS errno key exists
 # by the time we init. (Verified offline from .init_array order.)
-set(SH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/shadowhook-2.0.1/cpp)
-file(GLOB SH_SRC
-    ${SH_DIR}/*.c
-    ${SH_DIR}/arch/arm64/*.c
-    ${SH_DIR}/arch/arm64/*.S
-    ${SH_DIR}/common/*.c
-    ${SH_DIR}/third_party/*/*.c)
-list(FILTER SH_SRC EXCLUDE REGEX ".*/sh_jni\\.c$")   # no Java API; defines JNI_OnLoad
-
-add_library(shadowhook_obj OBJECT ${SH_SRC})
-set_target_properties(shadowhook_obj PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(shadowhook_obj PRIVATE
-    PICOET_SHADOWHOOK_NO_LINKER_MONITOR PICOET_SHADOWHOOK_NO_ELF_GAP)
-target_compile_options(shadowhook_obj PRIVATE -Os -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -w)
-target_include_directories(shadowhook_obj PRIVATE
-    ${SH_DIR} ${SH_DIR}/arch/arm64 ${SH_DIR}/common
-    ${SH_DIR}/third_party/xdl ${SH_DIR}/third_party/bsd ${SH_DIR}/third_party/lss
-    PUBLIC ${SH_DIR}/include)
+set(SH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/shadowhook")
+if(NOT EXISTS "${SH_ROOT}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "ShadowHook submodule not found at '${SH_ROOT}'. "
+        "Run 'git submodule update --init hook/third_party/shadowhook'.")
+endif()
+set(SHADOWHOOK_STATIC_NO_LINKER_MONITOR ON CACHE BOOL "" FORCE)
+set(SHADOWHOOK_STATIC_NO_ELF_GAP ON CACHE BOOL "" FORCE)
+set(SHADOWHOOK_STATIC_HIDDEN_VISIBILITY ON CACHE BOOL "" FORCE)
+set(SHADOWHOOK_STATIC_OPT_FLAG "-Os" CACHE STRING "" FORCE)
+add_subdirectory("${SH_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/shadowhook" EXCLUDE_FROM_ALL)
 
 # ---- our payload object (placed after ShadowHook for ctor ordering) ---------
 # Compiled as C++17: the high-rate path reuses the verified source-dt and
@@ -49,7 +38,7 @@ set_target_properties(picoet_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(picoet_obj PRIVATE
     -std=c++17 -O2 -fPIC -fexceptions -fvisibility=hidden -Wall -Wextra
     -fno-omit-frame-pointer -ffp-contract=off)
-target_include_directories(picoet_obj PRIVATE ${SH_DIR}/include)
+target_include_directories(picoet_obj PRIVATE $<TARGET_PROPERTY:shadowhook::obj,INTERFACE_INCLUDE_DIRECTORIES>)
 
 add_library(picoet_hook SHARED
     $<TARGET_OBJECTS:shadowhook_obj>
