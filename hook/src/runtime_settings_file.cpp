@@ -102,15 +102,13 @@ bool file_already_matches(const char* path, const std::string& value) {
 struct StagedFile {
     const char* dest = nullptr;
     std::string tmp;
+    std::string rollback_tmp;
     bool needed = false;
+    bool had_original = false;
+    bool committed = false;
 };
 
-bool stage_setting_file(StagedFile& item, const std::string& value, std::string& error) {
-    if (!destination_replaceable(item.dest, error)) return false;
-    if (file_already_matches(item.dest, value)) {
-        item.needed = false;
-        return true;
-    }
+bool write_temp_file(const char* dest, const std::string& value, std::string& tmp_out, std::string& error) {
     char tmpl[] = "/data/adb/picoet-enhance/setting.XXXXXX";
     const int fd = mkstemp(tmpl);
     if (fd < 0) {
@@ -134,10 +132,31 @@ bool stage_setting_file(StagedFile& item, const std::string& value, std::string&
     }
     if (!ok) {
         unlink(tmpl);
-        error = std::string(item.dest) + ": " + std::strerror(saved_errno);
+        error = std::string(dest) + ": " + std::strerror(saved_errno);
         return false;
     }
-    item.tmp = tmpl;
+    tmp_out = tmpl;
+    return true;
+}
+
+bool stage_setting_file(StagedFile& item, const std::string& value, std::string& error) {
+    if (!destination_replaceable(item.dest, error)) return false;
+    if (file_already_matches(item.dest, value)) {
+        item.needed = false;
+        return true;
+    }
+    std::string original;
+    bool exists = false;
+    if (!read_small_root_file(item.dest, original, exists, true, error)) return false;
+    if (!write_temp_file(item.dest, value, item.tmp, error)) return false;
+    if (exists) {
+        if (!write_temp_file(item.dest, original, item.rollback_tmp, error)) {
+            unlink(item.tmp.c_str());
+            item.tmp.clear();
+            return false;
+        }
+        item.had_original = true;
+    }
     item.needed = true;
     return true;
 }
@@ -145,12 +164,39 @@ bool stage_setting_file(StagedFile& item, const std::string& value, std::string&
 template <size_t N>
 void cleanup_staged(std::array<StagedFile, N>& staged) {
     for (auto& item : staged) {
-        if (item.needed && !item.tmp.empty()) {
+        if (!item.tmp.empty()) {
             unlink(item.tmp.c_str());
             item.tmp.clear();
-            item.needed = false;
         }
+        if (!item.rollback_tmp.empty()) {
+            unlink(item.rollback_tmp.c_str());
+            item.rollback_tmp.clear();
+        }
+        item.needed = false;
     }
+}
+
+template <size_t N>
+std::string rollback_committed(std::array<StagedFile, N>& staged) {
+    std::string failures;
+    for (size_t i = staged.size(); i-- > 0;) {
+        auto& item = staged[i];
+        if (!item.committed) continue;
+        int rc = 0;
+        if (item.had_original) {
+            rc = rename(item.rollback_tmp.c_str(), item.dest);
+            if (rc == 0) item.rollback_tmp.clear();
+        } else {
+            rc = unlink(item.dest);
+            if (rc != 0 && errno == ENOENT) rc = 0;
+        }
+        if (rc != 0) {
+            if (!failures.empty()) failures += ", ";
+            failures += std::string(item.dest) + " (" + std::strerror(errno) + ")";
+        }
+        item.committed = false;
+    }
+    return failures;
 }
 
 void sync_target_dir() {
@@ -186,6 +232,16 @@ bool read_runtime_settings(Settings& out, std::string& error) {
     if (exists && parse_bool_file(text, independent_eyes)) s.independent_eyes = independent_eyes;
     else s.independent_eyes = kDefaultIndependentEyes;
 
+    if (!read_small_root_file(kEyeTrackingFile, text, exists, true, error)) return false;
+    bool eye_tracking = kDefaultEyeTracking;
+    if (exists && parse_bool_file(text, eye_tracking)) s.eye_tracking = eye_tracking;
+    else s.eye_tracking = kDefaultEyeTracking;
+
+    if (!read_small_root_file(kMouthTrackingFile, text, exists, true, error)) return false;
+    bool mouth_tracking = kDefaultMouthTracking;
+    if (exists && parse_bool_file(text, mouth_tracking)) s.mouth_tracking = mouth_tracking;
+    else s.mouth_tracking = kDefaultMouthTracking;
+
     if (!read_small_root_file(kEyeHzFile, text, exists, true, error)) return false;
     uint32_t eye_hz = kDefaultEyeHz;
     if (exists && parse_frequency_file(text, eye_hz)) s.eye_hz = eye_hz;
@@ -195,7 +251,6 @@ bool read_runtime_settings(Settings& out, std::string& error) {
     uint32_t mouth_hz = kDefaultMouthHz;
     if (exists && parse_frequency_file(text, mouth_hz)) s.mouth_hz = mouth_hz;
     else s.mouth_hz = kDefaultMouthHz;
-    if (s.mouth_hz > s.eye_hz) s.mouth_hz = s.eye_hz;
 
     if (!read_small_root_file(kNpuProfileFile, text, exists, true, error)) return false;
     uint32_t profile = kDefaultNpuProfile;
@@ -209,27 +264,31 @@ bool read_runtime_settings(Settings& out, std::string& error) {
 
 bool write_runtime_params(const Settings& settings, std::string& error) {
     if (settings.eye_hz < kMinHz || settings.eye_hz > kMaxHz ||
-        settings.mouth_hz < kMinHz || settings.mouth_hz > settings.eye_hz ||
+        settings.mouth_hz < kMinHz || settings.mouth_hz > kMaxHz ||
         !valid_npu_profile(settings.npu_profile)) {
         error = "invalid runtime settings";
         return false;
     }
     if (!prepare_state_dir(error)) return false;
 
-    std::array<StagedFile, 4> staged = {{
-        {kEyeHzFile, "", false},
-        {kMouthHzFile, "", false},
-        {kNpuProfileFile, "", false},
-        {kIndependentEyesFile, "", false},
+    std::array<StagedFile, 6> staged = {{
+        {kEyeHzFile, "", "", false, false, false},
+        {kMouthHzFile, "", "", false, false, false},
+        {kNpuProfileFile, "", "", false, false, false},
+        {kIndependentEyesFile, "", "", false, false, false},
+        {kEyeTrackingFile, "", "", false, false, false},
+        {kMouthTrackingFile, "", "", false, false, false},
     }};
-    const std::array<std::string, 4> values = {{
+    const std::array<std::string, 6> values = {{
         std::to_string(settings.eye_hz) + "\n",
         std::to_string(settings.mouth_hz) + "\n",
         std::string(npu_profile_name(settings.npu_profile)) + "\n",
         std::string(settings.independent_eyes ? "1\n" : "0\n"),
+        std::string(settings.eye_tracking ? "1\n" : "0\n"),
+        std::string(settings.mouth_tracking ? "1\n" : "0\n"),
     }};
 
-    // Stage and validate all parameter files before renaming any destination leaf.
+    // Stage all replacement and rollback snapshots before renaming any destination leaf.
     for (size_t i = 0; i < staged.size(); ++i) {
         if (!stage_setting_file(staged[i], values[i], error)) {
             cleanup_staged(staged);
@@ -241,14 +300,19 @@ bool write_runtime_params(const Settings& settings, std::string& error) {
         if (!staged[i].needed) continue;
         if (rename(staged[i].tmp.c_str(), staged[i].dest) != 0) {
             const int saved = errno;
+            const std::string rollback_err = rollback_committed(staged);
             cleanup_staged(staged);
+            if (any_renamed) sync_target_dir();
             error = std::string(staged[i].dest) + ": " + std::strerror(saved);
+            if (!rollback_err.empty()) error += "; rollback failed: " + rollback_err;
             return false;
         }
         staged[i].tmp.clear();
         staged[i].needed = false;
+        staged[i].committed = true;
         any_renamed = true;
     }
+    cleanup_staged(staged);
     if (any_renamed) sync_target_dir();
     error.clear();
     return true;

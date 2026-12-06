@@ -23,7 +23,7 @@ public final class MainActivity extends ProcessingActivity {
     private ModuleState.Draft moduleDraft = ModuleState.Draft.defaults();
     private ModuleState.Draft queuedApplyDraft, pendingApplyDraft, pendingVerifyDraft;
 
-    private Switch toggle, resultsToggle, eyesToggle, enhancedToggle, pupilGateToggle, independentEyesToggle;
+    private Switch toggle, resultsToggle, eyesToggle, enhancedToggle, pupilGateToggle, independentEyesToggle, eyeTrackingToggle, mouthTrackingToggle;
     private Button retry, moduleTab, tuningTab, broadcastTab;
     private TextView status, error, resultsStatus, eyesStatus;
     private LinearLayout resultsCard, mouthRow, eyeRow;
@@ -33,13 +33,13 @@ public final class MainActivity extends ProcessingActivity {
 
     // Module settings views
     private TextView moduleRuntimeStatus, moduleClientStatus, moduleBlockedNotice;
-    private TextView modulePupilState, moduleIndepEyesState;
-    private TextView moduleMouthClampNote, moduleNpuHint, moduleNpuTech;
+    private TextView modulePupilState, moduleIndepEyesState, moduleEyeTrackingState, moduleMouthTrackingState;
+    private TextView moduleEyeRateNote, moduleMouthRateNote, moduleNpuHint, moduleNpuTech;
     private TextView moduleStateChip, moduleFooterHint, moduleNotice;
     private Button eyeHzValue, mouthHzValue, eyeDec, eyeInc, mouthDec, mouthInc;
     private Button moduleRefreshButton, moduleResetButton, moduleApplyButton;
     private SeekBar eyeHzSlider, mouthHzSlider;
-    private LinearLayout featuresCard, presetsCard, ratesCard, npuCard;
+    private LinearLayout featuresCard, presetsCard, ratesCard, eyeRateSection, mouthRateSection, npuCard;
     private final Map<String, LinearLayout> presetTiles = new LinkedHashMap<>();
     private final Map<String, TextView> presetTitles = new LinkedHashMap<>();
     private final Map<String, TextView> presetChecks = new LinkedHashMap<>();
@@ -238,8 +238,34 @@ public final class MainActivity extends ProcessingActivity {
         });
         moduleIndepEyesState = text(s("module_independent_eyes_hint"), 13, MUTED, false);
         addSwitchRow(featuresCard, "module_independent_eyes_title", independentEyesToggle, moduleIndepEyesState);
+        View featureDivider2 = divider();
+        LinearLayout.LayoutParams divLp2 = new LinearLayout.LayoutParams(-1, dp(1));
+        divLp2.topMargin = dp(8);
+        divLp2.bottomMargin = dp(8);
+        featuresCard.addView(featureDivider2, divLp2);
+        eyeTrackingToggle = cameraSwitch("module_eye_tracking_title", "module_eye_tracking_toggle");
+        eyeTrackingToggle.setOnCheckedChangeListener((view, checked) -> {
+            if (moduleRendering) return;
+            updateModuleDraft(moduleDraft.withEyeTracking(checked));
+        });
+        moduleEyeTrackingState = text(s("module_eye_tracking_hint"), 13, MUTED, false);
+        addSwitchRow(featuresCard, "module_eye_tracking_title", eyeTrackingToggle, moduleEyeTrackingState);
+        View featureDivider3 = divider();
+        LinearLayout.LayoutParams divLp3 = new LinearLayout.LayoutParams(-1, dp(1));
+        divLp3.topMargin = dp(8);
+        divLp3.bottomMargin = dp(8);
+        featuresCard.addView(featureDivider3, divLp3);
+        mouthTrackingToggle = cameraSwitch("module_mouth_tracking_title", "module_mouth_tracking_toggle");
+        mouthTrackingToggle.setOnCheckedChangeListener((view, checked) -> {
+            if (moduleRendering) return;
+            updateModuleDraft(moduleDraft.withMouthTracking(checked));
+        });
+        moduleMouthTrackingState = text(s("module_mouth_tracking_hint"), 13, MUTED, false);
+        addSwitchRow(featuresCard, "module_mouth_tracking_title", mouthTrackingToggle, moduleMouthTrackingState);
         moduleEnhancementControls.add(pupilGateToggle);
         moduleEnhancementControls.add(independentEyesToggle);
+        moduleEnhancementControls.add(eyeTrackingToggle);
+        moduleEnhancementControls.add(mouthTrackingToggle);
 
         // Card 2: Quick power & rate presets
         presetsCard = card(content);
@@ -287,15 +313,22 @@ public final class MainActivity extends ProcessingActivity {
         gap(ratesCard, 6);
         ratesCard.addView(text(s("module_rates_hint"), 13, MUTED, false));
         gap(ratesCard, 14);
-        buildRateSection(ratesCard, true);
+        eyeRateSection = column();
+        ratesCard.addView(eyeRateSection, new LinearLayout.LayoutParams(-1, -2));
+        buildRateSection(eyeRateSection, true);
+        gap(ratesCard, 8);
+        moduleEyeRateNote = text("", 12, MUTED, false);
+        ratesCard.addView(moduleEyeRateNote);
         gap(ratesCard, 14);
         View rateDivider = divider();
         ratesCard.addView(rateDivider, new LinearLayout.LayoutParams(-1, dp(1)));
         gap(ratesCard, 14);
-        buildRateSection(ratesCard, false);
+        mouthRateSection = column();
+        ratesCard.addView(mouthRateSection, new LinearLayout.LayoutParams(-1, -2));
+        buildRateSection(mouthRateSection, false);
         gap(ratesCard, 8);
-        moduleMouthClampNote = text("", 12, MUTED, false);
-        ratesCard.addView(moduleMouthClampNote);
+        moduleMouthRateNote = text("", 12, MUTED, false);
+        ratesCard.addView(moduleMouthRateNote);
 
         // Card 4: NPU performance profile
         npuCard = card(content);
@@ -480,9 +513,10 @@ public final class MainActivity extends ProcessingActivity {
     }
 
     private void editRateExact(boolean isEye) {
-        int maxAllowed = isEye ? ModuleState.MAX_HZ : moduleDraft.eyeHz;
+        if (isEye ? !moduleDraft.eyeTracking : !moduleDraft.mouthTracking) return;
+        int maxAllowed = ModuleState.MAX_HZ;
         int current = isEye ? moduleDraft.eyeHz : moduleDraft.mouthHz;
-        int initial = isEye ? ModuleState.DEFAULT_EYE_HZ : Math.min(ModuleState.DEFAULT_MOUTH_HZ, maxAllowed);
+        int initial = isEye ? ModuleState.DEFAULT_EYE_HZ : ModuleState.DEFAULT_MOUTH_HZ;
         LinearLayout content = column();
         content.setPadding(dp(24), dp(12), dp(24), 0);
         EditText input = new EditText(this);
@@ -535,13 +569,22 @@ public final class MainActivity extends ProcessingActivity {
 
     private void confirmModuleApply() {
         final ModuleState.Draft snapshot = moduleDraft;
-        String summary = snapshot.enhanced
-            ? fmt("module_apply_summary_on",
+        String summary;
+        if (!snapshot.enhanced) {
+            summary = s("module_apply_summary_off");
+        } else {
+            String eyeText = snapshot.eyeTracking
+                ? fmt("module_feature_on_hz", snapshot.eyeHz)
+                : s("module_feature_off");
+            String mouthText = snapshot.mouthTracking
+                ? fmt("module_feature_on_hz", snapshot.mouthHz)
+                : s("module_feature_off");
+            summary = fmt("module_apply_summary_on",
                   s(snapshot.pupilGate ? "module_feature_on" : "module_feature_off"),
                   s(snapshot.independentEyes ? "module_feature_on" : "module_feature_off"),
-                  snapshot.eyeHz, snapshot.mouthHz,
-                  s("module_npu_" + snapshot.npuProfile))
-            : s("module_apply_summary_off");
+                  eyeText, mouthText,
+                  s("module_npu_" + snapshot.npuProfile));
+        }
         moduleApplyDialogOpen = true;
         AlertDialog dialog = new AlertDialog.Builder(this)
             .setCustomTitle(dialogTitle(s("apply_confirm")))
@@ -619,8 +662,13 @@ public final class MainActivity extends ProcessingActivity {
                 String npuLabel = ModuleState.validNpuProfile(moduleState.runtimeNpuProfile)
                     ? s("module_npu_" + moduleState.runtimeNpuProfile)
                     : moduleState.runtimeNpuProfile;
-                moduleRuntimeStatus.setText(fmt("module_runtime_ready",
-                    moduleState.runtimeEyeHz, moduleState.runtimeMouthHz, npuLabel));
+                String eyeStatus = (moduleState.runtimeEyeTracking == 0 || moduleState.runtimeEyeHz == 0)
+                    ? s("module_runtime_channel_off")
+                    : fmt("module_hz_value", moduleState.runtimeEyeHz);
+                String mouthStatus = (moduleState.runtimeMouthTracking == 0 || moduleState.runtimeMouthHz == 0)
+                    ? s("module_runtime_channel_off")
+                    : fmt("module_hz_value", moduleState.runtimeMouthHz);
+                moduleRuntimeStatus.setText(fmt("module_runtime_ready", eyeStatus, mouthStatus, npuLabel));
                 moduleRuntimeStatus.setTextColor(OK);
             } else if ("ready".equals(moduleState.runtimePhase)) {
                 moduleRuntimeStatus.setText(s("module_runtime_ready_other"));
@@ -659,6 +707,8 @@ public final class MainActivity extends ProcessingActivity {
         npuCard.setAlpha(cardAlpha);
         pupilGateToggle.setChecked(moduleDraft.pupilGate);
         independentEyesToggle.setChecked(moduleDraft.independentEyes);
+        eyeTrackingToggle.setChecked(moduleDraft.eyeTracking);
+        mouthTrackingToggle.setChecked(moduleDraft.mouthTracking);
         for (View v : moduleEnhancementControls) v.setEnabled(enhancedControlsActive);
 
         String matchedPreset = moduleDraft.matchingPreset();
@@ -670,30 +720,53 @@ public final class MainActivity extends ProcessingActivity {
             presetChecks.get(presetId).setVisibility(active ? View.VISIBLE : View.GONE);
         }
 
-        boolean eyeChanged = ready && moduleState.saved.eyeHz != moduleDraft.eyeHz;
-        boolean mouthChanged = ready && moduleState.saved.mouthHz != moduleDraft.mouthHz;
-        eyeHzValue.setText(fmt("module_hz_value", moduleDraft.eyeHz));
-        eyeHzValue.setTextColor(eyeChanged ? AMBER : ACCENT);
-        mouthHzValue.setText(fmt("module_hz_value", moduleDraft.mouthHz));
-        mouthHzValue.setTextColor(mouthChanged ? AMBER : ACCENT);
-        int mouthMax = Math.max(0, moduleDraft.eyeHz - ModuleState.MIN_HZ);
-        if (mouthHzSlider.getMax() != mouthMax) mouthHzSlider.setMax(mouthMax);
+        boolean eyeControlsActive = enhancedControlsActive && moduleDraft.eyeTracking;
+        boolean mouthControlsActive = enhancedControlsActive && moduleDraft.mouthTracking;
+        independentEyesToggle.setEnabled(eyeControlsActive);
+        independentEyesToggle.setAlpha(moduleDraft.eyeTracking ? 1f : .45f);
+        eyeRateSection.setAlpha(moduleDraft.eyeTracking ? 1f : .45f);
+        mouthRateSection.setAlpha(moduleDraft.mouthTracking ? 1f : .45f);
+        boolean eyeChanged = ready && (moduleState.saved.eyeTracking != moduleDraft.eyeTracking
+            || (moduleDraft.eyeTracking && moduleState.saved.eyeHz != moduleDraft.eyeHz));
+        boolean mouthChanged = ready && (moduleState.saved.mouthTracking != moduleDraft.mouthTracking
+            || (moduleDraft.mouthTracking && moduleState.saved.mouthHz != moduleDraft.mouthHz));
+        eyeHzValue.setText(moduleDraft.eyeTracking
+            ? fmt("module_hz_value", moduleDraft.eyeHz)
+            : s("module_channel_off_value"));
+        eyeHzValue.setTextColor(eyeChanged ? AMBER : (moduleDraft.eyeTracking ? ACCENT : MUTED));
+        eyeHzValue.setEnabled(eyeControlsActive);
+        mouthHzValue.setText(moduleDraft.mouthTracking
+            ? fmt("module_hz_value", moduleDraft.mouthHz)
+            : s("module_channel_off_value"));
+        mouthHzValue.setTextColor(mouthChanged ? AMBER : (moduleDraft.mouthTracking ? ACCENT : MUTED));
+        mouthHzValue.setEnabled(mouthControlsActive);
+        int fullRange = ModuleState.MAX_HZ - ModuleState.MIN_HZ;
+        if (mouthHzSlider.getMax() != fullRange) mouthHzSlider.setMax(fullRange);
         if (!eyeSliderTracking) eyeHzSlider.setProgress(moduleDraft.eyeHz - ModuleState.MIN_HZ);
         if (!mouthSliderTracking) mouthHzSlider.setProgress(moduleDraft.mouthHz - ModuleState.MIN_HZ);
-        eyeDec.setEnabled(enhancedControlsActive && moduleDraft.eyeHz > ModuleState.MIN_HZ);
-        eyeInc.setEnabled(enhancedControlsActive && moduleDraft.eyeHz < ModuleState.MAX_HZ);
-        mouthDec.setEnabled(enhancedControlsActive && moduleDraft.mouthHz > ModuleState.MIN_HZ);
-        mouthInc.setEnabled(enhancedControlsActive && moduleDraft.mouthHz < moduleDraft.eyeHz);
+        eyeHzSlider.setEnabled(eyeControlsActive);
+        mouthHzSlider.setEnabled(mouthControlsActive);
+        eyeDec.setEnabled(eyeControlsActive && moduleDraft.eyeHz > ModuleState.MIN_HZ);
+        eyeInc.setEnabled(eyeControlsActive && moduleDraft.eyeHz < ModuleState.MAX_HZ);
+        mouthDec.setEnabled(mouthControlsActive && moduleDraft.mouthHz > ModuleState.MIN_HZ);
+        mouthInc.setEnabled(mouthControlsActive && moduleDraft.mouthHz < ModuleState.MAX_HZ);
 
         for (int i = 0; i < ModuleState.QUICK_RATES.length; ++i) {
             int rate = ModuleState.QUICK_RATES[i];
-            styleTab(eyeQuickButtons[i], moduleDraft.eyeHz == rate);
-            boolean mouthAllowed = rate <= moduleDraft.eyeHz;
-            mouthQuickButtons[i].setEnabled(enhancedControlsActive && mouthAllowed);
-            mouthQuickButtons[i].setAlpha(mouthAllowed ? 1f : .35f);
-            styleTab(mouthQuickButtons[i], moduleDraft.mouthHz == rate);
+            eyeQuickButtons[i].setEnabled(eyeControlsActive);
+            eyeQuickButtons[i].setAlpha(moduleDraft.eyeTracking ? 1f : .35f);
+            styleTab(eyeQuickButtons[i], moduleDraft.eyeTracking && moduleDraft.eyeHz == rate);
+            mouthQuickButtons[i].setEnabled(mouthControlsActive);
+            mouthQuickButtons[i].setAlpha(moduleDraft.mouthTracking ? 1f : .35f);
+            styleTab(mouthQuickButtons[i], moduleDraft.mouthTracking && moduleDraft.mouthHz == rate);
         }
-        moduleMouthClampNote.setText(fmt("module_mouth_clamp_note", moduleDraft.eyeHz));
+        moduleEyeRateNote.setVisibility(moduleDraft.eyeTracking ? View.GONE : View.VISIBLE);
+        if (!moduleDraft.eyeTracking) {
+            moduleEyeRateNote.setText(fmt("module_eye_disabled_note", moduleDraft.eyeHz));
+        }
+        moduleMouthRateNote.setText(moduleDraft.mouthTracking
+            ? s("module_rates_independent_note")
+            : fmt("module_mouth_disabled_note", moduleDraft.mouthHz));
 
         for (Map.Entry<String, Button> entry : npuButtons.entrySet()) {
             styleTab(entry.getValue(), entry.getKey().equals(moduleDraft.npuProfile));
@@ -995,7 +1068,7 @@ public final class MainActivity extends ProcessingActivity {
                             moduleState = ModuleState.parse(reply[1]);
                             moduleStatusIssue = "";
                             if (pendingVerifyDraft != null) {
-                                if (moduleState.matchesRuntime(pendingVerifyDraft)) {
+                                if (moduleState.matchesApplied(pendingVerifyDraft)) {
                                     pendingVerifyDraft = null;
                                     moduleDraftDirty = false;
                                     moduleDraft = moduleState.saved;
@@ -1008,7 +1081,7 @@ public final class MainActivity extends ProcessingActivity {
                                 }
                             } else if (!moduleDraftDirty) {
                                 moduleDraft = moduleState.saved;
-                            } else if (moduleDraft.equals(moduleState.saved) && moduleState.matchesRuntime(moduleDraft)) {
+                            } else if (moduleState.matchesApplied(moduleDraft)) {
                                 moduleDraftDirty = false;
                                 preferences.edit().remove("module_draft").apply();
                             }

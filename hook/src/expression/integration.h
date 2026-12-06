@@ -8,9 +8,9 @@ using Merge = void (*)(const void*, const void*, void*);
 struct FrameTiming {
     uint64_t source_ns[3] {};
     MouthInputIdentity mouth_input;
-    bool slow = true;
-    bool attempted = true;
-    bool skipped = false; // Explicit rate skip, not a failed observation.
+    bool run_eye = true;
+    bool run_mouth = true;
+    bool skipped = false; // Explicit rate skip or both disabled, not a failed observation.
 };
 // Hook ownership and installation stay in picoet_hook.c.
 void configure(uintptr_t base, Merge merge);
@@ -23,6 +23,7 @@ void merge_stock(const void* current, const void* reference, void* result, uintp
 void merge_eye(unsigned eye, const void* current, void* result);
 void export_prefix(void* prefix);
 void observe_eye_only_completion(bool completed);
+void observe_mouth_only_completion(bool completed);
 void observe_infer(void* engine, const float* values, size_t count);
 void observe_completion(bool completed);
 void end_frame(float* expression54);

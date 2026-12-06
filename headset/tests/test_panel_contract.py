@@ -348,12 +348,23 @@ class RootlessPanelContract(unittest.TestCase):
             'CLIENT_STATE=unknown',
             '(ET|FT|IPD) algorithm is started|clients\' pid are:',
             'case "$report" in *"$nl"*) return 0 ;; esac',
+            'elif [ "$schema" = 5 ]; then',
+            'saved.eye_tracking=%s',
+            'saved.mouth_tracking=%s',
+            'runtime.eye_tracking=%s',
+            'runtime.mouth_tracking=%s',
+            'picoet.enhance.state',
+            'picoet.enhance.eye',
+            'picoet.enhance.mouth',
             'MODULE_PAYLOAD=$("$MODDIR/bin/picoet-config" module-check)',
             'apply-module does not accept --force',
             'if ! "$BIN" --save-mode "$MODE" "$REQ_GATE"; then',
             'prev_module_cfg',
         ):
             self.assertIn(fragment, script)
+        uninstall = (ROOT/'magisk-picoet-enhance/uninstall.sh').read_text(encoding='utf-8')
+        self.assertIn('/data/local/tmp/picoet-eye-tracking', uninstall)
+        self.assertIn('/data/local/tmp/picoet-mouth-tracking', uninstall)
 
     def test_camera_switch_is_bundled_opt_in_and_uses_existing_control_lock(self):
         service = (ROOT/'magisk-picoet-enhance/service.sh').read_text()

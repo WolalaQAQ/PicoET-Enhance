@@ -91,11 +91,13 @@ The **Module** tab shows live service readiness and active client count, and let
 - **Enhancement features**:
   - **Real pupil diameter**: Independently enables or disables the service-local business-dev gate (`isBusinessDev -> 1`) that exposes real pupil diameter and per-eye gaze data.
   - **Independent left & right eye expressions**: Independently enables or disables cross-eye decoupling on blink, gaze direction, eye wide, and brows. Turning it off restores stock cross-eye blending while keeping custom tracking rates, NPU profile, and post-processing active.
+  - **Eye expression inference**: Independently enables or disables the eye expression model (`/data/local/tmp/picoet-eye-tracking`). Turning it off skips eye/brow expression inference completely (`effective_eye_hz=0`, preserving your saved eye rate) without affecting native headset gaze tracking or real pupil diameter.
+  - **Mouth expression inference**: Independently enables or disables the mouth expression model (`/data/local/tmp/picoet-mouth-tracking`). Turning it off skips mouth SNPE inference completely (`effective_mouth_hz=0`, preserving your saved mouth rate) to reduce NPU load and heat—ideal when pairing PICO eye tracking with an external mouth tracker such as Cymple. PicoFacialBridge `v0.8.1+` automatically detects disabled channels, pauses forwarding, and notifies you (older clients may need manual channel toggling).
 - **Quick power & rate presets**:
   - **Full rate (default)**: `90 / 90 Hz` · `Low balanced` NPU — full tracking responsiveness with lighter DSP power voting.
   - **Balanced battery**: `60 / 45 Hz` · `High power saver` NPU — lowers target inference cadence and drops one NPU clock tier for smooth tracking with better battery life.
   - **Stock battery**: `24 / 24 Hz` · `Low power (stock)` NPU — keeps real pupil diameter, independent eyes, and post-processing while targeting stock cadence and NPU profile.
-- **Eye & mouth target rates (1–90 Hz)**: Quick buttons for `24`, `45`, `60`, `72`, and `90 Hz`, plus sliders, `◀`/`▶` fine steps, and tap-to-type exact input. Because every mouth update also evaluates eyes, the mouth target rate is automatically capped at the eye target rate.
+- **Eye & mouth target rates (1–90 Hz)**: Quick buttons for `24`, `45`, `60`, `72`, and `90 Hz`, plus sliders, `◀`/`▶` fine steps, and tap-to-type exact input. Eye expression and mouth inference are scheduled independently on their own source clocks, so each rate can be tuned or turned off without constraining the other.
 - **NPU performance profile**: Exposes all 9 SNPE 1.61.0.3616 `PerformanceProfile_t` levels supported on PICO OS 5.13.7 — ordered from lower-power to higher-performance targets (`Low power (stock, 6)`, `Power saver (2)`, `High power saver (7)`, `Low balanced (default, 8)`, `Balanced (0)`, `High performance (1)`, `Sustained high (4)`, `Burst (5)`), plus `System settings (3)` to leave scaling to system defaults.
 - **Applying changes**: Edits stay in a local draft until you stop **PicoFacialBridge** (and any other tracking clients) and tap **Apply**, which validates and writes the settings and restarts `pxreyetrackingservice` (no headset reboot required).
 
@@ -220,8 +222,10 @@ You can adjust these directly in the companion app's **Module** tab, or write th
 
 | File | Default | Behavior |
 | --- | ---: | --- |
+| `/data/local/tmp/picoet-eye-tracking` | `1` | Enable (`1`/`on`) or completely disable (`0`/`off`) eye expression model inference (`effective_eye_hz=0`; basic gaze and real pupil diameter are unaffected) |
+| `/data/local/tmp/picoet-mouth-tracking` | `1` | Enable (`1`/`on`) or completely disable (`0`/`off`) mouth model inference (`effective_mouth_hz=0`) |
 | `/data/local/tmp/picoet-eye-hz` | `90` | Target eye expression rate (`1–90`); `90` processes every eligible fresh frame |
-| `/data/local/tmp/picoet-mouth-hz` | `90` | Target mouth expression rate (`1–90`); clamped to the eye rate (every mouth frame also computes eyes) |
+| `/data/local/tmp/picoet-mouth-hz` | `90` | Target mouth expression rate (`1–90`), scheduled independently of eye rate |
 | `/data/local/tmp/picoet-npu-profile` | `low_balanced` (`8`) | SNPE performance profile name or enum code: `low_power_saver` (`6`, stock), `power_saver` (`2`), `high_power_saver` (`7`), `low_balanced` (`8`, default), `balanced` (`0`), `high_performance` (`1`), `sustained_high_performance` (`4`), `burst` (`5`), `system_settings` (`3`) |
 
 Example — set eyes to 60 Hz, mouth to 45 Hz, and NPU to `high_power_saver`:

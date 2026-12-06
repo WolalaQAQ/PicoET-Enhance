@@ -35,15 +35,19 @@
 
 ### 临时 Android 属性（由 `picoet.sh` 发布）
 
-- `picoet.enhance.mode`（`off` | `dual`）与 `picoet.enhance.gate`（`off` | `on`）：供 `PicoFacialBridge`（`0.5.0+`）读取以检测增强模式，并向 `UnifiedPicoModule`（`0.4.0+`）通告 `EPI1`/`X` v2。眼动服务重启或退出时属性会立即清空。
+- `picoet.enhance.state`（`mode=<off|dual> gate=<off|on> eye=<on|off> mouth=<on|off>`）：单属性原子快照，供新版 `PicoFacialBridge` 优先读取，避免切换期间读到混合状态。
+- `picoet.enhance.mode`（`off` | `dual`）与 `picoet.enhance.gate`（`off` | `on`）：保留给 `PicoFacialBridge`（`0.5.0+`）读取以检测增强模式，并向 `UnifiedPicoModule`（`0.4.0+`）通告 `EPI1`/`X` v2。眼动服务重启或退出时属性会立即清空。
+- `picoet.enhance.eye`（`on` | `off`）与 `picoet.enhance.mouth`（`on` | `off`）：随 `mode`/`gate` 一并发布的逐通道兼容属性，关闭增强模式或服务退出时复位为 `on`。
 
 ### 持久化与运行期路径
 
 | 路径 | 用途 |
 | --- | --- |
 | `/data/local/tmp/picoet-mode`、`/data/local/tmp/picoet-gate` | 保存的模式（`dual`/`off`）与门控（`on`/`off`），以 `u:object_r:shell_data_file:s0` 标签原子写入 |
-| `/data/local/tmp/picoet-eye-hz`、`/data/local/tmp/picoet-mouth-hz` | 可选的启动期目标频率覆盖（正整数 `1..90`，默认 `90/90`，嘴部不超过眼部，升级保留） |
+| `/data/local/tmp/picoet-eye-hz`、`/data/local/tmp/picoet-mouth-hz` | 可选的启动期目标频率覆盖（正整数 `1..90`，默认 `90/90`，眼部与嘴部独立调度，升级保留） |
 | `/data/local/tmp/picoet-independent-eyes` | 可选的启动期左右眼独立表情开关（`1`/`0` 或 `on`/`off`，默认 `1`，升级保留） |
+| `/data/local/tmp/picoet-eye-tracking` | 可选的启动期眼部表情推理开关（`1`/`0` 或 `on`/`off`，默认 `1`；设为 `0` 时完全跳过眼部表情推理，`effective_eye_hz=0`，不影响视线与瞳孔，升级保留） |
+| `/data/local/tmp/picoet-mouth-tracking` | 可选的启动期嘴部模型推理开关（`1`/`0` 或 `on`/`off`，默认 `1`；设为 `0` 时完全跳过嘴部推理，`effective_mouth_hz=0`，升级保留） |
 | `/data/local/tmp/picoet-npu-profile` | 可选的启动期 SNPE NPU 性能挡位（`0..8` 或挡位名，默认 `low_balanced`/`8`，原厂为 `low_power_saver`/`6`，升级保留） |
 | `/data/local/tmp/picoet-postprocessing.conf` | 已保存的 44 参数后处理配置（`version=1`、`key=value`，上限 16 KiB；载荷启动时读取一次，升级保留） |
 | `/data/local/tmp/picoet-hook.log` | 注入载荷运行日志 |
@@ -81,7 +85,7 @@ sh "$MOD/picoet.sh" apply-module      # 校验 stdin 模块草稿、保存参数
 所有控制操作（`picoet.sh` 与 `picoet-camera`）均通过 `/data/adb/picoet-enhance/control.lock` 串行化。
 
 1. **就绪门禁**：`service.sh` 等待 `sys.boot_completed=1`。执行任何 `ptrace` 附加之前，`picoet.sh` 会确认 `init.svc.pxreyetrackingservice=running`，并通过有超时的 `dumpsys -t 1 pxreyetrackingservice` 核对同一 `pid:starttime` 实例已输出全部三项原厂算法（`ET`、`FT`、`IPD`）状态行。
-2. **运行期核实**：仅检测到 `libpicoet_hook.so` 可执行映射绝不视为就绪，载荷会原子写入匹配当前 `pid:starttime` 且 `phase=ready` 的 schema-4 状态报告（`picoet.sh` 同时向下兼容 schema-2 与 schema-3）。启动追踪客户端前建议先确认 `phase=ready applied_mode=dual`。若引擎在注入前已完成初始化，模块会保持其运行并自行热身增强状态，不强制重建引擎。
+2. **运行期核实**：仅检测到 `libpicoet_hook.so` 可执行映射绝不视为就绪，载荷会原子写入匹配当前 `pid:starttime` 且 `phase=ready` 的 schema-5 状态报告（`picoet.sh` 同时向下兼容 schema-2、schema-3 与 schema-4）。启动追踪客户端前建议先确认 `phase=ready applied_mode=dual`。若引擎在注入前已完成初始化，模块会保持其运行并自行热身增强状态，不强制重建引擎。
 3. **注入器退出码与恢复策略**：
    - `0`：附加与 `dlopen` 成功（最终就绪仍以载荷状态文件为准）。
    - `2`：安全 / 已知失败；暂停后续自动注入，直到下次重启或显式模式命令。

@@ -66,44 +66,49 @@ final class ModuleState {
         final boolean enhanced;
         final boolean pupilGate;
         final boolean independentEyes;
+        final boolean eyeTracking;
+        final boolean mouthTracking;
         final int eyeHz;
         final int mouthHz;
         final String npuProfile;
 
         Draft(boolean enhanced, boolean pupilGate, boolean independentEyes,
+              boolean eyeTracking, boolean mouthTracking,
               int eyeHz, int mouthHz, String npuProfile) {
             if (!validNpuProfile(npuProfile)) throw new IllegalArgumentException("Invalid NPU profile: " + npuProfile);
             int clampedEye = Math.max(MIN_HZ, Math.min(MAX_HZ, eyeHz));
-            int clampedMouth = Math.max(MIN_HZ, Math.min(clampedEye, mouthHz));
+            int clampedMouth = Math.max(MIN_HZ, Math.min(MAX_HZ, mouthHz));
             this.enhanced = enhanced;
             this.pupilGate = pupilGate;
             this.independentEyes = independentEyes;
+            this.eyeTracking = eyeTracking;
+            this.mouthTracking = mouthTracking;
             this.eyeHz = clampedEye;
             this.mouthHz = clampedMouth;
             this.npuProfile = npuProfile;
         }
 
         static Draft defaults() {
-            return new Draft(true, true, true, DEFAULT_EYE_HZ, DEFAULT_MOUTH_HZ, DEFAULT_NPU_PROFILE);
+            return new Draft(true, true, true, true, true, DEFAULT_EYE_HZ, DEFAULT_MOUTH_HZ, DEFAULT_NPU_PROFILE);
         }
 
         static Draft preset(String id) {
             switch (id) {
-                case "default_perf": return new Draft(true, true, true, 90, 90, "low_balanced");
-                case "balanced_save": return new Draft(true, true, true, 60, 45, "high_power_saver");
-                case "stock_save": return new Draft(true, true, true, 24, 24, "low_power_saver");
+                case "default_perf": return new Draft(true, true, true, true, true, 90, 90, "low_balanced");
+                case "balanced_save": return new Draft(true, true, true, true, true, 60, 45, "high_power_saver");
+                case "stock_save": return new Draft(true, true, true, true, true, 24, 24, "low_power_saver");
                 default: throw new IllegalArgumentException("Unknown preset: " + id);
             }
         }
 
-        /** Apply a power/rate preset while keeping the user's pupil/independent-eye switches intact. */
+        /** Apply a power/rate preset while keeping the user's feature switches intact. */
         Draft withPreset(String id) {
             Draft base = preset(id);
-            return new Draft(true, pupilGate, independentEyes, base.eyeHz, base.mouthHz, base.npuProfile);
+            return new Draft(true, pupilGate, independentEyes, eyeTracking, mouthTracking, base.eyeHz, base.mouthHz, base.npuProfile);
         }
 
         String matchingPreset() {
-            if (!enhanced) return "";
+            if (!enhanced || !eyeTracking || !mouthTracking) return "";
             for (String id : PRESETS) {
                 Draft p = preset(id);
                 if (eyeHz == p.eyeHz && mouthHz == p.mouthHz && npuProfile.equals(p.npuProfile)) return id;
@@ -111,17 +116,21 @@ final class ModuleState {
             return "";
         }
 
-        Draft withEnhanced(boolean value) { return new Draft(value, pupilGate, independentEyes, eyeHz, mouthHz, npuProfile); }
-        Draft withPupilGate(boolean value) { return new Draft(enhanced, value, independentEyes, eyeHz, mouthHz, npuProfile); }
-        Draft withIndependentEyes(boolean value) { return new Draft(enhanced, pupilGate, value, eyeHz, mouthHz, npuProfile); }
-        Draft withEyeHz(int value) { return new Draft(enhanced, pupilGate, independentEyes, value, mouthHz, npuProfile); }
-        Draft withMouthHz(int value) { return new Draft(enhanced, pupilGate, independentEyes, eyeHz, value, npuProfile); }
-        Draft withNpuProfile(String value) { return new Draft(enhanced, pupilGate, independentEyes, eyeHz, mouthHz, value); }
+        Draft withEnhanced(boolean value) { return new Draft(value, pupilGate, independentEyes, eyeTracking, mouthTracking, eyeHz, mouthHz, npuProfile); }
+        Draft withPupilGate(boolean value) { return new Draft(enhanced, value, independentEyes, eyeTracking, mouthTracking, eyeHz, mouthHz, npuProfile); }
+        Draft withIndependentEyes(boolean value) { return new Draft(enhanced, pupilGate, value, eyeTracking, mouthTracking, eyeHz, mouthHz, npuProfile); }
+        Draft withEyeTracking(boolean value) { return new Draft(enhanced, pupilGate, independentEyes, value, mouthTracking, eyeHz, mouthHz, npuProfile); }
+        Draft withMouthTracking(boolean value) { return new Draft(enhanced, pupilGate, independentEyes, eyeTracking, value, eyeHz, mouthHz, npuProfile); }
+        Draft withEyeHz(int value) { return new Draft(enhanced, pupilGate, independentEyes, eyeTracking, mouthTracking, value, mouthHz, npuProfile); }
+        Draft withMouthHz(int value) { return new Draft(enhanced, pupilGate, independentEyes, eyeTracking, mouthTracking, eyeHz, value, npuProfile); }
+        Draft withNpuProfile(String value) { return new Draft(enhanced, pupilGate, independentEyes, eyeTracking, mouthTracking, eyeHz, mouthHz, value); }
 
         String format() {
             return "version=1\nmode=" + (enhanced ? "dual" : "off")
                 + "\npupil_gate=" + (pupilGate ? 1 : 0)
                 + "\nindependent_eyes=" + (independentEyes ? 1 : 0)
+                + "\neye_tracking=" + (eyeTracking ? 1 : 0)
+                + "\nmouth_tracking=" + (mouthTracking ? 1 : 0)
                 + "\neye_hz=" + eyeHz
                 + "\nmouth_hz=" + mouthHz
                 + "\nnpu_profile=" + npuProfile + "\n";
@@ -134,23 +143,35 @@ final class ModuleState {
             if (!"dual".equals(mode) && !"off".equals(mode)) throw new IllegalArgumentException("Invalid draft mode");
             boolean pupil = parseBit(values.get("pupil_gate"), "pupil_gate");
             boolean indep = parseBit(values.get("independent_eyes"), "independent_eyes");
+            // Migrate legacy local drafts saved before eye_tracking/mouth_tracking existed (both absent -> both on).
+            boolean hasEye = values.containsKey("eye_tracking");
+            boolean hasMouth = values.containsKey("mouth_tracking");
+            boolean eyeTrack;
+            boolean mouthTrack;
+            if (!hasEye && !hasMouth) {
+                eyeTrack = true;
+                mouthTrack = true;
+            } else {
+                eyeTrack = parseBit(values.get("eye_tracking"), "eye_tracking");
+                mouthTrack = parseBit(values.get("mouth_tracking"), "mouth_tracking");
+            }
             int eye = parseHz(values.get("eye_hz"));
             int mouth = parseHz(values.get("mouth_hz"));
-            if (mouth > eye) throw new IllegalArgumentException("Mouth rate exceeds eye rate");
             String profile = npuProfileFromToken(values.get("npu_profile"));
             if (profile == null) throw new IllegalArgumentException("Invalid draft NPU profile");
-            return new Draft("dual".equals(mode), pupil, indep, eye, mouth, profile);
+            return new Draft("dual".equals(mode), pupil, indep, eyeTrack, mouthTrack, eye, mouth, profile);
         }
 
         @Override public boolean equals(Object other) {
             if (!(other instanceof Draft)) return false;
             Draft d = (Draft) other;
             return enhanced == d.enhanced && pupilGate == d.pupilGate && independentEyes == d.independentEyes
+                && eyeTracking == d.eyeTracking && mouthTracking == d.mouthTracking
                 && eyeHz == d.eyeHz && mouthHz == d.mouthHz && npuProfile.equals(d.npuProfile);
         }
 
         @Override public int hashCode() {
-            return Objects.hash(enhanced, pupilGate, independentEyes, eyeHz, mouthHz, npuProfile);
+            return Objects.hash(enhanced, pupilGate, independentEyes, eyeTracking, mouthTracking, eyeHz, mouthHz, npuProfile);
         }
     }
 
@@ -160,15 +181,18 @@ final class ModuleState {
     final String runtimeMode;
     final String runtimeGate;
     final int runtimeIndependentEyes; // 1=on, 0=off, -1=unreported
-    final int runtimeEyeHz;
-    final int runtimeMouthHz;
+    final int runtimeEyeTracking;     // 1=on, 0=off, -1=unreported
+    final int runtimeMouthTracking;   // 1=on, 0=off, -1=unreported
+    final int runtimeEyeHz;           // 0=off, 1..90=on, -1=unreported
+    final int runtimeMouthHz;         // 0=off, 1..90=on, -1=unreported
     final String runtimeNpuProfile;
     final String runtimeClientState;
     final int runtimeClients;
     final boolean runtimeBlocked;
 
     private ModuleState(Draft saved, boolean runtimeServiceReady, String runtimePhase, String runtimeMode,
-                        String runtimeGate, int runtimeIndependentEyes, int runtimeEyeHz, int runtimeMouthHz,
+                        String runtimeGate, int runtimeIndependentEyes, int runtimeEyeTracking, int runtimeMouthTracking,
+                        int runtimeEyeHz, int runtimeMouthHz,
                         String runtimeNpuProfile, String runtimeClientState, int runtimeClients, boolean runtimeBlocked) {
         this.saved = saved;
         this.runtimeServiceReady = runtimeServiceReady;
@@ -176,6 +200,8 @@ final class ModuleState {
         this.runtimeMode = runtimeMode;
         this.runtimeGate = runtimeGate;
         this.runtimeIndependentEyes = runtimeIndependentEyes;
+        this.runtimeEyeTracking = runtimeEyeTracking;
+        this.runtimeMouthTracking = runtimeMouthTracking;
         this.runtimeEyeHz = runtimeEyeHz;
         this.runtimeMouthHz = runtimeMouthHz;
         this.runtimeNpuProfile = runtimeNpuProfile;
@@ -188,6 +214,10 @@ final class ModuleState {
         return "busy".equals(runtimeClientState) || runtimeClients > 0;
     }
 
+    boolean matchesApplied(Draft draft) {
+        return draft != null && saved.equals(draft) && matchesRuntime(draft);
+    }
+
     boolean matchesRuntime(Draft draft) {
         if (draft == null || !runtimeServiceReady) return false;
         if (!draft.enhanced) {
@@ -195,9 +225,15 @@ final class ModuleState {
         }
         String expectedGate = draft.pupilGate ? "on" : "off";
         int expectedIndep = draft.independentEyes ? 1 : 0;
+        int expectedEyeTracking = draft.eyeTracking ? 1 : 0;
+        int expectedMouthTracking = draft.mouthTracking ? 1 : 0;
+        int expectedEyeHz = draft.eyeTracking ? draft.eyeHz : 0;
+        int expectedMouthHz = draft.mouthTracking ? draft.mouthHz : 0;
         return "ready".equals(runtimePhase) && "dual".equals(runtimeMode) && expectedGate.equals(runtimeGate)
             && runtimeIndependentEyes == expectedIndep
-            && runtimeEyeHz == draft.eyeHz && runtimeMouthHz == draft.mouthHz
+            && runtimeEyeTracking == expectedEyeTracking
+            && runtimeMouthTracking == expectedMouthTracking
+            && runtimeEyeHz == expectedEyeHz && runtimeMouthHz == expectedMouthHz
             && runtimeNpuProfile.equals(draft.npuProfile);
     }
 
@@ -209,9 +245,10 @@ final class ModuleState {
             throw new IllegalArgumentException("Invalid saved mode");
         boolean savedPupil = parseBit(values.get("saved.pupil_gate"), "saved.pupil_gate");
         boolean savedIndep = parseBit(values.get("saved.independent_eyes"), "saved.independent_eyes");
+        boolean savedEyeTrack = parseBit(values.get("saved.eye_tracking"), "saved.eye_tracking");
+        boolean savedMouthTrack = parseBit(values.get("saved.mouth_tracking"), "saved.mouth_tracking");
         int savedEye = parseHz(values.get("saved.eye_hz"));
         int savedMouth = parseHz(values.get("saved.mouth_hz"));
-        if (savedMouth > savedEye) throw new IllegalArgumentException("Saved mouth rate exceeds eye rate");
         String savedNpu = npuProfileFromToken(values.get("saved.npu_profile"));
         if (savedNpu == null) throw new IllegalArgumentException("Invalid saved NPU profile");
 
@@ -226,8 +263,18 @@ final class ModuleState {
         if (!"on".equals(gate) && !"off".equals(gate))
             throw new IllegalArgumentException("Unknown runtime gate");
         int runtimeIndep = parseOptionalBit(values.get("runtime.independent_eyes"), "runtime.independent_eyes");
-        int runtimeEye = parseOptionalHz(values.get("runtime.eye_hz"));
-        int runtimeMouth = parseOptionalHz(values.get("runtime.mouth_hz"));
+        int runtimeEyeTrack = parseOptionalBit(values.get("runtime.eye_tracking"), "runtime.eye_tracking");
+        int runtimeMouthTrack = parseOptionalBit(values.get("runtime.mouth_tracking"), "runtime.mouth_tracking");
+        int runtimeEye = parseOptionalRuntimeHz(values.get("runtime.eye_hz"));
+        int runtimeMouth = parseOptionalRuntimeHz(values.get("runtime.mouth_hz"));
+        if (runtimeEyeTrack == 0 && runtimeEye != 0)
+            throw new IllegalArgumentException("Runtime eye rate must be 0 when eye tracking is off");
+        if (runtimeEyeTrack == 1 && runtimeEye < MIN_HZ)
+            throw new IllegalArgumentException("Runtime eye rate out of range");
+        if (runtimeMouthTrack == 0 && runtimeMouth != 0)
+            throw new IllegalArgumentException("Runtime mouth rate must be 0 when mouth tracking is off");
+        if (runtimeMouthTrack == 1 && runtimeMouth < MIN_HZ)
+            throw new IllegalArgumentException("Runtime mouth rate out of range");
         String rawNpu = values.get("runtime.npu_profile");
         String runtimeNpu;
         if ("unreported".equals(rawNpu)) {
@@ -242,8 +289,8 @@ final class ModuleState {
         int clients = parseClients(values.get("runtime.clients"));
         boolean blocked = parseBit(values.get("runtime.blocked"), "blocked");
         return new ModuleState(
-            new Draft("dual".equals(savedMode), savedPupil, savedIndep, savedEye, savedMouth, savedNpu),
-            serviceReady, phase, mode, gate, runtimeIndep, runtimeEye, runtimeMouth, runtimeNpu,
+            new Draft("dual".equals(savedMode), savedPupil, savedIndep, savedEyeTrack, savedMouthTrack, savedEye, savedMouth, savedNpu),
+            serviceReady, phase, mode, gate, runtimeIndep, runtimeEyeTrack, runtimeMouthTrack, runtimeEye, runtimeMouth, runtimeNpu,
             clientState, clients, blocked);
     }
 
@@ -279,8 +326,9 @@ final class ModuleState {
         return value;
     }
 
-    private static int parseOptionalHz(String text) {
+    private static int parseOptionalRuntimeHz(String text) {
         if ("unreported".equals(text)) return -1;
+        if ("0".equals(text)) return 0;
         return parseHz(text);
     }
 

@@ -87,6 +87,7 @@ struct Frame {
     float right_inner = 0;
     FrameTiming timing;
     bool eye_only_completed = false;
+    bool mouth_only_completed = false;
     uint32_t updated_mask = 0;
     uint64_t export_sources[3] {};
 };
@@ -192,6 +193,7 @@ void export_prefix(void* prefix) {
     frame.pending_export = false;
 }
 void observe_eye_only_completion(bool completed) { frame.eye_only_completed = completed; }
+void observe_mouth_only_completion(bool completed) { frame.mouth_only_completed = completed; }
 void observe_infer(void* engine, const float* values, size_t count) {
     if (!frame.state) return;
     if (engine == load<void*>(frame.owner, 0x880)) {
@@ -214,7 +216,8 @@ void observe_completion(bool completed) {
 void fail_frame(float* output, uint32_t attempted_mask) {
     if (!frame.state) return;
     const float neutral_eye[20] {};
-    frame.right_inner = writeback_expression52(neutral_eye, output);
+    if (attempted_mask & 3) frame.right_inner = writeback_expression52(neutral_eye, output);
+    else frame.right_inner = frame.state->right_inner;
     for (unsigned i = 0; i < 54; ++i) if (!std::isfinite(output[i])) output[i] = 0.0f;
     output[52] = 0.0f;
     if (attempted_mask & 4) output[53] = 0.0f;
@@ -239,63 +242,100 @@ void end_frame(float* output) {
         frame.pending_export = true;
         return;
     }
-    const bool full_completed = frame.completion_seen && frame.completed;
-    // A later mouth/stock-tail failure may still export this completed eye once;
-    // the dispatcher seals the partially advanced owner before the next frame.
-    bool completed = frame.eye_only_completed;
-    for (float value : frame.raw) completed = completed && std::isfinite(value);
-    if (!completed || frame.raw_calls != 1 || frame.raw_length != 24 ||
-        frame.merge_calls[0] != 1 || frame.merge_calls[1] != 1) {
-        fail_frame(output, frame.timing.attempted ? (frame.timing.slow ? 7u : 3u) : 0u);
-        return;
+    const bool run_eye = frame.timing.run_eye;
+    const bool run_mouth = frame.timing.run_mouth;
+    const bool both_run = run_eye && run_mouth;
+    const bool full_completed = both_run && frame.completion_seen && frame.completed;
+    const uint32_t attempted_mask = (run_eye ? 3u : 0u) | (run_mouth ? 4u : 0u);
+
+    Validity validity {};
+    bool eye_done = false;
+    if (run_eye) {
+        // A later mouth/stock-tail failure may still export this completed eye once;
+        // the dispatcher seals the partially advanced owner before the next frame.
+        bool completed = frame.eye_only_completed;
+        for (float value : frame.raw) completed = completed && std::isfinite(value);
+        if (!completed || frame.raw_calls != 1 || frame.raw_length != 24 ||
+            frame.merge_calls[0] != 1 || frame.merge_calls[1] != 1) {
+            fail_frame(output, attempted_mask);
+            return;
+        }
+        const auto& config = runtime_postprocessing();
+        if (independent_eyes_flag) postprocess_eye20(frame.raw, frame.post, config);
+        else postprocess_eye20_coupled(frame.raw, frame.post, config);
+        void* contexts[2] = {&frame.state->left, &frame.state->right};
+        filter_eye20_dt(frame.state->dt_filter, frame.raw, frame.post, frame.filtered,
+                        frame.timing.source_ns, NativeBrowFilter::predict_dt, contexts, config);
+        frame.right_inner = writeback_expression52(frame.filtered, output);
+        frame.state->right_inner = frame.right_inner;
+        validity = observe_quality_time(frame.state->reference, frame.owner,
+                                        frame.raw, frame.timing.source_ns);
+        output[52] = validity.combined;
+        (void)finish_references_time(frame.state->reference, plugin, frame.owner,
+            frame.state->reference.frame_current[0], frame.state->reference.frame_current[1]);
+        eye_done = true;
+    } else {
+        output[52] = 0.0f;
+        frame.right_inner = frame.state->right_inner;
     }
-    const auto& config = runtime_postprocessing();
-    if (independent_eyes_flag) postprocess_eye20(frame.raw, frame.post, config);
-    else postprocess_eye20_coupled(frame.raw, frame.post, config);
-    void* contexts[2] = {&frame.state->left, &frame.state->right};
-    filter_eye20_dt(frame.state->dt_filter, frame.raw, frame.post, frame.filtered,
-                    frame.timing.source_ns, NativeBrowFilter::predict_dt, contexts, config);
-    frame.right_inner = writeback_expression52(frame.filtered, output);
-    frame.state->right_inner = frame.right_inner;
-    const Validity validity = observe_quality_time(frame.state->reference, frame.owner,
-                                                   frame.raw, frame.timing.source_ns);
-    output[52] = validity.combined;
-    (void)finish_references_time(frame.state->reference, plugin, frame.owner,
-        frame.state->reference.frame_current[0], frame.state->reference.frame_current[1]);
-    if (frame.timing.slow && full_completed) {
-        bool mouth_complete = frame.mouth_calls == 1 && frame.mouth_length == 35;
-        for (float value : frame.mouth_raw) mouth_complete = mouth_complete && std::isfinite(value);
-        if (!mouth_complete) throw std::runtime_error("mouth_raw35_incomplete");
-        frame.state->mouth_filter.window_samples = load<uint32_t>(frame.owner, 0x108);
-        frame.state->mouth_filter.threshold_samples = load<uint32_t>(frame.owner, 0x10c);
+
+    bool mouth_done = false;
+    if (run_mouth) {
+        const bool mouth_ok = both_run ? full_completed : frame.mouth_only_completed;
+        if (mouth_ok) {
+            bool mouth_complete = frame.mouth_calls == 1 && frame.mouth_length == 35;
+            for (float value : frame.mouth_raw) mouth_complete = mouth_complete && std::isfinite(value);
+            if (!mouth_complete) {
+                if (!run_eye) {
+                    fail_frame(output, attempted_mask);
+                    return;
+                }
+                throw std::runtime_error("mouth_raw35_incomplete");
+            }
+            const auto& config = runtime_postprocessing();
+            frame.state->mouth_filter.window_samples = load<uint32_t>(frame.owner, 0x108);
+            frame.state->mouth_filter.threshold_samples = load<uint32_t>(frame.owner, 0x10c);
 #ifdef PICOET_MOUTH_STOCK_STEP
-        output[53] = process_mouth_step(frame.state->mouth_filter, frame.mouth_raw,
-                                       frame.timing.source_ns[2], output, config);
-        const bool reset = preserve_mouth_quality_reset(frame.state->reference, plugin, frame.owner, frame.raw);
+            output[53] = process_mouth_step(frame.state->mouth_filter, frame.mouth_raw,
+                                           frame.timing.source_ns[2], output, config);
+            const bool reset = eye_done && preserve_mouth_quality_reset(frame.state->reference, plugin, frame.owner, frame.raw);
 #else
-        output[53] = process_mouth_dt(frame.state->mouth_filter, frame.mouth_raw,
-                                     frame.timing.source_ns[2], output, config);
-        const bool reset = preserve_mouth_quality_reset_time(frame.state->reference, plugin,
-            frame.owner, frame.raw, frame.timing.source_ns[2]);
+            output[53] = process_mouth_dt(frame.state->mouth_filter, frame.mouth_raw,
+                                         frame.timing.source_ns[2], output, config);
+            const bool reset = eye_done && preserve_mouth_quality_reset_time(frame.state->reference, plugin,
+                frame.owner, frame.raw, frame.timing.source_ns[2]);
 #endif
-        publish_stock(frame.state->mouth_filter, frame.mouth_raw, frame.timing, output[53] != 0.f);
-        if (reset) reset_mouth_quality(frame.state->mouth_filter);
-    } else if (frame.timing.slow) output[53] = 0.0f;
+            publish_stock(frame.state->mouth_filter, frame.mouth_raw, frame.timing, output[53] != 0.f);
+            if (reset) reset_mouth_quality(frame.state->mouth_filter);
+            mouth_done = true;
+        } else {
+            output[53] = 0.0f;
+            if (!run_eye) {
+                fail_frame(output, attempted_mask);
+                return;
+            }
+        }
+    } else {
+        output[53] = 0.0f;
+    }
+
     std::memcpy(frame.final, output, sizeof(frame.final));
     for (unsigned i = 0; i < 2; ++i)
         frame.export_state[i] = frame.state->reference.eyes[i].classification;
     frame.applied = true;
     frame.pending_export = true;
-    for (unsigned eye = 0; eye < 2; ++eye)
-        if (frame.state->dt_filter.eye[eye].diagnostics.update == SourceUpdate::Updated)
-            mark_observation(eye, frame.timing.source_ns[eye]);
-    publish_eye(validity);
-    if (frame.timing.slow && full_completed &&
+    if (eye_done) {
+        for (unsigned eye = 0; eye < 2; ++eye)
+            if (frame.state->dt_filter.eye[eye].diagnostics.update == SourceUpdate::Updated)
+                mark_observation(eye, frame.timing.source_ns[eye]);
+        publish_eye(validity);
+    }
+    if (run_mouth && mouth_done &&
         (!frame.state->have_mouth_source || frame.timing.source_ns[2] > frame.state->mouth_source)) {
         mark_observation(2, frame.timing.source_ns[2]);
         frame.state->mouth_source = frame.timing.source_ns[2];
         frame.state->have_mouth_source = true;
-    } else if (frame.timing.slow && !full_completed) {
+    } else if (run_mouth && !mouth_done) {
         // A failed new mouth attempt is an invalid update, not an unchanged mouth.
         mark_observation(2, frame.timing.source_ns[2]);
     }

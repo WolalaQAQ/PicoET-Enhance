@@ -161,6 +161,8 @@ runtime_snapshot() {
     EFFECTIVE_MOUTH_HZ=unreported
     EFFECTIVE_NPU_PROFILE=unreported
     EFFECTIVE_INDEPENDENT_EYES=unreported
+    EFFECTIVE_EYE_TRACKING=unreported
+    EFFECTIVE_MOUTH_TRACKING=unreported
     PHASE=unmapped
     MAPPED=no
     [ "$(getprop sys.boot_completed)" = 1 ] || return 0
@@ -177,24 +179,36 @@ runtime_snapshot() {
     nl='
 '
     case "$report" in *"$nl"*) return 0 ;; esac
-    if ! IFS=' ' read -r schema report_pid report_start report_phase report_mode report_gate report_eye_hz report_mouth_hz report_npu_profile report_indep_eyes extra <<EOF
+    if ! IFS=' ' read -r schema report_pid report_start report_phase report_mode report_gate report_eye_hz report_mouth_hz report_npu_profile report_indep_eyes report_eye_tracking report_mouth_tracking extra <<EOF
 $report
 EOF
     then
         return 0
     fi
     if [ "$schema" = 2 ]; then
-        [ -z "$report_npu_profile" ] && [ -z "$report_indep_eyes" ] && [ -z "$extra" ] || return 0
+        [ -z "$report_npu_profile" ] && [ -z "$report_indep_eyes" ] && [ -z "$report_eye_tracking" ] && [ -z "$report_mouth_tracking" ] && [ -z "$extra" ] || return 0
         report_npu_profile=0
         report_indep_eyes=1
+        report_eye_tracking=1
+        report_mouth_tracking=1
     elif [ "$schema" = 3 ]; then
-        [ -z "$report_indep_eyes" ] && [ -z "$extra" ] || return 0
+        [ -z "$report_indep_eyes" ] && [ -z "$report_eye_tracking" ] && [ -z "$report_mouth_tracking" ] && [ -z "$extra" ] || return 0
         case "$report_npu_profile" in [0-8]) ;; *) return 0 ;; esac
         report_indep_eyes=1
+        report_eye_tracking=1
+        report_mouth_tracking=1
     elif [ "$schema" = 4 ]; then
+        [ -z "$report_eye_tracking" ] && [ -z "$report_mouth_tracking" ] && [ -z "$extra" ] || return 0
+        case "$report_npu_profile" in [0-8]) ;; *) return 0 ;; esac
+        case "$report_indep_eyes" in 0|1) ;; *) return 0 ;; esac
+        report_eye_tracking=1
+        report_mouth_tracking=1
+    elif [ "$schema" = 5 ]; then
         [ -z "$extra" ] || return 0
         case "$report_npu_profile" in [0-8]) ;; *) return 0 ;; esac
         case "$report_indep_eyes" in 0|1) ;; *) return 0 ;; esac
+        case "$report_eye_tracking" in 0|1) ;; *) return 0 ;; esac
+        case "$report_mouth_tracking" in 0|1) ;; *) return 0 ;; esac
     else
         return 0
     fi
@@ -202,9 +216,19 @@ EOF
     case "$report_phase" in initializing|pending|ready|failed) ;; *) return 0 ;; esac
     case "$report_mode" in off|left|right|dual) ;; *) return 0 ;; esac
     case "$report_gate" in on|off) ;; *) return 0 ;; esac
-    case "$report_eye_hz" in [1-9]|[1-8][0-9]|90) ;; *) return 0 ;; esac
-    case "$report_mouth_hz" in [1-9]|[1-8][0-9]|90) ;; *) return 0 ;; esac
-    [ "$report_mouth_hz" -le "$report_eye_hz" ] || return 0
+    if [ "$report_eye_tracking" = 0 ]; then
+        [ "$report_eye_hz" = 0 ] || return 0
+    else
+        case "$report_eye_hz" in [1-9]|[1-8][0-9]|90) ;; *) return 0 ;; esac
+    fi
+    if [ "$report_mouth_tracking" = 0 ]; then
+        [ "$report_mouth_hz" = 0 ] || return 0
+    else
+        case "$report_mouth_hz" in [1-9]|[1-8][0-9]|90) ;; *) return 0 ;; esac
+    fi
+    if [ "$schema" != 5 ]; then
+        [ "$report_mouth_hz" -le "$report_eye_hz" ] || return 0
+    fi
     [ "$(service_identity)" = "$RUN_TOKEN" ] || return 0
     PHASE=$report_phase
     [ "$PHASE" != ready ] || APPLIED_MODE=$report_mode
@@ -213,18 +237,36 @@ EOF
     EFFECTIVE_MOUTH_HZ=$report_mouth_hz
     EFFECTIVE_NPU_PROFILE=$(npu_profile_name "$report_npu_profile")
     EFFECTIVE_INDEPENDENT_EYES=$report_indep_eyes
+    EFFECTIVE_EYE_TRACKING=$report_eye_tracking
+    EFFECTIVE_MOUTH_TRACKING=$report_mouth_tracking
 }
 clear_publish() {
+    resetprop -n picoet.enhance.state "mode=off gate=off eye=on mouth=on" 2>/dev/null
     resetprop -n picoet.enhance.gate off 2>/dev/null
     resetprop -n picoet.enhance.mode off 2>/dev/null
+    resetprop -n picoet.enhance.eye on 2>/dev/null
+    resetprop -n picoet.enhance.mouth on 2>/dev/null
 }
 publish() {
     runtime_snapshot
-    if [ "$(getprop picoet.enhance.mode)" != "$APPLIED_MODE" ] ||
-       [ "$(getprop picoet.enhance.gate)" != "$APPLIED_GATE" ]; then
-        # Close the gate while changing the pair; never briefly announce dual
-        # for a different process/mode. The public two-property protocol is unchanged.
+    APPLIED_EYE=on
+    APPLIED_MOUTH=on
+    if [ "$PHASE" = ready ] && [ "$APPLIED_MODE" = dual ]; then
+        [ "$EFFECTIVE_EYE_TRACKING" = 0 ] && APPLIED_EYE=off
+        [ "$EFFECTIVE_MOUTH_TRACKING" = 0 ] && APPLIED_MOUTH=off
+    fi
+    APPLIED_STATE="mode=$APPLIED_MODE gate=$APPLIED_GATE eye=$APPLIED_EYE mouth=$APPLIED_MOUTH"
+    if [ "$(getprop picoet.enhance.state)" != "$APPLIED_STATE" ] ||
+       [ "$(getprop picoet.enhance.mode)" != "$APPLIED_MODE" ] ||
+       [ "$(getprop picoet.enhance.gate)" != "$APPLIED_GATE" ] ||
+       [ "$(getprop picoet.enhance.eye)" != "$APPLIED_EYE" ] ||
+       [ "$(getprop picoet.enhance.mouth)" != "$APPLIED_MOUTH" ]; then
+        # Publish the atomic combined snapshot first for newer Bridge builds, then update
+        # legacy per-field properties with gate closed during transition.
+        resetprop -n picoet.enhance.state "$APPLIED_STATE" 2>/dev/null
         resetprop -n picoet.enhance.gate off 2>/dev/null
+        resetprop -n picoet.enhance.eye "$APPLIED_EYE" 2>/dev/null
+        resetprop -n picoet.enhance.mouth "$APPLIED_MOUTH" 2>/dev/null
         resetprop -n picoet.enhance.mode "$APPLIED_MODE" 2>/dev/null
         resetprop -n picoet.enhance.gate "$APPLIED_GATE" 2>/dev/null
     fi
@@ -414,7 +456,7 @@ inject_now() {
         fi
         publish
         if [ $rc -eq 0 ] && [ "$RUN_TOKEN" = "$attempt_token" ] && [ "$MAPPED" = yes ]; then
-            log "payload pid=$pid phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
+            log "payload pid=$pid phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_tracking=$EFFECTIVE_EYE_TRACKING effective_mouth_tracking=$EFFECTIVE_MOUTH_TRACKING effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
             [ "$PHASE" != failed ] && [ "$PHASE" != unreported ] && [ "$PHASE" != initializing ]
             return $?
         fi
@@ -494,7 +536,7 @@ case "$MODE" in
         exit 0 ;;
     status)
         runtime_snapshot
-        echo "saved_mode=$(saved_mode) saved_gate=$(saved_gate) injected=$MAPPED service_pid=${RUN_PID:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE externalfunc=$(getprop ro.pxr.externalfunc)"
+        echo "saved_mode=$(saved_mode) saved_gate=$(saved_gate) injected=$MAPPED service_pid=${RUN_PID:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_tracking=$EFFECTIVE_EYE_TRACKING effective_mouth_tracking=$EFFECTIVE_MOUTH_TRACKING effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE externalfunc=$(getprop ro.pxr.externalfunc)"
         [ -f "$BLOCKED" ] && echo "automatic_injection_blocked=$(cat "$BLOCKED")"
         if [ -f "$PLOG" ]; then
             echo "log_tail:"
@@ -511,15 +553,17 @@ case "$MODE" in
         s_mode=$(printf '%s\n' "$saved_cfg" | sed -n 's/^mode=//p')
         s_gate=$(printf '%s\n' "$saved_cfg" | sed -n 's/^pupil_gate=//p')
         s_indep=$(printf '%s\n' "$saved_cfg" | sed -n 's/^independent_eyes=//p')
+        s_eye_track=$(printf '%s\n' "$saved_cfg" | sed -n 's/^eye_tracking=//p')
+        s_mouth_track=$(printf '%s\n' "$saved_cfg" | sed -n 's/^mouth_tracking=//p')
         s_eye=$(printf '%s\n' "$saved_cfg" | sed -n 's/^eye_hz=//p')
         s_mouth=$(printf '%s\n' "$saved_cfg" | sed -n 's/^mouth_hz=//p')
         s_npu=$(printf '%s\n' "$saved_cfg" | sed -n 's/^npu_profile=//p')
         inspect_clients "$RUN_TOKEN"
         r_blocked=0
         [ -f "$BLOCKED" ] && r_blocked=1
-        printf 'version=1\nsaved.mode=%s\nsaved.pupil_gate=%s\nsaved.independent_eyes=%s\nsaved.eye_hz=%s\nsaved.mouth_hz=%s\nsaved.npu_profile=%s\nruntime.service_ready=%s\nruntime.phase=%s\nruntime.mode=%s\nruntime.gate=%s\nruntime.independent_eyes=%s\nruntime.eye_hz=%s\nruntime.mouth_hz=%s\nruntime.npu_profile=%s\nruntime.client_state=%s\nruntime.clients=%s\nruntime.blocked=%s\n' \
-            "${s_mode:-off}" "${s_gate:-1}" "${s_indep:-1}" "${s_eye:-90}" "${s_mouth:-90}" "${s_npu:-low_balanced}" \
-            "$SERVICE_READY" "$PHASE" "$APPLIED_MODE" "$APPLIED_GATE" "$EFFECTIVE_INDEPENDENT_EYES" \
+        printf 'version=1\nsaved.mode=%s\nsaved.pupil_gate=%s\nsaved.independent_eyes=%s\nsaved.eye_tracking=%s\nsaved.mouth_tracking=%s\nsaved.eye_hz=%s\nsaved.mouth_hz=%s\nsaved.npu_profile=%s\nruntime.service_ready=%s\nruntime.phase=%s\nruntime.mode=%s\nruntime.gate=%s\nruntime.independent_eyes=%s\nruntime.eye_tracking=%s\nruntime.mouth_tracking=%s\nruntime.eye_hz=%s\nruntime.mouth_hz=%s\nruntime.npu_profile=%s\nruntime.client_state=%s\nruntime.clients=%s\nruntime.blocked=%s\n' \
+            "${s_mode:-off}" "${s_gate:-1}" "${s_indep:-1}" "${s_eye_track:-1}" "${s_mouth_track:-1}" "${s_eye:-90}" "${s_mouth:-90}" "${s_npu:-low_balanced}" \
+            "$SERVICE_READY" "$PHASE" "$APPLIED_MODE" "$APPLIED_GATE" "$EFFECTIVE_INDEPENDENT_EYES" "$EFFECTIVE_EYE_TRACKING" "$EFFECTIVE_MOUTH_TRACKING" \
             "$EFFECTIVE_EYE_HZ" "$EFFECTIVE_MOUTH_HZ" "$EFFECTIVE_NPU_PROFILE" \
             "$CLIENT_STATE" "$CLIENT_COUNT" "$r_blocked"
         exit 0 ;;
@@ -607,6 +651,6 @@ case "$MODE" in
         rm -f "$BLOCKED" "$RECOVERY_USED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" || die "cannot reset recovery budget"
         restart_and_inject || die "mode application failed; see status/inject.log"
         publish
-        log "mode=$MODE gate=$(saved_gate) service pid ${old:-none} -> ${new:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
+        log "mode=$MODE gate=$(saved_gate) service pid ${old:-none} -> ${new:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_tracking=$EFFECTIVE_EYE_TRACKING effective_mouth_tracking=$EFFECTIVE_MOUTH_TRACKING effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
         exit 0 ;;
 esac

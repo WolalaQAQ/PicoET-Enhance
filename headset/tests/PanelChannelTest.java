@@ -61,7 +61,7 @@ public final class PanelChannelTest {
         check(channel.response(request)[1].equals("version=1\n"));
 
         PanelChannel module = new PanelChannel(new File(directory, "module"));
-        String moduleRequest = module.submit("module-apply", "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=low_balanced\n");
+        String moduleRequest = module.submit("module-apply", "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=low_balanced\n");
         check(new File(directory, "module/request.txt").isFile());
         check(module.response(moduleRequest) == null);
         // cancelQueued only cancels matching unpicked request id.

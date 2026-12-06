@@ -1,5 +1,6 @@
 // Source-clock dual-rate dispatch and same-frame stock mouth worker, without profiling.
 #include "high_rate.h"
+#include "high_rate_plan.h"
 #include "integration.h"
 
 #include <cmath>
@@ -14,17 +15,7 @@ namespace expression_high_rate {
 namespace {
 static_assert(sizeof(Mat) == 0x60 && sizeof(Vector) == 24 && sizeof(Output) == 0xd8 &&
               sizeof(Array) == 24, "stock AAPCS64 POD/Mat/Array ABI");
-constexpr uint64_t slow_period = 41666667;
 RateConfig configured_rates;
-uint64_t period_ns(uint32_t hz) {
-    return hz == 24 ? slow_period : (1000000000ULL + hz - 1) / hz;
-}
-// Consume only the latest due slot: a source gap never creates catch-up work.
-uint64_t consume_slot(uint64_t stamp, uint64_t period, uint64_t& next) {
-    const uint64_t slot = next ? next + ((stamp - next) / period) * period : stamp;
-    next = slot + period;
-    return slot;
-}
 Trackor stock_trackor;
 Infer observed_infer, stock_infer;
 Resize resize_image;
@@ -70,11 +61,7 @@ struct FloatVector {
     Vector value;
     ~FloatVector() { release(value.begin); }
 };
-struct OwnerState {
-    uint64_t next_eye = 0, next_slow = 0, mouth_source = 0;
-    uint64_t eye_sources[2] {};
-    uint64_t full_sources[3] {};
-    bool cached = false, has_eye_sources = false, has_full_sources = false, blocked = false;
+struct OwnerState : DispatchClockState {
     Output held_output {};
 };
 std::mutex& owners_lock() { static std::mutex value; return value; }
@@ -208,20 +195,41 @@ void eye_only(void* owner, const Mat* eye0, const Mat* eye1) {
     if (!current.eye_valid) throw std::runtime_error("eye_only_raw24_incomplete");
     expression_independent::observe_eye_only_completion(true);
 }
+void mouth_only(void* owner, const Mat* mouth) {
+    MatOwner resized(mouth);
+    const uint64_t size = load<uint64_t>(owner, 0x8d8);
+    Array input {0x01010000, 0, &resized.value, 0};
+    Array output {0x02010000, 0, &resized.value, 0};
+    resize_image(&input, &output, size, 0., 0., 1);
+    MatVector images(1);
+    images.append(&resized.value);
+    FloatVector result {observed_infer(owner, load<void*>(owner, 0x890), &images.value)};
+    if (!current.mouth_valid) throw std::runtime_error("mouth_only_raw35_incomplete");
+    expression_independent::observe_mouth_only_completion(true);
+}
 bool finite_output(const Output& output) {
     for (float value : output.values) if (!std::isfinite(value)) return false;
     return true;
 }
 }
 
-RateConfig configure_rates(uint32_t eye_hz, uint32_t mouth_hz) {
-    configured_rates.requested_eye_hz = eye_hz;
-    configured_rates.requested_mouth_hz = mouth_hz;
-    eye_hz = eye_hz ? eye_hz : 90;
-    mouth_hz = mouth_hz ? mouth_hz : 90;
-    configured_rates.eye_hz = eye_hz > 90 ? 90 : eye_hz;
-    configured_rates.mouth_hz = mouth_hz > configured_rates.eye_hz
-        ? configured_rates.eye_hz : mouth_hz;
+RateConfig configure_rates(uint32_t eye_hz, uint32_t mouth_hz, bool eye_enabled, bool mouth_enabled) {
+    configured_rates.requested_eye_hz = eye_enabled ? eye_hz : 0;
+    configured_rates.requested_mouth_hz = mouth_enabled ? mouth_hz : 0;
+    configured_rates.eye_enabled = eye_enabled;
+    configured_rates.mouth_enabled = mouth_enabled;
+    if (!eye_enabled) {
+        configured_rates.eye_hz = 0;
+    } else {
+        eye_hz = eye_hz ? eye_hz : 90;
+        configured_rates.eye_hz = eye_hz > 90 ? 90 : eye_hz;
+    }
+    if (!mouth_enabled) {
+        configured_rates.mouth_hz = 0;
+    } else {
+        mouth_hz = mouth_hz ? mouth_hz : 90;
+        configured_rates.mouth_hz = mouth_hz > 90 ? 90 : mouth_hz;
+    }
     return configured_rates;
 }
 void configure(uintptr_t base, Trackor stock, Infer observed, Infer native, Resize resize) {
@@ -238,6 +246,7 @@ void configure(uintptr_t base, Trackor stock, Infer observed, Infer native, Resi
 }
 Output dispatch(void* owner, const Mat* eye0, const Mat* eye1, const Mat* mouth,
                 const uint64_t sources[3], const expression_independent::MouthInputIdentity* mouth_input) {
+    if (!owner || !load<uint8_t>(owner, 0)) return {};
     OwnerState* state;
     {
         std::lock_guard<std::mutex> lock(owners_lock());
@@ -253,39 +262,22 @@ Output dispatch(void* owner, const Mat* eye0, const Mat* eye1, const Mat* mouth,
     current.job_id = ++next_job_id;
     std::memcpy(current.sources, sources, sizeof(current.sources));
     FrameGuard guard(*state);
-    const uint64_t phase_stamp = sources[0] > sources[1] ? sources[0] : sources[1];
-    const bool eyes_fresh = !state->has_eye_sources ||
-        (sources[0] > state->eye_sources[0] || sources[1] > state->eye_sources[1]);
-    const bool eye_due = configured_rates.eye_hz == 90 || !state->next_eye ||
-        phase_stamp >= state->next_eye;
-    const bool attempted = !state->blocked && eyes_fresh && eye_due;
-    current.info.skipped = !state->blocked && !attempted;
-    // At 90, every fresh source is admitted, including slightly faster-than-90
-    // cameras. Lower rates use fixed source-clock slots, not completion time.
-    uint64_t eye_slot = phase_stamp;
-    if (attempted && configured_rates.eye_hz != 90)
-        eye_slot = consume_slot(phase_stamp, period_ns(configured_rates.eye_hz), state->next_eye);
-    bool full_fresh = !state->has_full_sources;
-    if (state->has_full_sources) full_fresh = sources[0] > state->full_sources[0] &&
-        sources[1] > state->full_sources[1] && sources[2] > state->full_sources[2];
-    // Mouth deadlines are evaluated on the admitted eye's logical slot. Because
-    // mouth <= eye, consecutive eye slots cannot skip a mouth deadline. This
-    // preserves the target ratio without adding eye work on a skipped source;
-    // source gaps still coalesce elapsed slots instead of creating catch-up work.
-    // With eye=90, eye_slot is the real source stamp, preserving the old 24Hz
-    // phase exactly. Mouth=90 bypasses phase gating altogether.
-    const bool slow_due = configured_rates.mouth_hz == 90 || !state->cached ||
-        !state->next_slow || eye_slot >= state->next_slow;
-    current.info.slow = attempted && full_fresh && slow_due;
-    if (current.info.slow && configured_rates.mouth_hz != 90)
-        consume_slot(eye_slot, period_ns(configured_rates.mouth_hz), state->next_slow);
+
+    // Eye and mouth channels are independently gated and rate-scheduled on their own source clocks.
+    const DispatchPlan plan = plan_dispatch(configured_rates, *state, eye0, eye1, mouth, sources);
+    const bool eye_run = plan.eye_run;
+    const bool mouth_run = plan.mouth_run;
+    const bool both_run = plan.both_run;
+    current.info.slow = both_run;
+    current.info.skipped = plan.skipped;
+
     expression_independent::FrameTiming timing;
     if (mouth_input) timing.mouth_input = *mouth_input;
     std::memcpy(timing.source_ns, sources, sizeof(timing.source_ns));
-    timing.slow = current.info.slow;
-    timing.attempted = attempted;
+    timing.run_eye = eye_run;
+    timing.run_mouth = mouth_run;
     timing.skipped = current.info.skipped;
-    if (!timing.slow) timing.source_ns[2] = state->mouth_source;
+    if (!mouth_run) timing.source_ns[2] = state->mouth_source;
     expression_independent::begin_frame(owner, timing);
     Output output = state->held_output;
     if (timing.skipped) {
@@ -302,25 +294,34 @@ Output dispatch(void* owner, const Mat* eye0, const Mat* eye1, const Mat* mouth,
         if (state->blocked) {
             output = {};
             current.info.owner_blocked = true;
-        } else if (timing.slow) {
+        } else if (both_run) {
             output = stock_trackor(owner, eye0, eye1, mouth);
             body_returned = true;
-        } else {
+        } else if (eye_run) {
             output.values[53] = 0.f; // Held mouth coefficients are not a new observation.
             eye_only(owner, eye0, eye1);
             current.info.eye_only_completed = true;
+            body_returned = true;
+        } else {
+            output.values[52] = 0.f; // Held eye coefficients are not a new observation.
+            mouth_only(owner, mouth);
+            current.info.mouth_only_completed = true;
             body_returned = true;
         }
     } catch (...) {
         output = {};
         current.info.eye_only_completed = false;
+        current.info.mouth_only_completed = false;
     }
     drain_mouth(); // Consume orphaned work before end_frame or engine teardown.
-    const bool full_completed = timing.slow && body_returned && current.stock_completed &&
+    const bool full_completed = both_run && body_returned && current.stock_completed &&
         current.eye_valid && current.mouth_valid && finite_output(output);
-    current.info.eye_completed = current.eye_valid && (timing.slow || body_returned);
+    current.info.eye_completed = eye_run && current.eye_valid && (both_run || body_returned);
+    current.info.mouth_completed = mouth_run && current.mouth_valid &&
+        (both_run ? full_completed : body_returned && current.info.mouth_only_completed);
     expression_independent::observe_eye_only_completion(current.info.eye_completed);
-    if (timing.slow && !full_completed) {
+    expression_independent::observe_mouth_only_completion(current.info.mouth_completed);
+    if (both_run && !full_completed) {
         output = state->held_output;
         output.values[53] = 0.f;
         expression_independent::observe_completion(false);
@@ -328,24 +329,27 @@ Output dispatch(void* owner, const Mat* eye0, const Mat* eye1, const Mat* mouth,
     try { expression_independent::end_frame(output.values); }
     catch (...) {
         expression_independent::fail_frame(output.values,
-            timing.attempted ? (timing.slow ? 7u : 3u) : 0u);
+            (eye_run ? 3u : 0u) | (mouth_run ? 4u : 0u));
     }
-    current.info.completed = expression_independent::frame_applied() && current.eye_valid &&
-        (timing.slow ? full_completed : body_returned && current.info.eye_only_completed) &&
-        finite_output(output);
+    bool completed = expression_independent::frame_applied() && finite_output(output);
+    if (both_run) completed = completed && full_completed;
+    else if (eye_run) completed = completed && current.eye_valid && body_returned && current.info.eye_only_completed;
+    else if (mouth_run) completed = completed && current.mouth_valid && body_returned && current.info.mouth_only_completed;
+    else completed = false;
+    current.info.completed = completed;
     if (current.info.completed) {
         state->held_output = output;
-        for (unsigned eye = 0; eye < 2; ++eye)
-            if (!state->has_eye_sources || sources[eye] > state->eye_sources[eye])
-                state->eye_sources[eye] = sources[eye];
-        state->has_eye_sources = true;
-    }
-    if (current.info.completed && timing.slow) {
-        state->cached = true;
-        state->mouth_source = sources[2];
-        std::memcpy(state->full_sources, sources, sizeof(state->full_sources));
-        state->has_full_sources = true;
-        current.info.mouth_fresh = true;
+        if (eye_run) {
+            for (unsigned eye = 0; eye < 2; ++eye)
+                if (!state->has_eye_sources || sources[eye] > state->eye_sources[eye])
+                    state->eye_sources[eye] = sources[eye];
+            state->has_eye_sources = true;
+        }
+        if (mouth_run) {
+            state->mouth_source = sources[2];
+            state->has_mouth_source = true;
+            current.info.mouth_fresh = true;
+        }
     }
     current.info.held_mouth_source = state->mouth_source;
     if (!current.info.completed) {

@@ -68,42 +68,52 @@ int main() {
     check(!parse_bool_file(std::string("1\0", 2), flag), "reject NUL in bool");
     check(!parse_bool_file(std::string(65, '1'), flag), "reject >64B bool");
 
-    // 3. Parse & format roundtrip.
+    // 3. Parse & format roundtrip (including independent mouth_hz > eye_hz and eye/mouth toggles off).
     Settings s;
     std::string error;
-    check(parse_settings("version=1\nmode=dual\npupil_gate=0\nindependent_eyes=0\neye_hz=60\nmouth_hz=45\nnpu_profile=low_balanced\n", s, error), "valid dual with features off");
-    check(s.mode == "dual" && !s.pupil_gate && !s.independent_eyes && s.eye_hz == 60 && s.mouth_hz == 45 && s.npu_profile == 8, "parsed fields");
+    check(parse_settings("version=1\nmode=dual\npupil_gate=0\nindependent_eyes=0\neye_tracking=0\nmouth_tracking=0\neye_hz=45\nmouth_hz=60\nnpu_profile=low_balanced\n", s, error), "valid dual with features off and mouth > eye");
+    check(s.mode == "dual" && !s.pupil_gate && !s.independent_eyes && !s.eye_tracking && !s.mouth_tracking && s.eye_hz == 45 && s.mouth_hz == 60 && s.npu_profile == 8, "parsed fields");
     const std::string formatted = format_settings(s);
-    check(formatted == "version=1\nmode=dual\npupil_gate=0\nindependent_eyes=0\neye_hz=60\nmouth_hz=45\nnpu_profile=low_balanced\n", "formatted output");
+    check(formatted == "version=1\nmode=dual\npupil_gate=0\nindependent_eyes=0\neye_tracking=0\nmouth_tracking=0\neye_hz=45\nmouth_hz=60\nnpu_profile=low_balanced\n", "formatted output");
 
     // 4. Accept numeric profile, on/off bool tokens, and off mode + stock low_power_saver.
-    check(parse_settings("version=1\nmode=off\npupil_gate=on\nindependent_eyes=off\neye_hz=24\nmouth_hz=24\nnpu_profile=6\n", s, error), "valid off + numeric profile");
-    check(s.mode == "off" && s.pupil_gate && !s.independent_eyes && s.eye_hz == 24 && s.mouth_hz == 24 && s.npu_profile == 6, "parsed off fields");
-    check(format_settings(s) == "version=1\nmode=off\npupil_gate=1\nindependent_eyes=0\neye_hz=24\nmouth_hz=24\nnpu_profile=low_power_saver\n", "normalized formatting");
+    check(parse_settings("version=1\nmode=off\npupil_gate=on\nindependent_eyes=off\neye_tracking=off\nmouth_tracking=on\neye_hz=24\nmouth_hz=90\nnpu_profile=6\n", s, error), "valid off + numeric profile");
+    check(s.mode == "off" && s.pupil_gate && !s.independent_eyes && !s.eye_tracking && s.mouth_tracking && s.eye_hz == 24 && s.mouth_hz == 90 && s.npu_profile == 6, "parsed off fields");
+    check(format_settings(s) == "version=1\nmode=off\npupil_gate=1\nindependent_eyes=0\neye_tracking=0\nmouth_tracking=1\neye_hz=24\nmouth_hz=90\nnpu_profile=low_power_saver\n", "normalized formatting");
 
     // 5. Reject incomplete or invalid configurations (full draft required).
     for (const char* bad_cfg : {
-            "version=1\n",                                                                                               // incomplete draft
-            "version=1\nmode=dual\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                                     // missing feature toggles
-            "version=1\nmode=dual\npupil_gate=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                       // missing independent_eyes
-            "version=1\nmode=dual\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                 // missing pupil_gate
-            "version=1\nmode=dual\npupil_gate=2\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",   // invalid pupil_gate
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=yes\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n", // invalid independent_eyes
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\n",                         // missing npu_profile
-            "mode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",              // missing version
-            "version=2\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",   // wrong version
-            "version=1\nmode=on\npupil_gate=1\nindependent_eyes=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",     // non-canonical mode
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=0\nmouth_hz=0\nnpu_profile=balanced\n",     // 0 hz
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=91\nmouth_hz=90\nnpu_profile=balanced\n",   // > 90 hz
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=45\nmouth_hz=60\nnpu_profile=balanced\n",   // mouth > eye
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=9\n",          // invalid npu
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\nunknown=1\n",
-            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\nnot-a-pair\n",
+            "version=1\n",                                                                                                                               // incomplete draft
+            "version=1\nmode=dual\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                                                                      // missing feature toggles
+            "version=1\nmode=dual\npupil_gate=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                      // missing independent_eyes
+            "version=1\nmode=dual\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                // missing pupil_gate
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                  // missing eye_tracking
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",                    // missing mouth_tracking
+            "version=1\nmode=dual\npupil_gate=2\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",  // invalid pupil_gate
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=yes\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",// invalid independent_eyes
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=yes\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",// invalid eye_tracking
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=yes\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",// invalid mouth_tracking
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\n",                        // missing npu_profile
+            "mode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",             // missing version
+            "version=2\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",  // wrong version
+            "version=1\nmode=on\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=90\nmouth_hz=90\nnpu_profile=balanced\n",    // non-canonical mode
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=0\nmouth_hz=0\nnpu_profile=balanced\n",    // 0 hz
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=91\nmouth_hz=90\nnpu_profile=balanced\n",  // > 90 hz
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=90\nmouth_hz=91\nnpu_profile=balanced\n",  // mouth > 90 hz
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=9\n",         // invalid npu
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n",
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\nunknown=1\n",
+            "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\nnot-a-pair\n",
          }) {
         check(!parse_settings(bad_cfg, s, error) && !error.empty(), "reject bad settings");
     }
-    check(!parse_settings(std::string("version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\0", 90), s, error),
+    static constexpr char kValidNoNul[] =
+        "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\n";
+    static constexpr char kWithEmbeddedNul[] =
+        "version=1\nmode=dual\npupil_gate=1\nindependent_eyes=1\neye_tracking=1\nmouth_tracking=1\neye_hz=60\nmouth_hz=45\nnpu_profile=balanced\0\n";
+    check(parse_settings(std::string(kValidNoNul, sizeof(kValidNoNul) - 1), s, error),
+          "identical valid input without NUL passes");
+    check(!parse_settings(std::string(kWithEmbeddedNul, sizeof(kWithEmbeddedNul) - 1), s, error),
           "reject embedded NUL in settings");
 
     std::printf("%u runtime settings checks passed\n", checks);

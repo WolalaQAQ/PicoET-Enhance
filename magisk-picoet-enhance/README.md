@@ -35,15 +35,19 @@ Technical reference for the installed Magisk module at `/data/adb/modules/picoet
 
 ### Transient Android Properties (Published by `picoet.sh`)
 
-- `picoet.enhance.mode` (`off` | `dual`) and `picoet.enhance.gate` (`off` | `on`): Read by `PicoFacialBridge` (`0.5.0+`) to detect enhanced mode and advertise `EPI1`/`X` v2 to `UnifiedPicoModule` (`0.4.0+`). Properties are cleared whenever the service restarts or exits.
+- `picoet.enhance.state` (`mode=<off|dual> gate=<off|on> eye=<on|off> mouth=<on|off>`): Single atomic snapshot property read first by newer `PicoFacialBridge` builds so mode, gate, and channel availability never tear across transitions.
+- `picoet.enhance.mode` (`off` | `dual`) and `picoet.enhance.gate` (`off` | `on`): Legacy properties kept for `PicoFacialBridge` (`0.5.0+`) to detect enhanced mode and advertise `EPI1`/`X` v2 to `UnifiedPicoModule` (`0.4.0+`). Properties are cleared whenever the service restarts or exits.
+- `picoet.enhance.eye` (`on` | `off`) and `picoet.enhance.mouth` (`on` | `off`): Legacy per-channel availability properties published alongside `mode`/`gate` and reset to `on` when enhanced mode is off or the service exits.
 
 ### Persistent & Runtime Paths
 
 | Path | Purpose |
 | --- | --- |
 | `/data/local/tmp/picoet-mode`, `/data/local/tmp/picoet-gate` | Saved mode (`dual`/`off`) and gate (`on`/`off`), written atomically with `u:object_r:shell_data_file:s0` |
-| `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz` | Optional startup-only rate overrides (positive integers `1..90`; defaults `90/90`, mouth clamped to eye; survive upgrades) |
+| `/data/local/tmp/picoet-eye-hz`, `/data/local/tmp/picoet-mouth-hz` | Optional startup-only rate overrides (positive integers `1..90`; defaults `90/90`, independently scheduled; survive upgrades) |
 | `/data/local/tmp/picoet-independent-eyes` | Optional startup-only independent per-eye expressions flag (`1`/`0` or `on`/`off`; default `1`; survives upgrades) |
+| `/data/local/tmp/picoet-eye-tracking` | Optional startup-only eye expression inference flag (`1`/`0` or `on`/`off`; default `1`; `0` skips eye expression inference with `effective_eye_hz=0` while keeping gaze/pupil tracking intact; survives upgrades) |
+| `/data/local/tmp/picoet-mouth-tracking` | Optional startup-only mouth expression inference flag (`1`/`0` or `on`/`off`; default `1`; `0` skips mouth inference completely with `effective_mouth_hz=0`; survives upgrades) |
 | `/data/local/tmp/picoet-npu-profile` | Optional startup-only SNPE NPU performance profile (`0..8` or name; default `low_balanced`/`8`, stock `low_power_saver`/`6`; survives upgrades) |
 | `/data/local/tmp/picoet-postprocessing.conf` | Saved 44-parameter post-processing config (`version=1`, `key=value`, max 16 KiB; read once at payload startup; survives upgrades) |
 | `/data/local/tmp/picoet-hook.log` | Payload runtime log |
@@ -81,7 +85,7 @@ sh "$MOD/picoet.sh" apply-module      # validate stdin module draft, save params
 All control actions (`picoet.sh` and `picoet-camera`) serialize on `/data/adb/picoet-enhance/control.lock`.
 
 1. **Readiness gate**: `service.sh` waits for `sys.boot_completed=1`. Before any `ptrace` attach, `picoet.sh` verifies `init.svc.pxreyetrackingservice=running` and a bounded `dumpsys -t 1 pxreyetrackingservice` response containing all three stock algorithm lines (`ET`, `FT`, `IPD`) for the exact `pid:starttime` instance.
-2. **Runtime verification**: An executable mapping of `libpicoet_hook.so` is never treated as ready on its own. The payload atomically publishes a schema-4 report matching the live `pid:starttime` with `phase=ready` (and `picoet.sh` remains backward-compatible with schema-2 and schema-3 reports). Wait for `phase=ready applied_mode=dual` before starting tracking clients. Engines already initialized prior to injection are kept running and warm up enhancement state without forcing an engine rebuild.
+2. **Runtime verification**: An executable mapping of `libpicoet_hook.so` is never treated as ready on its own. The payload atomically publishes a schema-5 report matching the live `pid:starttime` with `phase=ready` (and `picoet.sh` remains backward-compatible with schema-2, schema-3, and schema-4 reports). Wait for `phase=ready applied_mode=dual` before starting tracking clients. Engines already initialized prior to injection are kept running and warm up enhancement state without forcing an engine rebuild.
 3. **Injector exit codes & recovery rules**:
    - `0` — Attached and `dlopen` succeeded (readiness still confirmed via payload state file).
    - `2` — Safe/known failure; blocks further automatic injection until an explicit mode command or reboot.

@@ -17,6 +17,8 @@ constexpr uint32_t kDefaultNpuProfile = 8; // SNPE LOW_BALANCED
 constexpr uint32_t kStockNpuProfile = 6;   // SNPE LOW_POWER_SAVER
 constexpr bool kDefaultPupilGate = true;
 constexpr bool kDefaultIndependentEyes = true;
+constexpr bool kDefaultEyeTracking = true;
+constexpr bool kDefaultMouthTracking = true;
 constexpr size_t kMaxSettingsBytes = 4096;
 constexpr size_t kMaxSmallFileBytes = 64;
 
@@ -147,6 +149,8 @@ struct Settings {
     std::string mode = "dual";
     bool pupil_gate = kDefaultPupilGate;
     bool independent_eyes = kDefaultIndependentEyes;
+    bool eye_tracking = kDefaultEyeTracking;
+    bool mouth_tracking = kDefaultMouthTracking;
     uint32_t eye_hz = kDefaultEyeHz;
     uint32_t mouth_hz = kDefaultMouthHz;
     uint32_t npu_profile = kDefaultNpuProfile;
@@ -158,6 +162,8 @@ inline std::string format_settings(const Settings& s) {
         << "mode=" << s.mode << "\n"
         << "pupil_gate=" << (s.pupil_gate ? 1 : 0) << "\n"
         << "independent_eyes=" << (s.independent_eyes ? 1 : 0) << "\n"
+        << "eye_tracking=" << (s.eye_tracking ? 1 : 0) << "\n"
+        << "mouth_tracking=" << (s.mouth_tracking ? 1 : 0) << "\n"
         << "eye_hz=" << s.eye_hz << "\n"
         << "mouth_hz=" << s.mouth_hz << "\n"
         << "npu_profile=" << npu_profile_name(s.npu_profile) << "\n";
@@ -215,6 +221,16 @@ inline bool parse_settings(const std::string& text, Settings& out, std::string& 
                 error = "independent_eyes must be 0 or 1";
                 return false;
             }
+        } else if (key == "eye_tracking") {
+            if (!parse_bool_token(value, parsed.eye_tracking)) {
+                error = "eye_tracking must be 0 or 1";
+                return false;
+            }
+        } else if (key == "mouth_tracking") {
+            if (!parse_bool_token(value, parsed.mouth_tracking)) {
+                error = "mouth_tracking must be 0 or 1";
+                return false;
+            }
         } else if (key == "eye_hz") {
             if (!parse_strict_hz(value, parsed.eye_hz)) {
                 error = "eye_hz must be an integer between 1 and 90";
@@ -235,15 +251,11 @@ inline bool parse_settings(const std::string& text, Settings& out, std::string& 
             return false;
         }
     }
-    for (const char* required : {"version", "mode", "pupil_gate", "independent_eyes", "eye_hz", "mouth_hz", "npu_profile"}) {
+    for (const char* required : {"version", "mode", "pupil_gate", "independent_eyes", "eye_tracking", "mouth_tracking", "eye_hz", "mouth_hz", "npu_profile"}) {
         if (seen.find(required) == seen.end()) {
             error = std::string("missing required key: ") + required;
             return false;
         }
-    }
-    if (parsed.mouth_hz > parsed.eye_hz) {
-        error = "mouth_hz cannot exceed eye_hz";
-        return false;
     }
     if (!valid_npu_profile(parsed.npu_profile)) {
         error = "invalid npu_profile";

@@ -38,6 +38,8 @@ constexpr const char kGateSym[] = "_ZN3PXR7EyeUtil13isBusinessDevEv";
 constexpr const char kEyeModeFile[] = "/data/local/tmp/picoet-mode";
 constexpr const char kGateFile[] = "/data/local/tmp/picoet-gate";
 constexpr const char kIndependentEyesFile[] = "/data/local/tmp/picoet-independent-eyes";
+constexpr const char kEyeTrackingFile[] = "/data/local/tmp/picoet-eye-tracking";
+constexpr const char kMouthTrackingFile[] = "/data/local/tmp/picoet-mouth-tracking";
 constexpr const char kEyeHzFile[] = "/data/local/tmp/picoet-eye-hz";
 constexpr const char kMouthHzFile[] = "/data/local/tmp/picoet-mouth-hz";
 constexpr const char kNpuProfileFile[] = "/data/local/tmp/picoet-npu-profile";
@@ -49,7 +51,7 @@ constexpr size_t kOffPipeline = 0x605ac, kOffNormalExit = 0x62c6c, kOffCatchExit
 constexpr size_t kOffMerge = 0x62f90, kOffDestroy = 0x6016c, kOffExport = 0x60754;
 constexpr const char kExpressionVersion[] = "expression-dual-rate-source-dt-effective-time-r4-feature-cfg";
 unsigned long long g_start_ticks;
-int g_enhanced_mode = 0, g_gate_requested = 1, g_independent_eyes = 1;
+int g_enhanced_mode = 0, g_gate_requested = 1, g_independent_eyes = 1, g_eye_tracking = 1, g_mouth_tracking = 1;
 expression_high_rate::RateConfig g_rates;
 uint32_t g_npu_profile = picoet_runtime::kDefaultNpuProfile;
 uintptr_t g_expr_plugin;
@@ -135,10 +137,11 @@ int publish_runtime(const char* phase)
     char name[64], record[160];
     const char* mode = __atomic_load_n(&picoet_dual_installed, __ATOMIC_RELAXED) ? "dual" : "off";
     snprintf(name, sizeof(name), "%ld.state", (long)getpid());
-    int len = snprintf(record, sizeof(record), "4 %ld %llu %s %s %s %u %u %u %u\n",
+    int len = snprintf(record, sizeof(record), "5 %ld %llu %s %s %s %u %u %u %u %u %u\n",
                        (long)getpid(), g_start_ticks, phase, mode,
                        picoet_gate_installed ? "on" : "off", g_rates.eye_hz, g_rates.mouth_hz,
-                       g_npu_profile, g_independent_eyes ? 1u : 0u);
+                       g_npu_profile, g_independent_eyes ? 1u : 0u,
+                       g_eye_tracking ? 1u : 0u, g_mouth_tracking ? 1u : 0u);
     if (!g_start_ticks || len <= 0 || (size_t)len >= sizeof(record)) return -1;
     return publish_record(name, record, static_cast<size_t>(len));
 }
@@ -696,9 +699,10 @@ int install_plugin(uintptr_t base)
     if (installed) {
         snpe_hooks_ready.store(true, std::memory_order_release);
         g_expr_ready.store(true, std::memory_order_release);
-        log_fmt("install complete; independent_eyes=%u pupil_gate=%u eye_hz=%u mouth_hz=%u; source-dt; "
+        log_fmt("install complete; independent_eyes=%u eye_tracking=%u mouth_tracking=%u pupil_gate=%u eye_hz=%u mouth_hz=%u; source-dt; "
                 "effective observation time; EPI1 v2; scoped FaceTrackor profile=%u (%s)",
-                unsigned(g_independent_eyes != 0), unsigned(picoet_gate_installed != 0),
+                unsigned(g_independent_eyes != 0), unsigned(g_eye_tracking != 0),
+                unsigned(g_mouth_tracking != 0), unsigned(picoet_gate_installed != 0),
                 g_rates.eye_hz, g_rates.mouth_hz, g_npu_profile,
                 picoet_runtime::npu_profile_name(g_npu_profile));
         return 0;
@@ -871,15 +875,20 @@ __attribute__((constructor)) void picoet_init()
     g_enhanced_mode = read_enhanced_mode();
     g_gate_requested = read_bool_setting(kGateFile, "pupil-gate", 1);
     g_independent_eyes = read_bool_setting(kIndependentEyesFile, "independent-eyes", 1);
+    g_eye_tracking = read_bool_setting(kEyeTrackingFile, "eye-tracking", 1);
+    g_mouth_tracking = read_bool_setting(kMouthTrackingFile, "mouth-tracking", 1);
     expression_independent::configure_independent_eyes(g_independent_eyes != 0);
     const uint32_t eye_hz = read_frequency(kEyeHzFile, 90);
     const uint32_t mouth_hz = read_frequency(kMouthHzFile, 90);
-    g_rates = expression_high_rate::configure_rates(eye_hz, mouth_hz);
+    g_rates = expression_high_rate::configure_rates(eye_hz, mouth_hz,
+                                                    g_eye_tracking != 0, g_mouth_tracking != 0);
     g_npu_profile = read_npu_profile();
-    log_fmt("startup: pupil_gate=%d independent_eyes=%d requested_eye_hz=%u requested_mouth_hz=%u "
-            "effective_eye_hz=%u effective_mouth_hz=%u mouth_clamped=%u npu_profile=%u (%s)",
-            g_gate_requested, g_independent_eyes, g_rates.requested_eye_hz, g_rates.requested_mouth_hz,
-            g_rates.eye_hz, g_rates.mouth_hz, unsigned(g_rates.mouth_hz != mouth_hz),
+    log_fmt("startup: pupil_gate=%d independent_eyes=%d eye_tracking=%d mouth_tracking=%d "
+            "requested_eye_hz=%u requested_mouth_hz=%u effective_eye_hz=%u effective_mouth_hz=%u "
+            "npu_profile=%u (%s)",
+            g_gate_requested, g_independent_eyes, g_eye_tracking, g_mouth_tracking,
+            g_rates.requested_eye_hz, g_rates.requested_mouth_hz,
+            g_rates.eye_hz, g_rates.mouth_hz,
             g_npu_profile, picoet_runtime::npu_profile_name(g_npu_profile));
     if (publish_runtime("initializing") != 0) {
         append_log("runtime state unavailable; refusing all hooks (prepare picoet-runtime directory)");
