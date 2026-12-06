@@ -365,6 +365,15 @@ pub fn discover_sources_cancellable(
     explicit_targets: Option<Vec<(String, u16)>>,
     stop_flag: Option<&AtomicBool>,
 ) -> DiscoveryResult {
+    discover_sources_inner(timeout, explicit_targets, &[DEFAULT_PORT], stop_flag)
+}
+
+fn discover_sources_inner(
+    timeout: Duration,
+    explicit_targets: Option<Vec<(String, u16)>>,
+    broadcast_ports: &[u16],
+    stop_flag: Option<&AtomicBool>,
+) -> DiscoveryResult {
     if stop_flag.is_some_and(|s| s.load(Ordering::Acquire)) {
         return DiscoveryResult { devices: Vec::new() };
     }
@@ -402,12 +411,20 @@ pub fn discover_sources_cancellable(
         let mut iface_targets: Vec<SocketAddr> = match &explicit_target_addrs {
             Some(list) => list.clone(),
             None => {
-                let mut t = Vec::with_capacity(3);
-                if let Some(bcast) = directed_bcast {
-                    t.push(SocketAddr::V4(SocketAddrV4::new(bcast, DEFAULT_PORT)));
+                let mut ports: Vec<u16> = broadcast_ports.iter().copied().filter(|&p| p > 0).collect();
+                if ports.is_empty() {
+                    ports.push(DEFAULT_PORT);
                 }
-                t.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT)));
-                t.push(SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DEFAULT_PORT)));
+                ports.sort_unstable();
+                ports.dedup();
+                let mut t = Vec::with_capacity(ports.len() * 3);
+                for port in ports {
+                    if let Some(bcast) = directed_bcast {
+                        t.push(SocketAddr::V4(SocketAddrV4::new(bcast, port)));
+                    }
+                    t.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)));
+                    t.push(SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, port)));
+                }
                 t
             }
         };
@@ -675,6 +692,21 @@ pub fn discover_cameras_cancellable(
     }
 }
 
+pub fn discover_cameras_on_ports_cancellable(
+    timeout: Duration,
+    broadcast_ports: &[u16],
+    stop_flag: Option<&AtomicBool>,
+) -> DiscoveryResult {
+    let all = discover_sources_inner(timeout, None, broadcast_ports, stop_flag);
+    DiscoveryResult {
+        devices: all
+            .devices
+            .into_iter()
+            .filter(|d| d.streams.is_some())
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +904,39 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "discover_sources stalled for {elapsed:?} under continuous UDP traffic"
+        );
+    }
+
+    #[test]
+    fn discover_cameras_on_ports_probes_custom_non_default_port() {
+        use std::thread;
+
+        let listener = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let custom_port = listener.local_addr().unwrap().port();
+        assert_ne!(custom_port, DEFAULT_PORT);
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_bg = std::sync::Arc::clone(&seen);
+        let waiter = thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            if let Ok((n, _)) = listener.recv_from(&mut buf) {
+                if &buf[..n] == DISCOVER_MSG || &buf[..n] == CAMERA_DISCOVER_MSG {
+                    seen_bg.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let _ = discover_cameras_on_ports_cancellable(
+            Duration::from_millis(200),
+            &[DEFAULT_PORT, custom_port],
+            None,
+        );
+        let _ = waiter.join();
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "discover_cameras_on_ports_cancellable must broadcast to non-default port {custom_port}"
         );
     }
 }

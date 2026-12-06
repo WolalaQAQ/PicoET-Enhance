@@ -1,0 +1,26 @@
+{
+  "name": "Pico Mouth50 Lite v2 (ConvNeXt-Femto · 22 MB FP32)",
+  "model_id": "d65b147d-411c-4942-a449-66fa01a5e0fd",
+  "license": "DINOv3 License",
+  "base_url": "https://huggingface.co/Wolala/picoet-mouth-models/resolve/mouth50-lite-v2",
+  "fallback_urls": [
+    "https://hf-mirror.com/Wolala/picoet-mouth-models/resolve/mouth50-lite-v2"
+  ],
+  "files": [
+    {
+      "name": "LICENSE-DINOV3.md",
+      "bytes": 7503,
+      "sha256": "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e"
+    },
+    {
+      "name": "pico_mouth50_lite_v2.json",
+      "bytes": 118218,
+      "sha256": "a7237fac46fc5ca6e1e1a75ff011224a00e551bc919b7fcaa148c7461c987882"
+    },
+    {
+      "name": "pico_mouth50_lite_v2.onnx",
+      "bytes": 23113303,
+      "sha256": "9e357658935f57f3c3573abba783db047db155984d892e1b387a4de1287ac8a0"
+    }
+  ]
+}

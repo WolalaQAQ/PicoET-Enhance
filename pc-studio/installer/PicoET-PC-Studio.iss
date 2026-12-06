@@ -42,6 +42,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\pc-studio"
+Type: files; Name: "{app}\onnxruntime.dll"
+Type: files; Name: "{app}\onnxruntime_providers_*.dll"
+Type: files; Name: "{app}\DirectML.dll"
+Type: files; Name: "{app}\ONNXRUNTIME-LICENSE.txt"
+Type: files; Name: "{app}\ONNXRUNTIME-THIRD-PARTY-NOTICES.txt"
+Type: files; Name: "{app}\DIRECTML-LICENSE.txt"
+Type: files; Name: "{app}\DIRECTML-THIRD-PARTY-NOTICES.txt"
 
 [Files]
 Source: "{#BundleDir}\PicoET-PC-Studio.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -59,6 +66,8 @@ const
   WV2KeyWow64 = 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WV2KeyNative = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WV2KeyUser = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  VCRedistKeyX64 = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
+  VCRedistKeyWow64 = 'SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
 
 function HasValidWebView2Version(const RootKey: Integer; const SubKey: String): Boolean;
 var
@@ -75,6 +84,22 @@ begin
             HasValidWebView2Version(HKCU, WV2KeyUser);
 end;
 
+function HasVCRedistKey(const SubKey: String): Boolean;
+var
+  Installed, Major, Minor: Cardinal;
+begin
+  // Bundled ONNX Runtime 1.24.4 is built with MSVC toolset 14.44 (VS 2022 17.14).
+  Result := RegQueryDWordValue(HKLM, SubKey, 'Installed', Installed) and (Installed = 1) and
+            RegQueryDWordValue(HKLM, SubKey, 'Major', Major) and
+            RegQueryDWordValue(HKLM, SubKey, 'Minor', Minor) and
+            ((Major > 14) or ((Major = 14) and (Minor >= 44)));
+end;
+
+function IsVCRedistX64Installed(): Boolean;
+begin
+  Result := HasVCRedistKey(VCRedistKeyX64) or HasVCRedistKey(VCRedistKeyWow64);
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;
@@ -86,6 +111,21 @@ begin
       'Microsoft Edge WebView2 Runtime was not detected on this PC.' + #13#10 + #13#10 +
       'PicoET PC Studio requires the Evergreen Microsoft Edge WebView2 Runtime to run.' + #13#10 +
       'Download it from: https://developer.microsoft.com/en-us/microsoft-edge/webview2/' + #13#10 + #13#10 +
+      'Continue installing PicoET PC Studio anyway?',
+      mbConfirmation, MB_YESNO) = IDNO then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+  if not IsVCRedistX64Installed() then
+  begin
+    if WizardSilent() then
+      Log('Prerequisite warning: Microsoft Visual C++ 2015-2022 Redistributable (x64, 14.44+) was not detected.')
+    else if MsgBox(
+      'Microsoft Visual C++ 2015-2022 Redistributable (x64, version 14.44 or newer) was not detected on this PC.' + #13#10 + #13#10 +
+      'The bundled ONNX Runtime 1.24.4 requires an up-to-date Microsoft Visual C++ x64 runtime to load mouth-tracking models.' + #13#10 +
+      'Download it from: https://aka.ms/vs/17/release/vc_redist.x64.exe' + #13#10 + #13#10 +
       'Continue installing PicoET PC Studio anyway?',
       mbConfirmation, MB_YESNO) = IDNO then
     begin

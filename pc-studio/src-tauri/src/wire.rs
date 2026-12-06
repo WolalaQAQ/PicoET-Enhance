@@ -10,6 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const HEADER_SIZE: usize = 128;
+pub const RESULT_BYTES: usize = 64;
+pub const EXTENDED_RESULT_BYTES: usize = 80;
+pub const FACE_RESULT_BYTES: usize = 256;
 pub const JPEG: u32 = 1;
 pub const RAW: u32 = 2;
 pub const END: u32 = 4;
@@ -1000,6 +1003,222 @@ fn select_best_clock_sample(samples: &[ClockSample]) -> Option<&ClockSample> {
         .or_else(|| samples.iter().min_by_key(|s| s.rtt_ns.abs()))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TongueResultPacket {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub size: u16,
+    pub session_id: u64,
+    pub source_seq: u64,
+    pub mouth_sensor_ns: u64,
+    pub emitted_ns: u64,
+    pub left: f32,
+    pub right: f32,
+    pub out: f32,
+    pub source_age_ms: f32,
+    pub state: u32,
+    pub reserved: u32,
+    pub up: Option<f32>,
+    pub down: Option<f32>,
+    pub roll: Option<f32>,
+    pub extended_reserved: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceResultPacket {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub size: u16,
+    pub session_id: u64,
+    pub source_seq: u64,
+    pub mouth_sensor_ns: u64,
+    pub emitted_ns: u64,
+    pub valid_mask: u64,
+    pub source_age_ms: f32,
+    pub state: u32,
+    pub values: [f32; 50],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn result_packet(
+    header: &FrameHeader,
+    output_session_id: u64,
+    state: u32,
+    left: f32,
+    right: f32,
+    out: f32,
+    source_age_ms: f32,
+    extended: bool,
+    up: f32,
+    down: f32,
+    roll: f32,
+) -> Vec<u8> {
+    let emitted_ns = (monotonic_ns().max(1)) as u64;
+    let capacity = if extended {
+        EXTENDED_RESULT_BYTES
+    } else {
+        RESULT_BYTES
+    };
+    let mut buf = Vec::with_capacity(capacity);
+    if extended {
+        buf.extend_from_slice(b"TJR2");
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&(EXTENDED_RESULT_BYTES as u16).to_le_bytes());
+    } else {
+        buf.extend_from_slice(b"TJR1");
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(RESULT_BYTES as u16).to_le_bytes());
+    }
+    buf.extend_from_slice(&output_session_id.to_le_bytes());
+    buf.extend_from_slice(&header.source_seq.to_le_bytes());
+    buf.extend_from_slice(&header.mouth_sensor_ns.to_le_bytes());
+    buf.extend_from_slice(&emitted_ns.to_le_bytes());
+    buf.extend_from_slice(&left.to_le_bytes());
+    buf.extend_from_slice(&right.to_le_bytes());
+    buf.extend_from_slice(&out.to_le_bytes());
+    buf.extend_from_slice(&source_age_ms.to_le_bytes());
+    buf.extend_from_slice(&state.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    if extended {
+        buf.extend_from_slice(&up.to_le_bytes());
+        buf.extend_from_slice(&down.to_le_bytes());
+        buf.extend_from_slice(&roll.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    buf
+}
+
+pub fn unpack_result_packet(data: &[u8]) -> Result<TongueResultPacket, String> {
+    if data.len() != RESULT_BYTES && data.len() != EXTENDED_RESULT_BYTES {
+        return Err(format!(
+            "Unsupported TJR packet length: {} (expected 64 or 80)",
+            data.len()
+        ));
+    }
+    let magic: [u8; 4] = data[0..4].try_into().unwrap();
+    let version = u16::from_le_bytes([data[4], data[5]]);
+    let size = u16::from_le_bytes([data[6], data[7]]);
+    let extended = match (&magic, version, size, data.len()) {
+        (b"TJR1", 1, 64, RESULT_BYTES) => false,
+        (b"TJR2", 2, 80, EXTENDED_RESULT_BYTES) => true,
+        _ => return Err("Unsupported TJR1/TJR2 result packet header".to_string()),
+    };
+    let u64_at = |off: usize| -> u64 { u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) };
+    let f32_at = |off: usize| -> f32 { f32::from_le_bytes(data[off..off + 4].try_into().unwrap()) };
+    let u32_at = |off: usize| -> u32 { u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) };
+
+    Ok(TongueResultPacket {
+        magic,
+        version,
+        size,
+        session_id: u64_at(8),
+        source_seq: u64_at(16),
+        mouth_sensor_ns: u64_at(24),
+        emitted_ns: u64_at(32),
+        left: f32_at(40),
+        right: f32_at(44),
+        out: f32_at(48),
+        source_age_ms: f32_at(52),
+        state: u32_at(56),
+        reserved: u32_at(60),
+        up: if extended { Some(f32_at(64)) } else { None },
+        down: if extended { Some(f32_at(68)) } else { None },
+        roll: if extended { Some(f32_at(72)) } else { None },
+        extended_reserved: if extended { Some(u32_at(76)) } else { None },
+    })
+}
+
+/// MFR1 whole-mouth controls (256 bytes, `<4sHHQQQQQfI50f`); absent bits are unknown,
+/// not measured zeros.
+pub fn face_result_packet(
+    header: &FrameHeader,
+    output_session_id: u64,
+    values: &[f32; 50],
+    valid_mask: u64,
+    source_age_ms: f32,
+    state: u32,
+) -> Result<[u8; FACE_RESULT_BYTES], String> {
+    if (valid_mask & !crate::face_schema::ALL_VALID) != 0 {
+        return Err("MFR1 valid mask must fit 50 channels".to_string());
+    }
+    if state != 0 && state != 1 {
+        return Err("MFR1 state must be fresh or invalid".to_string());
+    }
+    if !source_age_ms.is_finite() || source_age_ms < 0.0 {
+        return Err("MFR1 source age must be finite and nonnegative".to_string());
+    }
+    let (final_state, final_mask) = if state == 1 || valid_mask == 0 {
+        (1u32, 0u64)
+    } else {
+        (state, valid_mask)
+    };
+
+    let mut controls = [0.0f32; 50];
+    for (index, &value) in values.iter().enumerate() {
+        if (final_mask & (1u64 << index)) != 0 {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err("MFR1 supported controls must be finite and in [0,1]".to_string());
+            }
+            controls[index] = value;
+        }
+    }
+
+    let emitted_ns = (monotonic_ns().max(1)) as u64;
+    let mut out = [0u8; FACE_RESULT_BYTES];
+    out[0..4].copy_from_slice(b"MFR1");
+    out[4..6].copy_from_slice(&1u16.to_le_bytes());
+    out[6..8].copy_from_slice(&(FACE_RESULT_BYTES as u16).to_le_bytes());
+    out[8..16].copy_from_slice(&output_session_id.to_le_bytes());
+    out[16..24].copy_from_slice(&header.source_seq.to_le_bytes());
+    out[24..32].copy_from_slice(&header.mouth_sensor_ns.to_le_bytes());
+    out[32..40].copy_from_slice(&emitted_ns.to_le_bytes());
+    out[40..48].copy_from_slice(&final_mask.to_le_bytes());
+    out[48..52].copy_from_slice(&source_age_ms.to_le_bytes());
+    out[52..56].copy_from_slice(&final_state.to_le_bytes());
+    for (index, value) in controls.iter().enumerate() {
+        let off = 56 + index * 4;
+        out[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+pub fn unpack_face_result_packet(data: &[u8]) -> Result<FaceResultPacket, String> {
+    if data.len() != FACE_RESULT_BYTES {
+        return Err(format!(
+            "Unsupported MFR1 packet length: {} (expected 256)",
+            data.len()
+        ));
+    }
+    let magic: [u8; 4] = data[0..4].try_into().unwrap();
+    let version = u16::from_le_bytes([data[4], data[5]]);
+    let size = u16::from_le_bytes([data[6], data[7]]);
+    if &magic != b"MFR1" || version != 1 || size != FACE_RESULT_BYTES as u16 {
+        return Err("Unsupported MFR1 result packet header".to_string());
+    }
+    let u64_at = |off: usize| -> u64 { u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) };
+    let f32_at = |off: usize| -> f32 { f32::from_le_bytes(data[off..off + 4].try_into().unwrap()) };
+    let u32_at = |off: usize| -> u32 { u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) };
+
+    let mut values = [0.0f32; 50];
+    for (index, slot) in values.iter_mut().enumerate() {
+        *slot = f32_at(56 + index * 4);
+    }
+
+    Ok(FaceResultPacket {
+        magic,
+        version,
+        size,
+        session_id: u64_at(8),
+        source_seq: u64_at(16),
+        mouth_sensor_ns: u64_at(24),
+        emitted_ns: u64_at(32),
+        valid_mask: u64_at(40),
+        source_age_ms: f32_at(48),
+        state: u32_at(52),
+        values,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,48 +1375,39 @@ mod tests {
             h
         };
 
-        // 500 -> 1 @ +88 ms -> 2 @ +99 ms: first frame quarantined, second confirms restart.
         assert_eq!(order.accept(&make(500, 5_000_000_000)), (true, AcceptOutcome::NewSession, 0));
         assert_eq!(order.accept(&make(1, 5_088_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(2, 5_099_000_000)), (true, AcceptOutcome::NewSource, 0));
         assert_eq!(order.accept(&make(3, 5_110_000_000)), (true, AcceptOutcome::NewSource, 0));
 
-        // Client missed early frames after reopen (50000 -> 45 @ +600 ms -> 60 @ +750 ms).
         assert_eq!(order.accept(&make(50_000, 6_000_000_000)), (true, AcceptOutcome::NewSource, 49_996));
         assert_eq!(order.accept(&make(45, 6_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(60, 6_750_000_000)), (true, AcceptOutcome::NewSource, 0));
 
-        // High-number small regression or long-gap duplicate is never treated as a restart.
         assert_eq!(order.accept(&make(50_000, 7_000_000_000)), (true, AcceptOutcome::NewSource, 49_939));
         assert_eq!(order.accept(&make(49_999, 7_150_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(50_000, 7_161_000_000)), (false, AcceptOutcome::Duplicate, 0));
 
-        // Low anomaly followed by implausible jump (50000 -> 1 -> 49999 -> 50000) must be rejected.
         assert_eq!(order.accept(&make(1, 7_200_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(49_999, 7_211_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(50_000, 7_222_000_000)), (false, AcceptOutcome::Duplicate, 0));
 
-        // Single stray low frame (even with bogus future timestamp) does not poison normal resumption.
         assert_eq!(order.accept(&make(100, 9_999_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(50_001, 7_361_000_000)), (true, AcceptOutcome::NewSource, 0));
 
-        // Non-ascending low frames stay rejected and clear pending restart.
         assert_eq!(order.accept(&make(100, 8_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(99, 8_611_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(101, 8_622_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
 
-        // Sub-frame-period regression (< 5 ms) and zero source_seq are rejected outright.
         assert_eq!(order.accept(&make(1, 8_623_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(order.accept(&make(0, 9_000_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
 
-        // Missed > 50% of old cursor after reopen (100 -> 54 @ +600 ms -> 55 @ +611 ms) still recovers.
         let mut mid = SourceOrder::new();
         assert_eq!(mid.accept(&make(100, 1_000_000_000)), (true, AcceptOutcome::NewSession, 0));
         assert_eq!(mid.accept(&make(54, 1_600_000_000)), (false, AcceptOutcome::OutOfOrder, 0));
         assert_eq!(mid.accept(&make(55, 1_611_000_000)), (true, AcceptOutcome::NewSource, 0));
         assert_eq!(mid.accept(&make(56, 1_622_000_000)), (true, AcceptOutcome::NewSource, 0));
 
-        // 1 -> 1 @ +200 ms -> 2 @ +211 ms reopen on low cursor.
         let mut low = SourceOrder::new();
         assert_eq!(low.accept(&make(1, 1_000_000_000)), (true, AcceptOutcome::NewSession, 0));
         assert_eq!(low.accept(&make(1, 1_200_000_000)), (false, AcceptOutcome::Duplicate, 0));
@@ -1381,5 +1591,178 @@ mod tests {
         assert!(t1.elapsed() < Duration::from_millis(800));
         drop(stream2);
         let _ = srv2.join();
+    }
+
+    fn face_wire_source() -> FrameHeader {
+        FrameHeader {
+            payload_bytes: 123,
+            flags: JPEG,
+            session_id: 17,
+            source_seq: 81,
+            sensor_ns: 1000,
+            vendor_ns: 1001,
+            copy_mono_ns: 1002,
+            encode_begin_ns: 1003,
+            encode_end_ns: 1004,
+            emit_mono_ns: 1005,
+            eye0_sensor_ns: 1000,
+            eye1_sensor_ns: 1000,
+            mouth_sensor_ns: 1000,
+            raw_identity: 81,
+            width: 400,
+            height: 400,
+            raw_crc32: 0,
+            quality: 95,
+        }
+    }
+
+    #[test]
+    fn result_packet_packs_tjr1_and_tjr2_exact_layouts() {
+        let src = face_wire_source();
+        let pkt1 = result_packet(&src, 999, 1, 0.25, 0.5, 0.75, 4.5, false, 0.0, 0.0, 0.0);
+        assert_eq!(pkt1.len(), RESULT_BYTES);
+        let u1 = unpack_result_packet(&pkt1).unwrap();
+        assert_eq!(&u1.magic, b"TJR1");
+        assert_eq!(u1.version, 1);
+        assert_eq!(u1.size, 64);
+        assert_eq!(u1.session_id, 999);
+        assert_eq!(u1.source_seq, 81);
+        assert_eq!(u1.mouth_sensor_ns, 1000);
+        assert!(u1.emitted_ns > 0);
+        assert_eq!(u1.left, 0.25);
+        assert_eq!(u1.right, 0.5);
+        assert_eq!(u1.out, 0.75);
+        assert_eq!(u1.source_age_ms, 4.5);
+        assert_eq!(u1.state, 1);
+        assert_eq!(u1.reserved, 0);
+        assert_eq!(u1.up, None);
+
+        let pkt2 = result_packet(&src, 1001, 2, 0.1, 0.2, 0.3, 1.25, true, 0.4, 0.5, 0.6);
+        assert_eq!(pkt2.len(), EXTENDED_RESULT_BYTES);
+        let u2 = unpack_result_packet(&pkt2).unwrap();
+        assert_eq!(&u2.magic, b"TJR2");
+        assert_eq!(u2.version, 2);
+        assert_eq!(u2.size, 80);
+        assert_eq!(u2.session_id, 1001);
+        assert_eq!(u2.source_seq, 81);
+        assert_eq!(u2.mouth_sensor_ns, 1000);
+        assert!(u2.emitted_ns > 0);
+        assert_eq!(u2.state, 2);
+        assert_eq!(u2.reserved, 0);
+        assert_eq!(u2.up, Some(0.4));
+        assert_eq!(u2.down, Some(0.5));
+        assert_eq!(u2.roll, Some(0.6));
+        assert_eq!(u2.extended_reserved, Some(0));
+
+        assert!(unpack_result_packet(&pkt1[..63]).is_err());
+        let mut bad_magic = pkt1.clone();
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        assert!(unpack_result_packet(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn face_contract_names_and_order() {
+        use crate::face_schema::{CHANNELS, STOCK_CHANNELS, STOCK_SLOTS};
+        assert_eq!(CHANNELS.len(), 50);
+        assert_eq!(&CHANNELS[..33], &STOCK_CHANNELS[..]);
+        let unique_slots: HashSet<usize> = STOCK_SLOTS.iter().copied().collect();
+        assert_eq!(unique_slots.len(), 33);
+        assert_eq!(
+            &CHANNELS[44..],
+            &[
+                "MouthUpperLeft",
+                "MouthUpperRight",
+                "MouthLowerLeft",
+                "MouthLowerRight",
+                "LipFunnelUpper",
+                "LipFunnelLower",
+            ]
+        );
+    }
+
+    #[test]
+    fn face_full_packet_preserves_source_and_continuous_controls() {
+        use crate::face_schema::ALL_VALID;
+        let src = face_wire_source();
+        let mut values = [0.0f32; 50];
+        for (i, slot) in values.iter_mut().enumerate() {
+            *slot = (i as f32) / 50.0;
+        }
+        let packet = face_result_packet(&src, src.session_id, &values, ALL_VALID, 3.25, 0).unwrap();
+        assert_eq!(packet.len(), FACE_RESULT_BYTES);
+        let parsed = unpack_face_result_packet(&packet).unwrap();
+        assert_eq!(&parsed.magic, b"MFR1");
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.size, 256);
+        assert_eq!(parsed.session_id, 17);
+        assert_eq!(parsed.source_seq, 81);
+        assert_eq!(parsed.mouth_sensor_ns, 1000);
+        assert!(parsed.emitted_ns > 0);
+        assert_eq!(parsed.valid_mask, ALL_VALID);
+        assert_eq!(parsed.source_age_ms, 3.25);
+        assert_eq!(parsed.state, 0);
+        for (actual, expected) in parsed.values.iter().zip(values.iter()) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn face_unknown_heads_have_no_valid_bit_or_wire_value() {
+        use crate::face_schema::channel_index;
+        let src = face_wire_source();
+        let tongue_out = channel_index("TongueOut").unwrap();
+        let mut values = [f32::NAN; 50];
+        values[tongue_out] = 0.1;
+        let mask = 1u64 << tongue_out;
+        let packet = face_result_packet(&src, src.session_id, &values, mask, 0.0, 0).unwrap();
+        let parsed = unpack_face_result_packet(&packet).unwrap();
+        assert_eq!(parsed.valid_mask, mask);
+        assert!((parsed.values[tongue_out] - 0.1).abs() < 1e-6);
+        assert_eq!(parsed.values.iter().filter(|&&v| v != 0.0).count(), 1);
+    }
+
+    #[test]
+    fn face_explicit_invalid_releases_all_owned_controls() {
+        use crate::face_schema::ALL_VALID;
+        let src = face_wire_source();
+        let packet =
+            face_result_packet(&src, src.session_id, &[f32::NAN; 50], ALL_VALID, 0.0, 1).unwrap();
+        let parsed = unpack_face_result_packet(&packet).unwrap();
+        assert_eq!(parsed.valid_mask, 0);
+        assert_eq!(parsed.state, 1);
+        assert_eq!(parsed.values, [0.0f32; 50]);
+    }
+
+    #[test]
+    fn face_no_trained_heads_means_invalid_not_neutral_measurement() {
+        let src = face_wire_source();
+        let packet = face_result_packet(&src, src.session_id, &[0.5f32; 50], 0, 0.0, 0).unwrap();
+        let parsed = unpack_face_result_packet(&packet).unwrap();
+        assert_eq!(parsed.valid_mask, 0);
+        assert_eq!(parsed.state, 1);
+        assert_eq!(parsed.values, [0.0f32; 50]);
+    }
+
+    #[test]
+    fn face_rejects_malformed_contract() {
+        let src = face_wire_source();
+        let cases: [([f32; 50], u64, f32, u32); 8] = [
+            ([0.0; 50], 1u64 << 50, 0.0, 0),
+            ([0.0; 50], u64::MAX, 0.0, 0),
+            ([2.0; 50], 1, 0.0, 0),
+            ([-0.1; 50], 1, 0.0, 0),
+            ([f32::NAN; 50], 1, 0.0, 0),
+            ([0.0; 50], 1, -1.0, 0),
+            ([0.0; 50], 1, f32::INFINITY, 0),
+            ([0.0; 50], 1, 0.0, 2),
+        ];
+        for (values, mask, age, state) in cases {
+            assert!(
+                face_result_packet(&src, src.session_id, &values, mask, age, state).is_err(),
+                "expected error for mask={mask:#x}, age={age}, state={state}"
+            );
+        }
+        assert!(unpack_face_result_packet(&[0u8; 255]).is_err());
+        assert!(unpack_face_result_packet(&[0u8; 256]).is_err());
     }
 }

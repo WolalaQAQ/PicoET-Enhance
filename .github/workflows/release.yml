@@ -34,7 +34,7 @@ jobs:
     name: Build Magisk module and PC Studio
     needs: test-native
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -92,8 +92,8 @@ jobs:
           $rustcVer = (rustc --version)
           Write-Host $rustcVer
           $m = [regex]::Match($rustcVer, 'rustc (\d+)\.(\d+)\.')
-          if (-not $m.Success -or ([int]$m.Groups[1].Value -lt 1) -or ([int]$m.Groups[1].Value -eq 1 -and [int]$m.Groups[2].Value -lt 90)) {
-            throw "Rust >= 1.90 is required (got: $rustcVer)"
+          if (-not $m.Success -or ([int]$m.Groups[1].Value -lt 1) -or ([int]$m.Groups[1].Value -eq 1 -and [int]$m.Groups[2].Value -lt 95)) {
+            throw "Rust >= 1.95 is required (got: $rustcVer)"
           }
           cargo --version
           node --version
@@ -160,6 +160,9 @@ jobs:
             if ($proc.ExitCode -ne 0) { throw "Inno Setup portable extract failed: $($proc.ExitCode)" }
             $sysIscc = Join-Path $innoDir 'ISCC.exe'
           }
+          # By default, package_release.py downloads, SHA-256 verifies, and bundles
+          # official Microsoft.ML.OnnxRuntime.DirectML (onnxruntime.dll + onnxruntime_providers_shared.dll)
+          # beside PicoET-PC-Studio.exe so DirectML GPU + CPU inference works out of the box.
           python -B -X utf8 pc-studio/package_release.py --version $env:MODULE_VERSION --output-dir $directory.FullName --iscc $sysIscc
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $directory.FullName -Force
           function Get-VersionNotes([string]$path, [string]$fallbackHeading) {

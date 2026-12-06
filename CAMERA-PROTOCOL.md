@@ -181,7 +181,7 @@ Both result side channels are **opt-in** under **LAN broadcast → Result sharin
 
 - Each side channel allows at most **1** concurrent subscriber. Duplicate or refused connections close immediately with EOF.
 - Disabling a result toggle closes the active result subscriber with EOF (no `END` frame) without interrupting camera image feeds or PicoFacialBridge.
-- PC Studio's camera preview and Cymple eye relay subscribe only to image streams and never open `LABELS` or `EYES`.
+- PC Studio's pure camera preview and Cymple eye relay subscribe only to image streams and never open `LABELS` or `EYES`; whole-mouth tracking (`TONGUE.md`) opens `LABELS` during live hybrid inference or when **Receive headset mouth results** is enabled during recording.
 - Reference Python decoders live in `camera-source/checks/protocol_client.py` (`read_capture_context`, `read_stock`, and `read_eye`); PC Studio's native Rust protocol implementations live in `pc-studio/src-tauri/src/wire.rs`, `pc-studio/src-tauri/src/stock.rs`, and `pc-studio/src-tauri/src/discovery.rs`.
 
 ### Mouth Results (`PSL1` via `LABELS\n`)

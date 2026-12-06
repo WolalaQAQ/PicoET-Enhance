@@ -2,6 +2,24 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.9.0] - 2026-12-06
+
+### Features
+- **PC-side extended whole-mouth & tongue tracking (Experimental)**: Graduates the `v2.9.0-beta.1`–`v2.9.0-beta.6` mouth tracking pipeline onto `main`. PC Studio reads the headset's LAN mouth IR camera stream and runs a 50-channel mouth/tongue model locally (bundled with official **ONNX Runtime DirectML 1.24.4** and **DirectML.dll 1.15.4**), feeding VRCFaceTracking via `MFR1` (`UnifiedPicoModule v0.5.0+`). Adds **tongue out, left, right, up, down, roll**, independent cheek/lip controls, and 46-target per-channel routing (**Curated hybrid** default: 22 native / 24 model, **Full native hybrid**, **Model only**, or custom) with source-timestamp One-Euro filtering.
+- **Lightweight default model (`pico_mouth50_lite_v2.onnx`, 22 MB FP32) & 45 fps pacing**: One-click SHA-256-verified download from Hugging Face (`Wolala/picoet-mouth-models`, tag `mouth50-lite-v2`, with automatic `hf-mirror.com` fallback). Runs in ~1.2 ms on DirectML GPU or ~8.1 ms on 4-thread CPU (>100 fps, enabling zero-GPU-load CPU offloading), defaults to 45 fps model inference (`15–90 fps` or uncapped) merged with 90 Hz native headset channels, and includes DirectML GPU/iGPU selection, occlusion auto-pause, and dedicated expression & connection diagnostics.
+- **Pure-Rust on-device personal LoRA fine-tuning & 24-channel guided calibration**: Includes both a fast 24-channel guided personal calibration (4 groups of 6 poses) and a built-in pure-Rust LoRA fine-tuning engine (`Burn` + `WGPU/DX12` GPU with `burn-flex` CPU fallback — no Python, PyTorch, or CUDA required) across **6-channel Tongue** (~1 min), **24-channel Curated** (~2 min), and **Full 50-channel** (~4 min) scopes. Rank-16 adapters merge back into a zero-overhead standalone `.onnx` + `.json` pair with chronological holdout validation and one-click model activation/rollback.
+- **Guided 71-step local capture & review**: Built-in self-operated wearable recording with reference visuals, timers, spoken prompts, transactional startup/rollback, strict `400×400` JPEG validation, local `.npz` offline replay, and an optional offline PyTorch `mouth50_trainer` pipeline.
+- **Includes all `v2.8.4` headset enhancements**: Keeps independent eye and mouth expression inference switches (`/data/local/tmp/picoet-eye-tracking`, `/data/local/tmp/picoet-mouth-tracking`), decoupled 1–90 Hz eye/mouth scheduling, atomic `picoet.enhance.state` broadcast for `PicoFacialBridge v0.8.2+`, system Face Tracking guidance when both expression models are off, and high-bitrate Wi-Fi LAN streaming resilience.
+
+### Design Rationale
+- **Single 22 MB FP32 model for both GPU and CPU**: Avoids x86 software-FP16 overhead while staying near FP16 speed on DirectML, so users can offload inference to an iGPU or CPU without juggling separate model packages.
+- **Merged LoRA export & local-only data**: Merging rank-16 LoRA weights back into standard ONNX keeps live inference latency identical to the base model; all camera recordings, labels, and personal weights remain strictly local on your PC unless you choose to share them yourself.
+
+### Notes & Caveats
+- **Experimental feature — feedback & datasets welcome**: Extended whole-mouth and tongue tracking is still an experimental feature. Cross-person generalization across different face shapes, lip occlusion, and headset fits cannot yet be confirmed. If you try it out, please share your experience via [GitHub Issues](https://github.com/WolalaQAQ/PicoET-Enhance/issues) or the community group—and if you are willing to share a recorded dataset from PC Studio's **Capture** tab to help improve cross-user generalization, it would be hugely appreciated!
+- **Paired VRCFT receiver**: Receiving PC extended mouth `MFR1` output requires **`UnifiedPicoModule v0.5.0+`** (standard headset eye/face tracking and Cymple eye relay remain compatible with existing setups).
+- `versionCode` is `39`. Because PC Studio embeds the pure-Rust WGPU/CPU personal LoRA fine-tuning runtime, `PicoET-PC-Studio.exe` is ~44.5 MB uncompressed. Existing headset configs, Lite v2 base weights, calibration profiles, and recordings are preserved across upgrades.
+
 ## [2.8.4] - 2026-12-06
 
 ### Features
@@ -145,6 +163,84 @@ English | [简体中文](CHANGELOG_zh.md)
 - `versionCode` is 28, above the 2.6.0 development builds used for testing. Update the APK and the module backend together.
 - LAN images are unencrypted and unauthenticated; use them on trusted private networks only. Close other eye/face clients once before the first attachment so the adapter can initialize while tracking is idle. Retire any separately started development adapter before using the module switch.
 - Processing settings and stock defaults are unchanged.
+
+## [2.6.0-dev.2] - 2026-11-18
+
+### Features
+- Add a separate, default-off eye expression result switch and PSE1 subscription carrying both eyes' stages, validity and inference timestamps.
+- Add a default-off headset switch for sharing mouth results and a per-recording PC option to receive them. Turning result sharing off disconnects PSL1 without interrupting images.
+- Let managed Capture use an existing LAN camera service; closing the workbench's subscription leaves other consumers and the service running.
+- Expose independent mouth, left-eye and right-eye LAN streams, a broadcast/multicast camera catalog and HTTP MJPEG endpoints, with a reusable discovery CLI and protocol reference.
+- Acquire one native tracking lease on Android for the union of camera/label subscribers and release it after the last consumer leaves.
+- Support concurrent JPEG and standard HTTP MJPEG subscribers with one encoding per source frame and independent, bounded latest-frame delivery.
+- Make Capture self-operated: timed preparation and holds, automatic demonstration changes and recording completion, pause/resume and skip, plus an optional managed source lifecycle behind one recording action.
+- Add a persistent current-step counter/progress bar, four ordered capture presets (12/11/13/71 steps) and an expandable action list to Capture. Guided recording uses the selected preset and locks it for the session. Every timed step is something the wearer can do; occlusion labelling stays in Review, and the refit suggestion appears after a recording is saved.
+- Rewrite the wording of all four pages in both languages: buttons, status and error messages, help, preset names and descriptions, the ordered action lists, step prompts and the reference image titles and captions. Each message now says what is happening, what to do and what the result is.
+- Add reusable exact-pair auditing and derived raw-supervision helpers, preserving signed archives, reviewed-label priority and whole-session grouping.
+- Add optional source-weighted MSE/Huber and mild, non-mirrored IR augmentation for matched training comparisons.
+- Support optional 224×224 student inputs, retaining 160×160 by default and restoring input size when reloading checkpoints.
+- Lower the default teacher-head learning rate to `1e-4` after observing sigmoid saturation and zero gradients on sparse real-image supervision; student defaults remain `1e-3`.
+- Support explicitly selected local DINOv3 ViT-B/16, ViT-L/16 and ViT-H+/16 teachers with full 400×400 inputs, head training, last-two-block fine-tuning and the existing pseudo-label/student-distillation flow.
+- Split the PC app into Tracking, Capture, Train and Settings pages with direct links and browser-history navigation. Keep everyday actions visible and move channel tables, technical parameters and individual training operations into advanced entries.
+- Discover mouth sources on the LAN through UDP45681 and verify their PTC1 identity over TCP; keep a manual address under Settings → Connection and performance.
+- Select the local ONNX path through the PC's native file dialog, without uploading or copying the model.
+- Add bilingual Meta-Man face close-ups to pose guidance: 71 illustrated stages covering all 50 named controls, 70 opt-in animations and 25 side views, with practice browsing and recording-step matching. Occlusion and refitting remain text-only operations.
+- Add an opt-in 400×400 grayscale JPEG95 camera source with shared-slot IPC and a separate root transport daemon, targeting fresh 90 Hz inputs.
+- Make end-to-end whole-mouth regression the development route and define `pico-mouth50-v1`: MouthLink's original 44 fields plus four upper/lower lip horizontal controls and two upper/lower Funnel controls.
+- Add a stock raw/instant/final expression and quality side channel, exact source pairing, separately consented local recording, pose guidance and unknown-label masks.
+- Add local teacher fine-tuning, soft labels, a directly supervised student baseline, student distillation/personal adaptation and ONNX export tools; user data is not uploaded.
+- Send whole-mouth controls through 256-byte MFR1 with per-field validity on local UDP45682 for the matching UnifiedPicoModule to merge, retaining ORT backend selection and the bilingual app.
+
+### Fixes
+- Enable self-operated Capture in the normal PC entrypoint, save a discovered or selected headset when recording begins, and reuse an already-open capture preview without reconnecting. Keep headset selection and optional preview available on Capture.
+- Send discovery from each local IPv4 interface, including explicit multicast interface selection, so a VPN default route does not hide LAN cameras.
+- Allow ten seconds for the first camera frame during native cold start, then retain the one-second established-stream timeout.
+- Scope vendor frame-counter resets to verified native capture epochs so a new subscription works after the last consumer disconnects. Keep raw identities and timestamps unchanged, with strict sensor-time and same-epoch regression checks.
+
+### Design Rationale
+- Give each camera its own bounded raw slots and encoder; perform Binder startup/shutdown on a separate worker so camera demand does not block the IPC heartbeat.
+- Keep image subscription generations stable while any consumer remains; a slow or disconnected client does not hold the raw shared-slot lease or stop other consumers.
+- Advance only with fresh continuous input and a current, visible, loaded-and-painted demonstration. Keep recording controls beside the existing reference images and preserve unknown training targets.
+- Derive the guide length and order from the preset's action list; freeze the selected plan in the recording manifest before frames arrive, while reusing the existing demonstration assets.
+- Keep optimization coverage separate from validation and output permission; export without an approval retains provenance but enables no channels.
+- Record distinct DINOv2/DINOv3 checkpoint kinds and input sizes so continuation restores the matching teacher. Both use CLS and mean-patch features with the same 50-channel head and MobileNetV3-small student.
+- Separate tasks rather than using a sidebar to scroll through a long form. Changing pages retains drafts and active sessions; camera preview uses the same image element across Tracking and Capture.
+- Keep device/model selection as a draft; discovery does not subscribe to images, and choosing a model does not start inference or recording.
+- Preserve the HighFidelity character, source mesh and existing morph coordinates. Distinguish 48 original-morph stages from 23 stages with added tongue binding/bending or independent lip-shift controls; demonstrations are visual cues, not measured targets.
+- Keep capture on the headset, configuration/training/inference on the PC, and mouth ownership/SDK merging in VRCFT, without adding ORT or a teacher to the host.
+- Preserve the synchronous camera protection copy, borrow the shared slot for encoding, and keep personal profiles separate from standard weights.
+- Distribute the teacher for local supervision of a user's student, then run only the student during normal use; collecting user images on the developer's side is not a prerequisite.
+- Preserve raw, gated instant and final filtered values separately; a gated TongueOut zero is not an automatic negative label. Split training/validation by person and headset-fit session.
+
+### Notes & Caveats
+- Rebuild the main hook, adapter, shim, controller and daemon together for PTJIPC5. PTJ1/PTC1/PSL1 wire layouts are unchanged; camera5 timestamps describe a shared parent frame, not PSE1 image associations.
+- Preset selection and practice do not begin recording or approve labels. Guided recording stops automatically; free recording is stopped manually. Pausing the guide retains the raw stream.
+- Model loading and the final runtime merge enforce `validated_channels` and `valid_mask`; legacy training-only manifests no longer enable output.
+- DINOv3 requires its matching local source and authorized weights under the DINOv3 License. DINOv2 remains the CLI default; select v3 B, L or H+ with `--teacher-backbone dinov3`, `dinov3-large` or `dinov3-huge`.
+- Automatic discovery requires this branch's updated headset daemon and a network that allows broadcasts. The native file chooser runs on the PC hosting the local app and needs Python's Tk support.
+- Reference images retain their source and asset-license notices; the pack contains no source FBX or SDK implementation. Added guide controls are labelled separately from original Meta morphs.
+- Pair with UnifiedPicoModule `feat/tongue-pc`. This branch's Magisk package includes optional LAN cameras controlled from the companion home screen; prepare the PC app and receiver separately from source.
+- Retain segmentation/geometry and personal mask-training code only for history and regression tests, not as the default or a silent fallback for regression-model failures.
+- No validated general-purpose mouth/teacher weights are bundled, and training materials are not downloaded automatically. Synthetic training and ONNX checks do not establish worn accuracy.
+- On-device inference-input/camera identity association, sustained worn sources, personal accuracy and native/VD concurrency still need live acceptance; this work does not install or operate the device.
+
+## [2.6.0-dev.1] - 2026-11-18
+
+### Features
+- Give the companion app a home for LAN cameras and expression tuning. Move the complete parameter panel into its own screen, preserving drafts, presets, language and save/apply behavior.
+- Add a real LAN-camera master switch, actual service status, per-camera client counts and MJPEG addresses. Bundle the adapter, IPC shim, transport daemon and module controller.
+
+### Fixed
+- Match the companion home to the existing tuning panel: outlined ripple buttons, card borders, typography, spacing and switch sizing.
+
+### Design Rationale
+- Keep the app rootless and without network permission. Camera and tuning use separate mailboxes handled by the same module worker, so navigation cannot overwrite an in-flight request.
+- Default sharing off and remember explicit choices. Closing the app leaves the service available, but cameras run only while clients subscribe. Turning sharing off drains every stream and checks the existing ownership, nonce and join acknowledgements.
+- Reuse the enhancement control lock and existing transport, without restarting tracking to toggle sharing. Wait for idle tracking before the first attachment; retain a failed instance's diagnostics instead of repeatedly injecting.
+
+### Notes & Caveats
+- Unpublished development version, `versionCode` 24. Update the APK and module backend together. Processing settings remain unchanged.
+- LAN images are unencrypted and unauthenticated. Retire any separately started development adapter before using the module switch. Module-managed startup, shutdown and the native home screen still require device acceptance.
 
 ## [2.5.2] - 2026-11-15
 

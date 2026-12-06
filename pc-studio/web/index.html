@@ -2,31 +2,34 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#1a1917">
-  <title>PicoET PC Studio</title><link rel="icon" type="image/png" sizes="256x256" href="./icon.png"><link rel="icon" type="image/x-icon" href="./favicon.ico"><link rel="apple-touch-icon" href="./icon.png">
+  <title>Mouth tracking studio</title><link rel="icon" type="image/png" sizes="256x256" href="./icon.png"><link rel="icon" type="image/x-icon" href="./favicon.ico"><link rel="apple-touch-icon" href="./icon.png">
   <link rel="stylesheet" href="./styles.css"><script type="module" src="./app.mjs"></script>
 </head>
 <body><main class="app-shell">
   <aside class="sidebar">
-    <a class="brand" href="#/tracking"><svg class="brand-mark" viewBox="14 14 80 80" width="38" height="38" aria-hidden="true" focusable="false"><rect x="15" y="15" width="78" height="78" rx="18" fill="#252421" stroke="#3a3833" stroke-width="1.2"/><path d="M81.28 60.3A28 28 0 0 1 60.3 81.28M47.7 81.28A28 28 0 0 1 26.72 60.3M26.72 47.7A28 28 0 0 1 47.7 26.72M60.3 26.72A28 28 0 0 1 81.28 47.7" fill="none" stroke="#d97757" stroke-width="2.6" stroke-linecap="round"/><path d="M79.5 54H85M54 79.5V85M28.5 54H23M54 28.5V23" stroke="#a69f93" stroke-width="2.6" stroke-linecap="round"/><circle cx="73.8" cy="34.2" r="4.6" fill="#d97757" fill-opacity=".2"/><circle cx="73.8" cy="34.2" r="2.8" fill="#d97757"/><path d="M33 54C38.5 44.4 45.5 40 54 40S69.5 44.4 75 54C69.5 63.6 62.5 68 54 68S38.5 63.6 33 54Z" fill="#f0ece4" fill-opacity=".08" stroke="#f0ece4" stroke-width="3.6" stroke-linejoin="round"/><circle cx="54" cy="54" r="8.6" fill="#d97757"/><circle cx="54" cy="54" r="3.7" fill="#1a1917"/><circle cx="56.9" cy="51.2" r="1.5" fill="#f0ece4"/></svg><span>PICO<span class="brand-sub">PC STUDIO</span></span></a>
+    <a class="brand" href="#/tracking"><svg class="brand-mark" viewBox="14 14 80 80" width="38" height="38" aria-hidden="true" focusable="false"><rect x="15" y="15" width="78" height="78" rx="18" fill="#252421" stroke="#3a3833" stroke-width="1.2"/><path d="M81.28 60.3A28 28 0 0 1 60.3 81.28M47.7 81.28A28 28 0 0 1 26.72 60.3M26.72 47.7A28 28 0 0 1 47.7 26.72M60.3 26.72A28 28 0 0 1 81.28 47.7" fill="none" stroke="#d97757" stroke-width="2.6" stroke-linecap="round"/><path d="M79.5 54H85M54 79.5V85M28.5 54H23M54 28.5V23" stroke="#a69f93" stroke-width="2.6" stroke-linecap="round"/><circle cx="73.8" cy="34.2" r="4.6" fill="#d97757" fill-opacity=".2"/><circle cx="73.8" cy="34.2" r="2.8" fill="#d97757"/><path d="M33 54C38.5 44.4 45.5 40 54 40S69.5 44.4 75 54C69.5 63.6 62.5 68 54 68S38.5 63.6 33 54Z" fill="#f0ece4" fill-opacity=".08" stroke="#f0ece4" stroke-width="3.6" stroke-linejoin="round"/><circle cx="54" cy="54" r="8.6" fill="#d97757"/><circle cx="54" cy="54" r="3.7" fill="#1a1917"/><circle cx="56.9" cy="51.2" r="1.5" fill="#f0ece4"/></svg><span>PICO<span class="brand-sub">MOUTH STUDIO</span></span></a>
     <span id="nav-caption" class="nav-caption">WORKSPACE</span>
     <nav aria-label="Workspace">
-      <a id="nav-workspace" class="nav-link active" href="#/tracking" aria-current="page"><span aria-hidden="true">◫</span><span id="nav-live-label">Cameras &amp; relay</span></a>
+      <a id="nav-workspace" class="nav-link active" href="#/tracking" aria-current="page"><span aria-hidden="true">◫</span><span id="nav-live-label">Tracking</span></a>
+      <a id="nav-recording" class="nav-link" href="#/recording"><span aria-hidden="true">◎</span><span id="nav-record-label">Capture</span></a>
+      <a id="nav-training" class="nav-link" href="#/training"><span aria-hidden="true">⏣</span><span id="nav-train-label">Train</span></a>
+      <a id="nav-diagnostics" class="nav-link" href="#/diagnostics"><span aria-hidden="true">◈</span><span id="nav-diagnostics-label">Diagnostics</span></a>
       <a id="nav-advanced" class="nav-link" href="#/preferences"><span aria-hidden="true">≡</span><span id="nav-settings-label">Settings</span></a>
     </nav>
     <div class="sidebar-note"><span class="local-dot"></span><span id="local-label">Runs on your PC</span><p id="privacy-note">Images stay on this PC.</p></div>
   </aside>
   <div id="workspace" class="workspace">
     <header class="topbar">
-      <span id="workspace-caption">CAMERA &amp; RELAY WORKSPACE</span>
+      <span id="workspace-caption">EXPRESSION WORKSPACE</span>
       <div class="topbar-right">
-        <span class="local-badge" id="service-state">Local engine</span>
+        <span class="local-badge" id="service-state">Local service</span>
         <span class="version-pill" id="version-badge" hidden></span>
         <button id="check-update" class="topbar-btn" type="button">Check updates</button>
         <select id="language" aria-label="Language"><option value="en">English</option><option value="zh-CN">简体中文</option></select>
         <button id="quit-service" class="topbar-btn topbar-quit" type="button">Quit</button>
       </div>
     </header>
-    <div class="page-heading"><div><p id="page-eyebrow" class="eyebrow" hidden>PICO / PC STUDIO</p><h1 id="title" tabindex="-1">Cameras &amp; relay</h1><p id="page-intro">Choose your headset to preview cameras or forward eye cameras to Cymple.</p></div><span id="status" class="status-pill" role="status"></span></div>
+    <div class="page-heading"><div><p id="page-eyebrow" class="eyebrow" hidden>PICO / MOUTH TRACKING</p><h1 id="title" tabindex="-1">Tracking</h1><p id="page-intro">Choose your headset and model, then start.</p></div><span id="status" class="status-pill" role="status"></span></div>
     <section id="update-banner" class="update-banner" role="status" hidden>
       <div class="update-head"><strong id="update-message"></strong><button id="update-dismiss" class="update-dismiss" type="button">Dismiss</button></div>
       <ul id="update-notes" class="update-notes" hidden></ul>
@@ -34,33 +37,39 @@
     </section>
     <p id="error" role="alert" hidden></p>
     <form id="settings" novalidate>
-      <div id="connection-setup" class="setup-grid capture-setup">
+      <div id="connection-setup" class="setup-grid">
         <section class="setup-card"><div class="card-kicker"><h2 id="headset-title">Headset connection</h2><span id="discovery-badge" class="small-badge"></span></div>
           <label for="headset-select" id="headset-select-label">Available headsets</label><div class="input-action"><select id="headset-select"></select><button id="discover" type="button">Find again</button></div>
           <p id="discovery-info" class="hint" role="status"></p>
+        </section>
+        <section id="model-setup" class="setup-card">
+          <div class="card-kicker"><h2 id="model-label">Whole-mouth model</h2><span id="head-status-badge" class="small-badge" hidden></span></div>
+          <div class="model-choice"><div class="model-file"><span class="file-icon" aria-hidden="true">◇</span><div><strong id="model-name"></strong><span id="model-location"></span></div></div><button id="model-browse" type="button">Choose file</button></div>
+          <p id="model-upgrade-notice" class="model-upgrade-notice" role="status" hidden></p>
+          <div class="model-actions actions">
+            <button id="default-download" type="button"></button>
+            <button id="head-guide" type="button"></button>
+            <button id="lora-guide" type="button" hidden></button>
+            <button id="head-reset" type="button" hidden></button>
+            <a id="dinov3-license" class="subtle-link" target="_blank" rel="noopener" href="https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md">DINOv3 License</a>
+          </div>
+          <details id="model-mirror-box" class="model-mirror-box"><summary id="model-mirror-summary">Custom download mirror</summary><p id="model-mirror-hint" class="hint"></p><input id="default-mirror" type="text" inputmode="url"></details>
+          <output id="head-progress" class="hint" aria-live="polite" hidden></output>
+          <p id="model-help" class="hint"></p>
         </section>
       </div>
     </form>
 
     <section id="page-tracking" class="task-page" aria-labelledby="title">
-      <div class="run-toolbar"><div class="actions"><button id="capture" form="settings" type="submit" disabled>Open camera</button><button id="stop" type="button" disabled hidden>Close camera</button></div><span id="run-help" class="hint">Preview mouth or eye cameras here, or forward eye cameras directly to Cymple below.</span></div>
+      <div class="run-toolbar"><div class="actions"><button id="start" form="settings" type="submit" disabled>Start tracking</button><button id="preview-open" type="button" disabled>Preview camera</button><button id="stop" type="button" disabled>Stop tracking</button></div><div class="run-toolbar-meta"><span id="run-help" class="hint"></span><a id="go-diagnostics" class="subtle-link" href="#/diagnostics">Expression diagnostics →</a></div></div>
+      <p id="tracking-notice" class="tracking-notice" role="status" hidden></p>
       <div id="camera-slot-tracking" class="camera-slot">
-        <section id="camera-panel" class="camera-panel panel">
-          <div class="panel-heading">
-            <div><h2 id="camera-title">Camera preview</h2><span class="eyebrow" id="camera-eyebrow" hidden>LIVE INPUT</span></div>
-            <div class="camera-controls">
-              <select id="preview-camera" aria-label="Camera">
-                <option id="camera-mouth-option" value="mouth">Mouth camera</option>
-                <option id="camera-left-option" value="eye_left">Left eye camera</option>
-                <option id="camera-right-option" value="eye_right">Right eye camera</option>
-              </select>
-              <label class="check preview-switch"><input id="preview-enabled" type="checkbox" checked><span id="preview-label">Show preview</span></label>
-            </div>
-          </div>
-          <div class="preview"><img id="preview" width="400" height="400" alt="Camera preview image" hidden><div id="empty-camera"><svg class="camera-glyph" width="90" height="72" viewBox="0 0 90 72" fill="none" aria-hidden="true"><path d="M22 14H12v12m56-12h10v12M12 46v12h10m56-12v12H68" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M27 36c7-10 29-10 36 0-7 12-29 12-36 0Z" stroke="currentColor" stroke-width="2"/><path d="M29 36h32" stroke="currentColor" stroke-width="1.5"/></svg><strong id="placeholder">Waiting for camera images</strong><span id="camera-empty-help"></span></div></div>
+        <section id="camera-panel" class="camera-panel panel"><div class="panel-heading"><div><h2 id="camera-title">Camera preview</h2><span class="eyebrow" id="camera-eyebrow" hidden>LIVE INPUT</span></div><div class="camera-controls"><select id="preview-camera" aria-label="Camera"><option id="camera-mouth-option" value="mouth">Mouth camera</option><option id="camera-left-option" value="eye_left">Left eye camera</option><option id="camera-right-option" value="eye_right">Right eye camera</option></select><label class="check preview-switch"><input id="preview-enabled" type="checkbox" checked><span id="preview-label">Show preview</span></label></div></div>
+          <div class="preview"><img id="preview" width="400" height="400" alt="Mouth camera image" hidden><div id="empty-camera"><svg class="camera-glyph" width="90" height="72" viewBox="0 0 90 72" fill="none" aria-hidden="true"><path d="M22 14H12v12m56-12h10v12M12 46v12h10m56-12v12H68" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M27 36c7-10 29-10 36 0-7 12-29 12-36 0Z" stroke="currentColor" stroke-width="2"/><path d="M29 36h32" stroke="currentColor" stroke-width="1.5"/></svg><strong id="placeholder">Waiting for camera images</strong><span id="camera-empty-help"></span></div></div>
           <div class="camera-footer"><span id="camera-privacy">LOCAL ONLY</span><span id="camera-stream-url"></span></div>
         </section>
       </div>
+      <p id="first-model-help" class="task-tip"><span id="first-model-text">No model yet?</span> <a id="go-capture" href="#/recording">Record your expressions</a></p>
       <details id="cymple-relay" class="panel disclosure-panel cymple-relay-panel">
         <summary class="cymple-relay-head">
           <span class="cymple-relay-heading"><span id="cymple-relay-eyebrow" class="eyebrow">EYE CAMERA RELAY</span><span id="cymple-relay-title" class="cymple-relay-title">Forward eye cameras to Cymple</span></span>
@@ -103,25 +112,335 @@
       </details>
     </section>
 
+    <section id="page-recording" class="task-page" aria-labelledby="title" hidden>
+      <section id="recording">
+        <div class="capture-toolbar"><div><h2 id="recording-title">Record your expressions</h2><p id="record-help" class="hint"></p></div><div class="actions"><button id="capture" type="button" disabled>Open camera</button><button id="capture-stop" type="button" disabled>Close camera</button></div></div>
+        <div class="capture-workspace">
+          <div id="camera-slot-recording" class="camera-slot"></div>
+          <section id="pose-reference" class="pose-reference" aria-labelledby="reference-title">
+            <div class="capture-step-progress" aria-live="polite">
+              <div class="capture-progress-line"><span id="capture-progress-label">Current step</span><strong id="capture-progress-count">0 / 0</strong><span id="capture-progress-phase">Not started</span></div>
+              <progress id="capture-progress" max="1" value="0" aria-label="Capture progress"></progress>
+            </div>
+            <label class="capture-preset-choice"><span id="capture-preset-label">Capture preset</span><select id="capture-preset"></select></label>
+            <p id="capture-preset-description" class="hint"></p>
+            <details id="capture-plan-order"><summary id="capture-plan-order-title">Actions in order</summary><ol id="capture-action-list"></ol></details>
+            <div class="actions capture-step-nav" id="capture-step-nav">
+              <button id="guide-prev" type="button">Previous step</button>
+              <label><span id="guide-select-label">Go to step</span><select id="guide-select"></select></label>
+              <button id="guide-next" type="button">Next step</button>
+            </div>
+            <div class="reference-heading"><h2 id="reference-title">Try this expression</h2><span id="reference-mode" class="hint"></span></div>
+            <p id="reference-pose" class="reference-pose"></p><p id="reference-instruction"></p>
+            <div id="reference-views" class="reference-views" hidden>
+              <figure class="reference-neutral"><img id="reference-neutral-image" width="512" height="512" alt="Relaxed reference"><figcaption id="reference-neutral-caption">Relaxed</figcaption></figure>
+              <figure class="reference-target"><img id="reference-image" width="512" height="512" alt="Target expression"><figcaption id="reference-target-caption">Copy this pose</figcaption></figure>
+              <figure id="reference-profile" class="reference-profile" hidden><img id="reference-profile-image" width="512" height="512" alt="Side view"><figcaption id="reference-profile-caption">Side view · lip and jaw depth</figcaption></figure>
+            </div>
+            <div class="reference-actions"><button id="reference-prev" type="button">Previous</button><button id="reference-play" type="button" hidden>Play movement</button><button id="reference-next" type="button">Next</button></div>
+            <details id="reference-picker"><summary id="reference-picker-title">Pick another expression</summary><label><span id="reference-select-label">Expression</span><select id="reference-select"></select></label></details>
+            <p id="reference-message" class="hint" role="status"></p><p id="reference-directions" class="hint"></p>
+            <details id="reference-details"><summary id="reference-details-title">Reference source</summary><p id="reference-origin" class="hint"></p><p id="reference-source" class="hint"></p><a id="reference-license" href="https://developers.meta.com/horizon/licenses/oculussdk/" target="_blank" rel="noopener noreferrer">Asset license</a></details>
+          </section>
+        </div>
+        <div class="record-controls panel">
+          <div class="actions" id="guide-setup">
+            <label><span id="guide-mode-label">Step advance</span><select id="guide-mode"><option id="guide-auto-option" value="auto">Automatic</option><option id="guide-manual-option" value="manual">Manual</option></select></label>
+            <label id="guide-prepare-field"><span id="guide-prepare-label">Preparation per step (seconds)</span><input id="guide-prepare" type="number" min="2" max="30" step="1" value="7" required></label>
+          </div>
+          <label id="voice-toggle-row" class="check"><input id="voice-enabled" type="checkbox"><span id="voice-label">Spoken instructions</span></label><p id="voice-info" class="hint"></p>
+          <label id="record-consent-row" class="check"><input id="record-consent" type="checkbox"><span id="consent-label">I agree to save mouth images on this PC, and I am ready to follow the guide.</span></label>
+          <button id="record-continue" type="button" hidden>Continue last recording</button>
+          <div class="actions"><button id="record-start" type="button" disabled>Start recording</button><button id="record-stop" type="button" disabled>Finish recording</button><button id="record-cancel" type="button" disabled>Cancel</button><button id="calib-reset-group" type="button" hidden>Reset this group</button><button id="calib-reset" type="button" hidden>Restore default head</button><span id="record-state" role="status"></span></div>
+          <p id="record-next" class="hint"></p>
+          <div id="lora-capture-done" class="lora-capture-done" hidden role="status"><p id="lora-capture-done-text"></p><button id="lora-return-train" type="button">Go to Personal fine-tuning →</button></div>
+          <div id="guide" hidden><h2 id="guide-step"></h2><output id="guide-countdown" hidden></output><p id="guide-hint"></p><progress id="guide-progress" max="1" value="0"></progress><div class="actions"><button id="guide-pause" type="button" hidden>Pause</button><button id="guide-ready" type="button">Start holding</button><button id="guide-finish" type="button">Finish holding</button><button id="guide-confirm" type="button">Confirm action done</button><button id="guide-skip" type="button">Skip</button></div></div>
+          <p id="record-error" role="alert" hidden></p>
+          <p id="receive-results-warning" class="hint" role="status" hidden></p>
+        </div>
+        <details id="record-options" class="disclosure-panel"><summary id="record-options-title">More recording options</summary>
+          <label><span id="person-label">Who is this recording for?</span><input id="person_id" value="me" autocomplete="off" spellcheck="false"></label>
+          <label class="check"><input id="guide-enabled" type="checkbox" checked><span id="guided-label">Guide me step by step</span></label>
+          <label><span id="label-stage-label">Training label stage</span><select id="label-stage"><option id="raw-only-option" value="raw_only">Raw only · label after review</option><option id="instant-option" value="instant">Instant labels · match stock behavior</option></select></label>
+          <label class="check"><input id="receive-results" type="checkbox" checked><span id="receive-results-label">Receive headset mouth results</span></label>
+          <p id="receive-results-hint">Applies only to this recording. In the headset companion app, turn on Mouth under Result sharing first.</p>
+          <p id="record-path" class="hint"></p>
+        </details>
+        <details id="review" class="panel disclosure-panel"><summary id="review-title">Review recorded images</summary>
+          <p id="review-help" class="hint"></p>
+          <label class="check"><input id="review-all" type="checkbox"><span id="review-all-label">Include images without a suggested pose</span></label>
+          <div class="actions"><button id="review-load" type="button" disabled>Load images</button><button id="review-prev" type="button" disabled>Previous</button><button id="review-next" type="button" disabled>Next</button><button id="review-select-page" type="button" disabled>Select page</button></div>
+          <p id="review-count" class="hint"></p><div id="review-grid" class="review-grid"></div>
+          <img id="review-image" class="review-image" width="400" height="400" alt="Recorded image" hidden>
+          <p id="review-focus" class="hint"></p><button id="review-proposal" type="button" disabled>Copy suggested pose to editor</button>
+          <label><span id="review-targets-label">Visible controls (JSON)</span><textarea id="review-targets" rows="3" spellcheck="false">{}</textarea></label>
+          <label><span id="reviewer-label">Reviewer</span><input id="reviewer" value="local-user" autocomplete="off"></label>
+          <label><span id="observation-label">Visibility</span><select id="observation"><option id="visible-option" value="visible">Visible</option><option id="uncertain-option" value="uncertain">Uncertain</option><option id="occluded-option" value="occluded">Occluded</option><option id="no-mouth-option" value="no_mouth">No mouth</option></select></label>
+          <label class="check"><input id="review-confirmed" type="checkbox"><span id="review-consent-label">I have checked the selected images and the entries above.</span></label>
+          <button id="review-apply" type="button" disabled>Apply to selected images</button>
+        </details>
+      </section>
+    </section>
+
+    <section id="page-training" class="task-page" aria-labelledby="title" hidden>
+      <section id="training">
+        <div id="lora-panel" class="panel lora-panel">
+          <div class="lora-head">
+            <div>
+              <span id="lora-eyebrow" class="eyebrow">ON-DEVICE PERSONAL FINE-TUNING</span>
+              <h2 id="lora-title">Personal model fine-tuning</h2>
+              <p id="lora-intro" class="hint"></p>
+            </div>
+            <span id="lora-state-pill" class="status-pill" role="status"></span>
+          </div>
+          <div id="lora-base-strip" class="lora-base-strip">
+            <span id="lora-base-badge" class="small-badge"></span>
+            <p id="lora-base-info" class="hint"></p>
+            <button id="lora-go-tracking" type="button" hidden>Go to Tracking →</button>
+            <button id="lora-restore-base" type="button" hidden>Restore default base model</button>
+          </div>
+          <div class="lora-section">
+            <div class="lora-section-head">
+              <span class="step-number">1</span>
+              <strong id="lora-step1-title">Choose scope &amp; record expressions</strong>
+            </div>
+            <div id="lora-mode-cards" class="preset-cards lora-mode-cards" role="group" aria-labelledby="lora-step1-title">
+              <button id="lora-mode-tongue6" class="preset-card" type="button"><strong id="lora-mode-tongue6-title">Tongue · 10 steps</strong><span id="lora-mode-tongue6-desc"></span></button>
+              <button id="lora-mode-curated24" class="preset-card active" type="button"><strong id="lora-mode-curated24-title">Curated 24 · Recommended</strong><span id="lora-mode-curated24-desc"></span></button>
+              <button id="lora-mode-all50" class="preset-card" type="button"><strong id="lora-mode-all50-title">All 50 targets · 56 steps</strong><span id="lora-mode-all50-desc"></span></button>
+            </div>
+            <div class="lora-session-row">
+              <label class="lora-session-field"><span id="lora-session-label">Recorded session</span><select id="lora-session"></select></label>
+              <div class="actions lora-session-actions">
+                <button id="lora-go-record" type="button">Record with Capture Guide →</button>
+                <button id="lora-refresh" type="button">Refresh</button>
+              </div>
+            </div>
+            <p id="lora-session-hint" class="hint"></p>
+            <div id="lora-mismatch-bar" class="lora-mismatch-bar" hidden><span id="lora-mismatch-text"></span><button id="lora-match-scope" type="button">Match recording scope</button></div>
+          </div>
+          <div class="lora-section">
+            <div class="lora-section-head">
+              <span class="step-number">2</span>
+              <strong id="lora-step2-title">Fine-tune on this PC &amp; activate</strong>
+            </div>
+            <p id="lora-live-notice" class="lora-live-notice" hidden></p>
+            <div class="lora-run-row">
+              <label class="lora-backend-field"><span id="lora-backend-label">Compute device</span><select id="lora-backend"><option id="lora-backend-auto" value="auto">Auto (GPU first, CPU fallback)</option><option id="lora-backend-wgpu" value="wgpu">GPU (DX12 / Vulkan)</option><option id="lora-backend-cpu" value="cpu">CPU (0% GPU load)</option></select></label>
+              <div class="actions lora-run-actions">
+                <button id="lora-start" type="button" disabled>Start personal fine-tuning</button>
+                <button id="lora-cancel" type="button" disabled hidden>Cancel</button>
+              </div>
+            </div>
+            <p id="lora-start-reason" class="hint" hidden></p>
+            <div id="lora-progress-box" class="lora-progress-box" hidden aria-live="polite">
+              <div class="lora-progress-line"><strong id="lora-progress-phase"></strong><span id="lora-progress-meta" class="hint"></span></div>
+              <progress id="lora-progress" max="30" value="0" aria-label="Fine-tuning progress"></progress>
+              <p id="lora-progress-tray-hint" class="hint"></p>
+            </div>
+            <div id="lora-result-box" class="lora-result-box" hidden role="status">
+              <div class="lora-result-head"><strong id="lora-result-title"></strong><span id="lora-result-metrics" class="hint"></span></div>
+              <p id="lora-result-note" class="hint"></p>
+              <div class="actions"><button id="lora-apply-latest" type="button">Use this personal model</button></div>
+            </div>
+            <div id="lora-switch-banner" class="lora-switch-banner" hidden role="status">
+              <p id="lora-switch-text"></p>
+              <div class="actions"><button id="lora-switch-go-tracking" type="button">Go to Tracking →</button><button id="lora-switch-go-diag" type="button">Open Diagnostics →</button></div>
+            </div>
+            <div id="lora-error-box" class="lora-error-box" hidden role="alert"><p id="lora-error"></p><button id="lora-error-diag" type="button" hidden>Open Diagnostics →</button></div>
+          </div>
+          <div id="lora-models-section" class="lora-section lora-models-section" hidden>
+            <div class="lora-section-head"><strong id="lora-models-title">Saved personal models</strong></div>
+            <div id="lora-models-list" class="lora-models-list"></div>
+          </div>
+        </div>
+        <div id="training-legacy-intro" class="training-intro panel"><span class="training-mark" aria-hidden="true">⏣</span><h2 id="training-title">Train your model</h2><p id="training-help" class="hint"></p><a id="train-go-record" class="button-link" href="#/recording">Record your expressions</a></div>
+        <ol id="training-legacy-steps" class="training-steps">
+          <li><strong id="train-step-one">Record</strong><span id="train-step-one-help">Record several sessions and refit the headset between them, so the model sees different fits.</span></li>
+          <li><strong id="train-step-two">Review</strong><span id="train-step-two-help">Look through the recordings and mark the expressions you can clearly see.</span><a id="train-go-review" href="#/recording">Review recorded images</a></li>
+          <li><strong id="train-step-three">Train and validate</strong><span id="train-step-three-help">Train on the reviewed images, then check the model before you use it.</span></li>
+        </ol>
+        <details id="training-tools" class="panel disclosure-panel"><summary id="training-tools-title">Advanced training tools</summary>
+          <p id="training-tools-help" class="hint"></p><div id="training-fields"></div>
+          <label><span id="train-action-label">Operation</span><select id="train-action"></select></label><div id="train-inputs"></div>
+          <button id="train-start" type="button" disabled>Run on this PC</button>
+          <p id="train-result" class="hint"></p>
+        </details>
+        <div id="training-status" class="training-status"><span id="train-state" role="status"></span><button id="train-cancel" type="button" disabled>Cancel</button><p id="train-error" role="alert" hidden></p></div>
+      </section>
+    </section>
+
+    <section id="page-diagnostics" class="task-page" aria-labelledby="title" hidden>
+      <div id="diag-tabs" class="diag-tabs" role="tablist">
+        <button id="diag-tab-expressions" class="diag-tab active" type="button" role="tab" aria-selected="true" aria-controls="expression-diagnostics"><span id="diag-tab-expressions-label">Expression monitor</span><span id="diag-expr-badge" class="diag-tab-badge"></span></button>
+        <button id="diag-tab-connection" class="diag-tab" type="button" role="tab" aria-selected="false" aria-controls="diagnostics"><span id="diag-tab-connection-label">Connection diagnostics</span><span id="diag-conn-badge" class="diag-tab-badge"></span></button>
+      </div>
+
+      <section id="expression-diagnostics" class="expr-diag">
+        <div class="panel expr-hero-panel">
+          <div class="expr-status-strip">
+            <div class="expr-status-pills">
+              <span id="expr-live-pill" class="status-pill" role="status"></span>
+              <span id="expr-active-summary" class="expr-stat-chip"></span>
+              <span id="expr-source-summary" class="expr-stat-chip"></span>
+              <span id="support-info" class="expr-stat-chip"></span>
+            </div>
+            <button id="expr-freeze" class="expr-freeze-btn" type="button" disabled>Freeze</button>
+          </div>
+          <div class="expr-section-head">
+            <div><span id="output-eyebrow" class="eyebrow">PINNED CHANNELS</span><h2 id="output-title">Pinned monitor</h2></div>
+            <div class="expr-pin-toolbar">
+              <p id="output-note" class="hint"></p>
+              <div class="actions expr-pin-actions">
+                <button id="expr-pins-reset" class="filter-chip" type="button" hidden>Reset defaults</button>
+                <button id="expr-pins-clear" class="filter-chip" type="button" hidden>Clear pins</button>
+              </div>
+            </div>
+          </div>
+          <div id="outputs" class="outputs expr-spotlight-grid"></div>
+          <p id="expr-pins-empty" class="expr-pins-empty hint" hidden></p>
+        </div>
+
+        <div class="panel expr-full-panel">
+          <div class="expr-browser-head">
+            <div><h2 id="all-channels-title">All expression channels</h2><p id="unknown-help" class="hint"></p></div>
+            <div class="expr-filter-bar">
+              <div class="actions expr-source-filters">
+                <button id="expr-compare-toggle" class="filter-chip active" type="button" aria-pressed="true">Compare native &amp; model</button>
+                <button id="expr-active-only" class="filter-chip" type="button">Active (&gt;0.02)</button>
+                <button id="expr-src-all" class="filter-chip active" type="button">All sources</button>
+                <button id="expr-src-native" class="filter-chip" type="button">Native</button>
+                <button id="expr-src-model" class="filter-chip" type="button">New model</button>
+              </div>
+              <input id="expr-search" class="routing-search expr-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search morph target…">
+            </div>
+          </div>
+          <div id="expr-regions" class="expr-regions" role="group"></div>
+          <div id="channel-table" class="channel-table expr-groups"></div>
+          <p id="expr-empty" class="expr-empty hint" hidden></p>
+        </div>
+      </section>
+
+      <section id="diagnostics" class="conn-diag" hidden>
+        <div class="conn-diag-head">
+          <h2 id="diagnostics-title">Connection &amp; pipeline diagnostics</h2>
+          <span id="snapshot-state" class="status-pill"></span>
+        </div>
+        <div class="conn-cards-grid">
+          <section class="panel conn-card">
+            <h3 id="conn-card-rates-title" class="conn-card-title">Throughput &amp; latency</h3>
+            <dl class="conn-dl">
+              <dt id="rate-label"></dt><dd id="rates">—</dd>
+              <dt id="inference-label"></dt><dd id="inference-time">—</dd>
+              <dt id="latency-label"></dt><dd id="latency">—</dd>
+              <dt id="source-age-label"></dt><dd id="source-age">—</dd>
+              <dt id="receive-age-label"></dt><dd id="receive-age">—</dd>
+            </dl>
+          </section>
+          <section class="panel conn-card">
+            <h3 id="conn-card-engine-title" class="conn-card-title">Inference engine &amp; hardware</h3>
+            <dl class="conn-dl">
+              <dt id="engine-label"></dt><dd id="engine-info">—</dd>
+              <dt id="providers-label"></dt><dd id="provider-info">—</dd>
+              <dt id="fallback-label"></dt><dd id="fallback-info">—</dd>
+            </dl>
+          </section>
+          <section class="panel conn-card">
+            <h3 id="conn-card-stream-title" class="conn-card-title">Queue, drops &amp; native stream</h3>
+            <dl class="conn-dl">
+              <dt id="drop-label"></dt><dd id="drops">—</dd>
+              <dt id="queue-label"></dt><dd id="queue">—</dd>
+              <dt id="live-stock-label"></dt><dd id="live-stock-info">—</dd>
+              <dt id="stock-label"></dt><dd id="stock-info">—</dd>
+            </dl>
+          </section>
+          <section class="panel conn-card">
+            <h3 id="conn-card-session-title" class="conn-card-title">Session &amp; sensor clocks</h3>
+            <dl class="conn-dl">
+              <dt id="source-label"></dt><dd id="source-info">—</dd>
+              <dt id="result-label"></dt><dd id="result-info">—</dd>
+              <dt>raw_identity</dt><dd id="raw-identity">—</dd>
+              <dt>mouth_sensor_ns</dt><dd id="time-mouth">—</dd>
+            </dl>
+          </section>
+        </div>
+        <div id="conn-error-card" class="panel conn-error-card">
+          <h2 id="technical-error-title">Troubleshooting details</h2>
+          <pre id="technical-error" class="technical-error">—</pre>
+        </div>
+      </section>
+    </section>
+
     <section id="page-preferences" class="task-page" aria-labelledby="title" hidden>
-      <details id="advanced" class="panel disclosure-panel" open><summary id="advanced-title">Connection and performance</summary>
+      <div class="preferences-main panel">
+        <label class="check"><input id="output_enabled" form="settings" type="checkbox"><span id="udp-label">Send expressions to VRCFaceTracking</span></label>
+        <p id="settings-help" class="hint"></p>
+        <div id="mouth-routing" class="mouth-routing">
+          <div class="routing-head">
+            <div><strong id="mouth-mode-label" class="routing-title">Channel routing presets</strong><p id="mouth-mode-help" class="hint"></p></div>
+            <span id="routing-preset-badge" class="status-pill" role="status"></span>
+          </div>
+          <div id="preset-cards" class="preset-cards" role="group" aria-labelledby="mouth-mode-label">
+            <button id="preset-curated" class="preset-card" type="button"><strong id="preset-curated-title">Curated hybrid · Recommended</strong><span id="preset-curated-desc">Headset native handles stable mouth shapes (22); the new model drives missing, merged-only, and severe-crosstalk targets (24).</span></button>
+            <button id="preset-hybrid" class="preset-card" type="button"><strong id="preset-hybrid-title">Full native hybrid</strong><span id="preset-hybrid-desc">All 37 headset-supported targets use native output; 9 missing targets use the new model.</span></button>
+            <button id="preset-model-only" class="preset-card" type="button"><strong id="preset-model-title">Model only</strong><span id="preset-model-desc">All 46 morph targets use the new PC model (no headset result sharing needed).</span></button>
+          </div>
+          <p id="hybrid-live-hint" class="hint" hidden></p>
+          <details id="hybrid-channels-panel" class="disclosure-panel">
+            <summary><span id="hybrid-channels-title">Adjust source per morph target</span><span id="hybrid-channels-summary" class="small-badge"></span></summary>
+            <p id="hybrid-channels-help" class="hint"></p>
+            <div class="routing-toolbar">
+              <div class="actions routing-filters">
+                <button id="filter-all" class="filter-chip" type="button">All</button>
+                <button id="filter-stock" class="filter-chip" type="button">Native</button>
+                <button id="filter-model" class="filter-chip" type="button">New model</button>
+                <button id="filter-limited" class="filter-chip" type="button">Missing / merged</button>
+              </div>
+              <input id="channel-search" class="routing-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter morph targets…">
+            </div>
+            <div id="hybrid-channels-list" class="morph-groups"></div>
+          </details>
+        </div>
+      </div>
+      <section id="settings-filtering" class="panel settings-card">
+        <div class="settings-card-head">
+          <h2 id="filtering-title">Filtering &amp; smoothing</h2>
+          <p id="filtering-help" class="hint">Applies live on save without stopping tracking.</p>
+        </div>
+        <label class="check filter-toggle"><input id="filter_enabled" form="settings" type="checkbox"><span id="filter-enabled-label">Enable One-Euro filter</span></label>
+        <div class="fields">
+          <label><span id="filter-min-cutoff-label">Min cutoff frequency (Hz)</span><input id="filter_min_cutoff" form="settings" type="number" min="0.01" max="100" step="any" required><span id="filter-min-cutoff-help" class="field-hint"></span></label>
+          <label><span id="filter-beta-label">Speed coefficient (beta)</span><input id="filter_beta" form="settings" type="number" min="0" max="1000" step="any" required><span id="filter-beta-help" class="field-hint"></span></label>
+          <label><span id="filter-d-cutoff-label">Derivative cutoff (Hz)</span><input id="filter_d_cutoff" form="settings" type="number" min="0.01" max="100" step="any" required><span id="filter-d-cutoff-help" class="field-hint"></span></label>
+          <label><span id="expiry-label">Result expiry (ms)</span><input id="stale_ms" form="settings" type="number" min="1" step="any" required><span id="expiry-help" class="field-hint"></span></label>
+        </div>
+      </section>
+      <details id="settings-inference" class="panel disclosure-panel"><summary id="inference-settings-title">Model &amp; inference</summary>
+        <p id="inference-settings-help" class="hint settings-group-help">Inference rate and preview rate apply live; changing model path, device, GPU adapter, or CPU threads stops the current run when saved.</p>
+        <label><span id="model-path-label">Model path</span><input id="model_path" form="settings" autocomplete="off" spellcheck="false"></label>
+        <div class="fields">
+          <label><span id="inference-fps-label">Inference rate (fps)</span><div class="fps-slider-row"><input id="inference_fps_slider" type="range" min="15" max="90" step="1" value="45" aria-label="Inference rate slider"><input id="inference_fps" form="settings" type="number" min="0" max="90" step="1" required><span id="inference-fps-unit" class="fps-unit">fps</span></div><span id="inference-fps-help" class="field-hint"></span></label>
+          <label><span id="device-label">Inference device</span><select id="device" form="settings"><option id="device-auto" value="auto">Auto</option><option id="device-dml" value="dml">DirectML (GPU / iGPU)</option><option id="device-cpu" value="cpu">CPU (0% GPU load)</option><option id="device-cuda" value="cuda">CUDA (custom ORT DLL)</option><option id="device-openvino" value="openvino">OpenVINO GPU (custom ORT DLL)</option></select></label>
+          <label><span id="gpu-device-label">DirectML GPU adapter</span><select id="gpu_device_id" form="settings"><option value="-1">Auto (first hardware GPU)</option></select><span id="gpu-device-help" class="field-hint"></span></label>
+          <label><span id="cpu-threads-label">CPU inference threads</span><select id="cpu_threads" form="settings"><option id="cpu-threads-auto" value="0">Auto (2–4 threads)</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="6">6</option><option value="8">8</option></select><span id="cpu-threads-help" class="field-hint"></span></label>
+          <label><span id="fps-label">Preview rate (fps)</span><input id="preview_fps" form="settings" type="number" min="1" max="30" required></label>
+        </div>
+      </details>
+      <details id="advanced" class="panel disclosure-panel"><summary id="advanced-title">Headset &amp; ports</summary>
+        <p id="connection-settings-help" class="hint settings-group-help">Changing headset address or port settings stops the current run when saved.</p>
         <label><span id="host-label">Manual headset address</span><input id="headset_host" form="settings" autocomplete="off" spellcheck="false"></label>
         <div class="fields">
           <label><span id="port-label">Mouth port</span><input id="headset_port" form="settings" type="number" min="1" max="65535" required></label>
           <label><span id="eye-left-port-label">Left eye port</span><input id="eye_left_port" form="settings" type="number" min="1" max="65535" required></label>
           <label><span id="eye-right-port-label">Right eye port</span><input id="eye_right_port" form="settings" type="number" min="1" max="65535" required></label>
-          <label><span id="fps-label">Preview rate (fps)</span><input id="preview_fps" form="settings" type="number" min="1" max="30" required></label>
+          <label><span id="output-port-label">UDP port on this PC</span><input id="output_port" form="settings" type="number" min="1" max="65535" required></label>
         </div>
+        <p id="migration" class="hint" hidden></p>
       </details>
-      <div class="actions settings-save"><button id="save" type="button" disabled>Save settings</button><span id="config-state"></span></div>
-      <details id="diagnostics" class="panel disclosure-panel"><summary id="diagnostics-title">Diagnostics</summary>
-        <h2 id="technical-error-title">Troubleshooting details</h2><pre id="technical-error" class="technical-error"></pre>
-        <dl><dt id="source-label"></dt><dd id="source-info">—</dd><dt>raw_identity</dt><dd id="raw-identity">—</dd>
-          <dt>mouth_sensor_ns</dt><dd id="time-mouth">—</dd><dt id="source-age-label"></dt><dd id="source-age">—</dd><dt id="receive-age-label"></dt><dd id="receive-age">—</dd><dt id="rate-label"></dt><dd id="rates">—</dd>
-          <dt id="drop-label"></dt><dd id="drops">—</dd>
-        </dl><p id="snapshot-state" class="hint"></p>
-      </details>
+      <div class="actions settings-save"><button id="save" type="button" disabled>Save settings</button><button id="discard-settings" type="button" hidden>Discard changes</button><span id="config-state"></span></div>
+      <details id="replay-tools" class="panel disclosure-panel"><summary id="replay-tools-title">Replay a saved recording</summary><label><span id="replay-path-label">Replay dataset (.npz)</span><input id="replay_path" form="settings" autocomplete="off" spellcheck="false"></label><button id="replay" type="button" disabled>Replay data</button><p id="replay-info" class="hint"></p></details>
+      <p class="task-tip settings-diag-tip"><span id="settings-diag-text">Looking for live expression meters or connection stats?</span> <a id="settings-go-diagnostics" href="#/diagnostics">Open Diagnostics →</a></p>
     </section>
-    <footer class="page-footer"><span>PICO PC STUDIO</span><span id="footer-note">Your camera streams stay on this PC.</span></footer>
+    <footer class="page-footer"><span>PICO MOUTH STUDIO</span><span id="footer-note">Your expressions, on your PC.</span></footer>
   </div>
 </main></body></html>
