@@ -2,6 +2,25 @@
 
 English | [简体中文](CHANGELOG_zh.md)
 
+## [2.8.4] - 2026-12-06
+
+### Features
+- **Independent eye and mouth expression inference switches**: Added dedicated switches for eye expression inference (`/data/local/tmp/picoet-eye-tracking`) and mouth expression inference (`/data/local/tmp/picoet-mouth-tracking`) in the headset companion app's **Module** tab and CLI. Disabling a channel completely skips its SNPE inference and post-processing (`effective_eye_hz=0` or `effective_mouth_hz=0`) while preserving your saved target rate, lowering NPU load and heat—ideal when pairing PICO eye tracking with an external mouth tracker such as Cymple.
+- **Decoupled 1–90 Hz eye and mouth scheduling**: Removed the `mouth_hz <= eye_hz` coupling. Eye and mouth expression inference now dispatch independently on their own source clocks, supporting eye-only, mouth-only, or asymmetric rates (such as 30 Hz eyes with 90 Hz mouth) while keeping dual 90/90 Hz on the parallel async mouth-worker path.
+- **System Face Tracking guidance when both expression models are off**: When both eye and mouth expression inference are switched off in the companion app, an inline notice reminds you that you can also turn off Face Tracking in PICO system settings to power down the lower face camera without affecting native eye gaze (PicoET-Enhance never modifies system settings directly).
+- **Atomic channel-state broadcast for PicoFacialBridge**: `picoet.sh` publishes an atomic `picoet.enhance.state` property (`mode=<off|dual> gate=<off|on> eye=<on|off> mouth=<on|off>`) alongside legacy `picoet.enhance.{mode,gate,eye,mouth}` properties, so `PicoFacialBridge v0.8.2+` can detect disabled expression channels without torn reads—pausing face forwarding when mouth is off while keeping native gaze, real pupil diameter, and standalone gaze running when only eye expressions are off.
+- **Safer multi-file configuration writes & panel status sync**: `picoet-config` snapshots all runtime setting files for automatic rollback on partial write failure, and the companion panel migrates legacy drafts while checking both saved and live runtime state before enabling **Apply**.
+
+### Design Rationale
+- Evaluating eye and mouth clocks independently avoids unnecessary SNPE runs instead of forcing eye inference whenever mouth inference runs. Checking `cv::Mat` pixel validity directly (`data != nullptr` and `dims >= 2 && rows > 0 && cols > 0`) supports external non-refcounted buffers while keeping refcounted `UMatData` ownership transfer for the parallel mouth worker.
+- Publishing all four runtime flags in one `picoet.enhance.state` property prevents rootless readers from observing partially updated properties during mode or channel switches.
+- Advising users to toggle PICO's built-in Face Tracking setting instead of mutating `key_ft_enable` from the module keeps uninstall and disable completely clean with no leftover system-setting changes.
+
+### Notes & Caveats
+- `versionCode` is `36` (superseding the unpublished `v2.8.3` tag). The payload state report uses schema `5` (`picoet.sh` remains backward compatible with schemas `2`–`4`), and all existing saved settings and post-processing presets are preserved on upgrade.
+- Disabling eye expression inference never stops native headset gaze tracking, real pupil diameter, or standalone native gaze. Pair with `PicoFacialBridge v0.8.2+` for full decoupled native-eye and standalone-gaze handling.
+- PC Studio carries no functional changes in `v2.8.4`; its version number is bumped in lockstep with the Magisk module.
+
 ## [2.8.3] - 2026-12-06
 
 ### Features

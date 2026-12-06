@@ -10,9 +10,10 @@
     <string name="module_independent_eyes_title">Independent left &amp; right eye expressions</string>
     <string name="module_independent_eyes_hint">Removes cross-eye coupling on blink, gaze direction, eye wide, and brows. Turn off to restore stock cross-eye blending while keeping custom rates, NPU profile, and post-processing.</string>
     <string name="module_eye_tracking_title">Eye expression inference</string>
-    <string name="module_eye_tracking_hint">Turn off to skip eye expression model inference (blink, eye look, and brows) to reduce NPU load and heat; native headset gaze and real pupil diameter are unaffected. Recent PicoFacialBridge builds automatically pause eye forwarding and notify you; older clients may require toggling Eye manually.</string>
+    <string name="module_eye_tracking_hint">Turn off to skip eye expression model inference (blink, eye look, and brows) to reduce NPU load and heat. Native headset gaze, real pupil diameter, and standalone gaze forwarding remain active; PicoFacialBridge v0.8.2+ continues forwarding native eye data and shows a notice.</string>
     <string name="module_mouth_tracking_title">Mouth expression inference</string>
-    <string name="module_mouth_tracking_hint">Turn off to skip mouth model inference completely, reducing NPU load and heat—ideal with external mouth trackers such as Cymple. Recent PicoFacialBridge builds automatically pause face forwarding and notify you; older clients may require toggling Face manually.</string>
+    <string name="module_mouth_tracking_hint">Turn off to skip mouth model inference completely, reducing NPU load and heat—ideal with external mouth trackers such as Cymple. PicoFacialBridge v0.8.1+ automatically pauses face forwarding and notifies you; older clients may require toggling Face manually.</string>
+    <string name="module_both_expressions_off_notice">Both eye and mouth expression models are switched off in this configuration. If you apply these settings and do not need facial expressions at all, consider turning off Face Tracking in PICO system settings to stop the lower face camera and save additional power (native eye gaze remains unaffected).</string>
     <string name="module_feature_on">On</string>
     <string name="module_feature_off">Off</string>
     <string name="module_feature_on_hz">On ({0} Hz)</string>

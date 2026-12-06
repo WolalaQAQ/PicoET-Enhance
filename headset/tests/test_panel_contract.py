@@ -365,6 +365,10 @@ class RootlessPanelContract(unittest.TestCase):
         uninstall = (ROOT/'magisk-picoet-enhance/uninstall.sh').read_text(encoding='utf-8')
         self.assertIn('/data/local/tmp/picoet-eye-tracking', uninstall)
         self.assertIn('/data/local/tmp/picoet-mouth-tracking', uninstall)
+        activity = (ROOT/'headset/src/dev/pico/etenhance/MainActivity.java').read_text(encoding='utf-8')
+        self.assertIn('moduleBothExpressionsOffNotice', activity)
+        self.assertIn('moduleDraft.enhanced && !moduleDraft.eyeTracking && !moduleDraft.mouthTracking', activity)
+        self.assertIn('module_both_expressions_off_notice', activity)
 
     def test_camera_switch_is_bundled_opt_in_and_uses_existing_control_lock(self):
         service = (ROOT/'magisk-picoet-enhance/service.sh').read_text()

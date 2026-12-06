@@ -34,6 +34,7 @@ public final class MainActivity extends ProcessingActivity {
     // Module settings views
     private TextView moduleRuntimeStatus, moduleClientStatus, moduleBlockedNotice;
     private TextView modulePupilState, moduleIndepEyesState, moduleEyeTrackingState, moduleMouthTrackingState;
+    private TextView moduleBothExpressionsOffNotice;
     private TextView moduleEyeRateNote, moduleMouthRateNote, moduleNpuHint, moduleNpuTech;
     private TextView moduleStateChip, moduleFooterHint, moduleNotice;
     private Button eyeHzValue, mouthHzValue, eyeDec, eyeInc, mouthDec, mouthInc;
@@ -262,6 +263,11 @@ public final class MainActivity extends ProcessingActivity {
         });
         moduleMouthTrackingState = text(s("module_mouth_tracking_hint"), 13, MUTED, false);
         addSwitchRow(featuresCard, "module_mouth_tracking_title", mouthTrackingToggle, moduleMouthTrackingState);
+        moduleBothExpressionsOffNotice = text(s("module_both_expressions_off_notice"), 13, AMBER, false);
+        moduleBothExpressionsOffNotice.setTag("module_both_expressions_off_notice");
+        moduleBothExpressionsOffNotice.setPadding(0, dp(10), 0, 0);
+        moduleBothExpressionsOffNotice.setVisibility(View.GONE);
+        featuresCard.addView(moduleBothExpressionsOffNotice);
         moduleEnhancementControls.add(pupilGateToggle);
         moduleEnhancementControls.add(independentEyesToggle);
         moduleEnhancementControls.add(eyeTrackingToggle);
@@ -709,6 +715,8 @@ public final class MainActivity extends ProcessingActivity {
         independentEyesToggle.setChecked(moduleDraft.independentEyes);
         eyeTrackingToggle.setChecked(moduleDraft.eyeTracking);
         mouthTrackingToggle.setChecked(moduleDraft.mouthTracking);
+        boolean bothExpressionsOff = moduleDraft.enhanced && !moduleDraft.eyeTracking && !moduleDraft.mouthTracking;
+        moduleBothExpressionsOffNotice.setVisibility(bothExpressionsOff ? View.VISIBLE : View.GONE);
         for (View v : moduleEnhancementControls) v.setEnabled(enhancedControlsActive);
 
         String matchedPreset = moduleDraft.matchingPreset();

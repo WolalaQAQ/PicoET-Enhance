@@ -1,6 +1,6 @@
 [package]
 name = "picoet-pc-studio"
-version = "2.8.3"
+version = "2.8.4"
 description = "PicoET-Enhance PC Studio LAN camera preview and Cymple eye relay"
 license = "MIT"
 edition = "2021"

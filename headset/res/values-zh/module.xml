@@ -10,9 +10,10 @@
     <string name="module_independent_eyes_title">左右眼独立表情</string>
     <string name="module_independent_eyes_hint">解除眨眼、眼动方向、瞪眼与眉部的跨眼耦合；关闭后恢复原厂双眼联动，仍保留自定义频率、NPU 挡位与后处理。</string>
     <string name="module_eye_tracking_title">眼部表情推理</string>
-    <string name="module_eye_tracking_hint">关闭后完全跳过眼部表情模型推理（眨眼、眼动方向与眉部），可降低 NPU 负载与发热；不影响头显原生基础视线追踪与真实瞳孔直径。新版 PicoFacialBridge 会自动暂停眼部转发并提示，旧客户端需手动关闭对应订阅。</string>
+    <string name="module_eye_tracking_hint">关闭后完全跳过眼部表情模型推理（眨眼、眼动方向与眉部），可降低 NPU 负载与发热。不影响系统原生眼神追踪、真实瞳孔直径与独立原生视线转发；PicoFacialBridge v0.8.2+ 会继续转发原生眼动数据并显示提示。</string>
     <string name="module_mouth_tracking_title">嘴部（面捕）推理</string>
-    <string name="module_mouth_tracking_hint">关闭后完全跳过嘴部模型推理，可显著降低 NPU 负载与发热；搭配外置面捕（如 Cymple）时可关闭。新版 PicoFacialBridge 会自动暂停面捕转发并提示，旧客户端需手动关闭对应订阅。</string>
+    <string name="module_mouth_tracking_hint">关闭后完全跳过嘴部模型推理，可显著降低 NPU 负载与发热；搭配外置面捕（如 Cymple）时可关闭。PicoFacialBridge v0.8.1+ 会自动暂停面捕转发并提示，旧客户端需手动关闭对应订阅。</string>
+    <string name="module_both_expressions_off_notice">当前配置已关闭眼部与嘴部表情推理。应用后若完全不需要表情模拟，也可直接在 PICO 系统设置中关闭「表情模拟」以同时停用面部相机、进一步省电（不影响系统原生眼神追踪）。</string>
     <string name="module_feature_on">开</string>
     <string name="module_feature_off">关</string>
     <string name="module_feature_on_hz">开（{0} Hz）</string>
