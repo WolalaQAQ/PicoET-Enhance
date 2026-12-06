@@ -8,6 +8,7 @@
 [![Version](https://img.shields.io/badge/Version-v2.8.0-green.svg)](https://github.com/WolalaQAQ/PicoET-Enhance/releases)
 [![Platform](https://img.shields.io/badge/PICO%204%20Pro-PICO%20OS%205.13.7-orange.svg)](#requirements)
 [![Releases](https://img.shields.io/github/v/release/WolalaQAQ/PicoET-Enhance)](https://github.com/WolalaQAQ/PicoET-Enhance/releases)
+[![PicoEnhance](https://img.shields.io/badge/Suite-PicoEnhance-0A24FF.svg)](https://wolalaqaq.github.io/PicoEnhance/)
 
 **English** | [简体中文](README_zh.md)
 
@@ -348,3 +349,7 @@ Join the Pico-Enhance community for help, discussion and release announcements.
 ## License
 
 Original code and scripts are licensed under the [MIT License](LICENSE). **ShadowHook 2.0.1** (included via the `hook/third_party/shadowhook` Git submodule) includes MIT- and BSD-licensed components, the camera transport bundles **libjpeg-turbo**, and PC Studio statically links Rust/Tauri v2 dependencies (including MIT, Apache-2.0, BSD, Zlib, Unicode-3.0, and unmodified MPL-2.0 crates); all notices are shipped with both the Magisk ZIP and PC Studio packages and listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project contains and distributes no PICO binaries.
+
+---
+
+Part of the **[PicoEnhance](https://wolalaqaq.github.io/PicoEnhance/)** suite ([GitHub](https://github.com/WolalaQAQ/PicoEnhance)).

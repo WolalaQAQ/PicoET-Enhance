@@ -8,6 +8,7 @@
 [![Version](https://img.shields.io/badge/Version-v2.8.0-green.svg)](https://github.com/WolalaQAQ/PicoET-Enhance/releases)
 [![Platform](https://img.shields.io/badge/PICO%204%20Pro-PICO%20OS%205.13.7-orange.svg)](#环境要求)
 [![Releases](https://img.shields.io/github/v/release/WolalaQAQ/PicoET-Enhance)](https://github.com/WolalaQAQ/PicoET-Enhance/releases)
+[![PicoEnhance](https://img.shields.io/badge/Suite-PicoEnhance-0A24FF.svg)](https://wolalaqaq.github.io/PicoEnhance/)
 
 [English](README.md) | **简体中文**
 
@@ -348,3 +349,7 @@ pwsh -File build-picoet-enhance.ps1 -Python python
 ## 许可证
 
 本项目原创代码与脚本采用 [MIT 许可证](LICENSE)。**ShadowHook 2.0.1**（通过 `hook/third_party/shadowhook` Git 子模块引入）包含 MIT / BSD 许可依赖，相机传输模块内置 **libjpeg-turbo**，PC Studio 静态链接 Rust / Tauri v2 依赖（包含 MIT、Apache-2.0、BSD、Zlib、Unicode-3.0 与未修改的 MPL-2.0 crates）；所有第三方声明均随 Magisk ZIP 与 PC Studio 安装包一并分发并汇总于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目不包含也不分发任何 PICO 二进制。
+
+---
+
+属于 **[PicoEnhance](https://wolalaqaq.github.io/PicoEnhance/)** 开源增强套件（[GitHub](https://github.com/WolalaQAQ/PicoEnhance)）。
