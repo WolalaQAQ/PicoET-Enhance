@@ -366,6 +366,7 @@ Join the Pico-Enhance community for help, discussion, and release announcements.
 
 - **[@Rulez777](https://github.com/Rulez777)** — for pioneering on-headset mouth-camera tongue direction tracking, guided calibration, and personal head retraining in [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4), which initiated the LAN camera streaming and PC tracking pipeline.
 - **[@UndefinedSignal](https://github.com/UndefinedSignal)** — for [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) and MIT-licensed [MouthLink](https://github.com/UndefinedSignal/MouthLink), whose whole-mouth regression contract, Pillow preprocessing, and source-paired training workflow shaped PC Studio's 50-channel mouth tracking.
+- **[@renanbaluarte](https://github.com/renanbaluarte)** — for diagnosing the Magisk `sepolicy.rule` syntax issue and missing `/data/adb` directory traversal permission under SELinux Enforcing in [issue #3](https://github.com/WolalaQAQ/PicoET-Enhance/issues/3), and verifying the fix on PICO 4 Enterprise.
 
 ## License
 
