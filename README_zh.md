@@ -362,6 +362,11 @@ pwsh -File build-picoet-enhance.ps1 -Python python
 
 <img src="assets/community/qq-group-qr.png" alt="Pico-Enhance QQ 群二维码" width="240">
 
+## 鸣谢
+
+- **[@Rulez777](https://github.com/Rulez777)** — 在 [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4) 中率先探索头显端嘴部相机舌部方向追踪、引导校准与个人微调原型，开启了后续的局域网相机传输与 PC 端追踪链路。
+- **[@UndefinedSignal](https://github.com/UndefinedSignal)** — 提出 [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) 并开源 MIT 许可的 [MouthLink](https://github.com/UndefinedSignal/MouthLink)，其整嘴回归契约、Pillow 预处理与同源标签训练思路为 PC Studio 的 50 通道整嘴追踪奠定了基础。
+
 ## 许可证
 
 本项目原创代码与脚本采用 [MIT 许可证](LICENSE)。**ShadowHook 2.0.1**（通过 `hook/third_party/shadowhook` Git 子模块引入）包含 MIT / BSD 许可依赖，相机传输模块内置 **libjpeg-turbo**，PC Studio 静态链接 Rust / Tauri v2 依赖（包含 MIT、Apache-2.0、BSD、Zlib、Unicode-3.0 与未修改的 MPL-2.0 crates）；所有第三方声明均随 Magisk ZIP 与 PC Studio 安装包一并分发并汇总于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目不包含也不分发任何 PICO 二进制。

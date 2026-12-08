@@ -280,6 +280,6 @@ python camera-source/checks/test_device.py
 
 ## 鸣谢与参考
 
-- 相机与 PC 链路起步于 Rulez777 的 [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4)（审阅提交 `f5f7894c6b30a86fd4699d721f966b6a01861443`）。
-- 整嘴回归契约、Pillow 预处理与同源标签思路参考 UndefinedSignal 的 [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) 与 MIT 许可的 MouthLink（审阅提交 `39e091f4191d2ea1ad8536120924cdf61949dae2`）。
+- 相机与 PC 链路起步于 [@Rulez777](https://github.com/Rulez777) 的 [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4)（审阅提交 `f5f7894c6b30a86fd4699d721f966b6a01861443`）。
+- 整嘴回归契约、Pillow 预处理与同源标签思路参考 [@UndefinedSignal](https://github.com/UndefinedSignal) 的 [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) 与 MIT 许可的 [MouthLink](https://github.com/UndefinedSignal/MouthLink)（审阅提交 `39e091f4191d2ea1ad8536120924cdf61949dae2`）。
 - 相关素材与开源组件许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

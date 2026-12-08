@@ -20,6 +20,10 @@
 - **配套 VRCFT 模块**：接收 PC 端整嘴扩展 `MFR1` 数据需搭配 **`UnifiedPicoModule v0.5.0+`**（常规头显眼面捕与 Cymple 眼部转发仍兼容现有环境）。
 - `versionCode` 为 `39`。因内置纯 Rust WGPU/CPU 个人 LoRA 微调运行时，`PicoET-PC-Studio.exe` 未压缩单文件约 44.5 MB。升级完整保留现有头显配置、Lite v2 基座权重、个人校准档案与录制数据。
 
+### 鸣谢
+- 特别感谢 **[@Rulez777](https://github.com/Rulez777)**（[PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4)）率先探索头显端嘴部相机舌部方向追踪与引导校准／微调原型，开启了后续的局域网相机传输与 PC 追踪链路。
+- 特别感谢 **[@UndefinedSignal](https://github.com/UndefinedSignal)**（[issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) 与 MIT 许可的 [MouthLink](https://github.com/UndefinedSignal/MouthLink)）提供的整嘴回归契约、Pillow 预处理与同源标签训练思路，奠定了 PC Studio 50 通道整嘴追踪的基础。
+
 ## [2.8.4] - 2026-12-06
 
 ### 新增

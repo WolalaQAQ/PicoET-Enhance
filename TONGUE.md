@@ -280,6 +280,6 @@ python camera-source/checks/test_device.py
 
 ## Credits and notices
 
-- The camera and PC pipeline started from Rulez777's [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4) (reviewed at `f5f7894c6b30a86fd4699d721f966b6a01861443`).
-- The whole-mouth regression contract, Pillow preprocessing, and source-paired label design draw on UndefinedSignal's [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) and MIT-licensed MouthLink (reviewed at `39e091f4191d2ea1ad8536120924cdf61949dae2`).
+- The camera and PC pipeline started from [@Rulez777](https://github.com/Rulez777)'s [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4) (reviewed at `f5f7894c6b30a86fd4699d721f966b6a01861443`).
+- The whole-mouth regression contract, Pillow preprocessing, and source-paired label design draw on [@UndefinedSignal](https://github.com/UndefinedSignal)'s [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) and MIT-licensed [MouthLink](https://github.com/UndefinedSignal/MouthLink) (reviewed at `39e091f4191d2ea1ad8536120924cdf61949dae2`).
 - Asset and third-party license notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

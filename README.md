@@ -362,6 +362,11 @@ Join the Pico-Enhance community for help, discussion, and release announcements.
 
 <img src="assets/community/qq-group-qr.png" alt="Pico-Enhance QQ group QR code" width="240">
 
+## Acknowledgments
+
+- **[@Rulez777](https://github.com/Rulez777)** — for pioneering on-headset mouth-camera tongue direction tracking, guided calibration, and personal head retraining in [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4), which initiated the LAN camera streaming and PC tracking pipeline.
+- **[@UndefinedSignal](https://github.com/UndefinedSignal)** — for [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) and MIT-licensed [MouthLink](https://github.com/UndefinedSignal/MouthLink), whose whole-mouth regression contract, Pillow preprocessing, and source-paired training workflow shaped PC Studio's 50-channel mouth tracking.
+
 ## License
 
 Original code and scripts are licensed under the [MIT License](LICENSE). **ShadowHook 2.0.1** (included via the `hook/third_party/shadowhook` Git submodule) includes MIT- and BSD-licensed components, the camera transport bundles **libjpeg-turbo**, and PC Studio statically links Rust/Tauri v2 dependencies (including MIT, Apache-2.0, BSD, Zlib, Unicode-3.0, and unmodified MPL-2.0 crates); all notices are shipped with both the Magisk ZIP and PC Studio packages and listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project contains and distributes no PICO binaries.

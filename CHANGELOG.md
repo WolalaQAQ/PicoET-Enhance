@@ -20,6 +20,10 @@ English | [简体中文](CHANGELOG_zh.md)
 - **Paired VRCFT receiver**: Receiving PC extended mouth `MFR1` output requires **`UnifiedPicoModule v0.5.0+`** (standard headset eye/face tracking and Cymple eye relay remain compatible with existing setups).
 - `versionCode` is `39`. Because PC Studio embeds the pure-Rust WGPU/CPU personal LoRA fine-tuning runtime, `PicoET-PC-Studio.exe` is ~44.5 MB uncompressed. Existing headset configs, Lite v2 base weights, calibration profiles, and recordings are preserved across upgrades.
 
+### Acknowledgments
+- Special thanks to **[@Rulez777](https://github.com/Rulez777)** ([PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4)) for pioneering on-headset mouth-camera tongue direction tracking and guided calibration/retraining, which initiated the LAN camera streaming and PC tracking pipeline.
+- Special thanks to **[@UndefinedSignal](https://github.com/UndefinedSignal)** ([issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) and MIT-licensed [MouthLink](https://github.com/UndefinedSignal/MouthLink)) for the whole-mouth regression contract, Pillow preprocessing, and source-paired training workflow that shaped PC Studio's 50-channel whole-mouth pipeline.
+
 ## [2.8.4] - 2026-12-06
 
 ### Features
