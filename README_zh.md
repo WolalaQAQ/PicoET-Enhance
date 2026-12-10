@@ -367,6 +367,7 @@ pwsh -File build-picoet-enhance.ps1 -Python python
 - **[@Rulez777](https://github.com/Rulez777)** — 在 [PR #4](https://github.com/WolalaQAQ/PicoET-Enhance/pull/4) 中率先探索头显端嘴部相机舌部方向追踪、引导校准与个人微调原型，开启了后续的局域网相机传输与 PC 端追踪链路。
 - **[@UndefinedSignal](https://github.com/UndefinedSignal)** — 提出 [issue #5](https://github.com/WolalaQAQ/PicoET-Enhance/issues/5) 并开源 MIT 许可的 [MouthLink](https://github.com/UndefinedSignal/MouthLink)，其整嘴回归契约、Pillow 预处理与同源标签训练思路为 PC Studio 的 50 通道整嘴追踪奠定了基础。
 - **[@renanbaluarte](https://github.com/renanbaluarte)** — 在 [issue #3](https://github.com/WolalaQAQ/PicoET-Enhance/issues/3) 中定位了 SELinux Enforcing 下的 Magisk `sepolicy.rule` 语法问题与缺失的 `/data/adb` 目录穿越权限，并在 PICO 4 Enterprise 上协助验证修复。
+- **[@YukinoStuki2](https://github.com/YukinoStuki2)** — 在测试期间提供测试数据集，并配合完成了大量测试。
 
 ## 许可证
 
