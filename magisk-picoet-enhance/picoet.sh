@@ -550,10 +550,19 @@ restart_and_inject() {
     fi
     i=0
     new=
+    manual_token=
     while [ $i -lt 20 ]; do
         token=$(service_identity)
         new=${token%%:*}
-        [ -n "$new" ] && [ "$new" != "$old" ] && service_ready "$token" && break
+        if [ -n "$new" ] && [ "$new" != "$old" ]; then
+            # A replacement can outlive the manual Binder readiness timeout.
+            # Identify it before waiting so a later ensure cannot restart it again.
+            if [ "$token" != "$manual_token" ]; then
+                echo "$token" > "$MANUAL_INSTANCE" || die "cannot record manual service instance"
+                manual_token=$token
+            fi
+            service_ready "$token" && break
+        fi
         sleep 0.5
         i=$((i + 1))
     done
@@ -562,7 +571,6 @@ restart_and_inject() {
     # It has now exited and no new payload has been injected; retire that late
     # event before applying the explicitly requested mode with a fresh budget.
     acknowledge_unsafe
-    echo "$token" > "$MANUAL_INSTANCE" || die "cannot record manual service instance"
     if [ "$(saved_mode)" = off ]; then
         log "switched off: service pid ${old:-none} -> $new, no injection"
     else

@@ -232,4 +232,36 @@ expect_run 0 2 "recovered instance"
 assert_eq "$PHASE" ready "recovered phase"
 assert_eq "$APPLIED_MODE" dual "recovered mode"
 
+# 15. A manual replacement can appear before its Binder service is ready.
+# Exercise the actual restart path. No wall clock waits or real service calls.
+(
+    service_pid() { echo 789; }
+    sleep() { :; }
+    identity=888:123
+    record='5 888 123 failed_alloc off on 90 90 8 1 1 1'
+    mapped=0
+    clients=unknown
+    MODE=dual
+    : > "$tmp/restarts"
+    rm -f "$MANUAL_INSTANCE" "$AUTO_ATTEMPTS" "$RECOVERY_USED"
+    if (restart_and_inject) > "$tmp/manual.log" 2>&1; then
+        echo "FAIL: manual apply should time out waiting for Binder"
+        exit 1
+    fi
+    grep -q "service did not become Binder-ready" "$tmp/manual.log" || {
+        cat "$tmp/manual.log"
+        exit 1
+    }
+    clients=0
+    MODE=ensure
+    expect_run 1 1 "late Binder readiness does not restart the manual instance twice"
+    assert_eq "$(cat "$MANUAL_INSTANCE")" "$identity" "manual identity retained on timeout"
+    [ ! -e "$RECOVERY_USED" ] || { echo "FAIL: manual timeout spent the recovery budget"; exit 1; }
+    # A different process must still be eligible for its own automatic attempt.
+    identity=889:124
+    record='5 889 124 failed_alloc off on 90 90 8 1 1 1'
+    mapped=0
+    expect_run 7 2 "manual marker does not suppress recovery of a later instance"
+)
+
 echo "PASS: allocation failure recovery"
