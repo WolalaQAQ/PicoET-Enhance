@@ -283,6 +283,7 @@ At boot, `service.sh` waits for `sys.boot_completed=1` and a Binder `dumpsys` re
 
 - **Transient retry (exit `3`)**: If no safe executor thread is available or a temporary signal interrupts attachment, the watchdog releases the lock and waits 30 s before retrying without consuming any budget.
 - **Recovery budget**: Unsafe failures (exits `4`/`5` or async rollback failure) share **1** automatic restart-and-retry per boot or explicit mode command.
+- A clean rollback after ShadowHook allocation error 40 may use that same restart budget once the tracking service is confirmed idle. Status stays `failed` until the replacement reports its own state.
 - **Stability budget**: Automatic injection runs against at most **3** consecutive unstable service instances; the counter resets only after one instance stays continuously `ready` for 60 s.
 
 For complete state files, script internals, and module layout, see [`magisk-picoet-enhance/README.md`](magisk-picoet-enhance/README.md).

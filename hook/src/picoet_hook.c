@@ -565,10 +565,12 @@ bool snpe_symbols_available(uintptr_t plugin)
     if (available) append_log("snpe-version=1.61.0.3616 static function/literals and imports guarded; getter not called");
     return available;
 }
-void* install_function(uintptr_t base, size_t offset, const char* stage, void* proxy, void** original)
+void* install_function(uintptr_t base, size_t offset, const char* stage, void* proxy, void** original,
+                       int& failure_errno)
 {
     void* hook = shadowhook_hook_func_addr(reinterpret_cast<void*>(base + offset), proxy, original);
     int error = shadowhook_get_errno();
+    if (!hook) failure_errno = error;
     log_fmt("hook stage=%s site=0x%zx address=%p handle=%p trampoline=%p errno=%d message=%s",
             stage, offset, reinterpret_cast<void*>(base + offset), hook, *original, error,
             shadowhook_to_errmsg(error));
@@ -634,7 +636,7 @@ bool rollback_hook(void* hook, const char* stage, size_t offset, bool instructio
              shadowhook_to_errmsg(error));
     return rc == 0;
 }
-int install_plugin(uintptr_t base)
+int install_plugin(uintptr_t base, int& failure_errno)
 {
     log_fmt("install begin pid=%ld base=%p version=%s", (long)getpid(),
             reinterpret_cast<void*>(base), kExpressionVersion);
@@ -677,7 +679,7 @@ int install_plugin(uintptr_t base)
     bool installed = true;
     for (auto& f : functions) {
         *f.original = nullptr;
-        f.hook = install_function(base, f.offset, f.stage, f.proxy, f.original);
+        f.hook = install_function(base, f.offset, f.stage, f.proxy, f.original, failure_errno);
         if (!f.hook || !*f.original) { installed = false; break; }
     }
     if (installed) for (auto& i : instructions) {
@@ -833,7 +835,8 @@ int read_enhanced_mode()
 void on_plugin_found(void* base)
 {
     picoet_plugin_base = (unsigned long long)base;
-    int rc = install_plugin(reinterpret_cast<uintptr_t>(base));
+    int failure_errno = 0;
+    int rc = install_plugin(reinterpret_cast<uintptr_t>(base), failure_errno);
     if (rc != 0) {
         if (rc == -2) {
             // Do not let a service with residual branches/hooks continue running.
@@ -847,7 +850,9 @@ void on_plugin_found(void* base)
             append_log("unsafe rollback: terminating service");
             _exit(5);
         }
-        report_runtime("failed");
+        // Only report the allocation error after a clean rollback. Guard failures,
+        // timeouts and unsafe rollbacks must never enter the idle retry path.
+        report_runtime(failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_EXIT ? "failed_alloc" : "failed");
         return;
     }
     if (!g_gate_requested || __atomic_load_n(&picoet_gate_installed, __ATOMIC_ACQUIRE))

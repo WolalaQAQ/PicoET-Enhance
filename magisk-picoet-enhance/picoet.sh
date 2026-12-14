@@ -163,6 +163,7 @@ runtime_snapshot() {
     EFFECTIVE_INDEPENDENT_EYES=unreported
     EFFECTIVE_EYE_TRACKING=unreported
     EFFECTIVE_MOUTH_TRACKING=unreported
+    RETRY_ALLOC=0
     PHASE=unmapped
     MAPPED=no
     [ "$(getprop sys.boot_completed)" = 1 ] || return 0
@@ -213,7 +214,11 @@ EOF
         return 0
     fi
     [ "$report_pid:$report_start" = "$RUN_TOKEN" ] || return 0
-    case "$report_phase" in initializing|pending|ready|failed) ;; *) return 0 ;; esac
+    case "$report_phase" in
+        initializing|pending|ready|failed) ;;
+        failed_alloc) [ "$schema" = 5 ] && [ "$report_mode" = off ] || return 0 ;;
+        *) return 0 ;;
+    esac
     case "$report_mode" in off|left|right|dual) ;; *) return 0 ;; esac
     case "$report_gate" in on|off) ;; *) return 0 ;; esac
     if [ "$report_eye_tracking" = 0 ]; then
@@ -231,6 +236,10 @@ EOF
     fi
     [ "$(service_identity)" = "$RUN_TOKEN" ] || return 0
     PHASE=$report_phase
+    if [ "$PHASE" = failed_alloc ]; then
+        PHASE=failed
+        RETRY_ALLOC=1
+    fi
     [ "$PHASE" != ready ] || APPLIED_MODE=$report_mode
     APPLIED_GATE=$report_gate
     EFFECTIVE_EYE_HZ=$report_eye_hz
@@ -416,7 +425,24 @@ verify_artifacts() {
     fi
 }
 
-# Inject into the currently running service (no restart). Used at boot and by the watchdog.
+# Only a cleanly rolled-back allocation failure can benefit from a fresh process.
+# Reserve once under the existing control lock, even if init delays the restart.
+retry_idle_allocation() {
+    [ "$MODE" = ensure ] && [ "$RETRY_ALLOC" = 1 ] || return 1
+    [ "$auto_last" = "$RUN_TOKEN" ] && [ "$auto_count" -gt 0 ] && [ "$auto_count" -lt 3 ] || return 1
+    [ ! -e "$RECOVERY_USED" ] || return 1
+    inspect_clients "$RUN_TOKEN" && [ "$CLIENT_STATE" = idle ] || return 1
+    [ "$(service_identity)" = "$RUN_TOKEN" ] || return 1
+    echo "$RUN_TOKEN allocation" > "$RECOVERY_USED" || die "cannot persist recovery budget"
+    setprop ctl.restart "$SERVICE" || {
+        block_injection "restart request failed after allocation failure in $RUN_TOKEN"
+        return 1
+    }
+    log "requested one idle restart for $RUN_TOKEN after plugin allocation failure"
+    # The next watchdog tick will verify the replacement's identity and readiness.
+}
+
+# Reconcile the running service at boot and on each watchdog tick.
 inject_now() {
     # Refresh even in off/no-service/blocked states, and before any slow work.
     publish
@@ -433,7 +459,11 @@ inject_now() {
     [ -f "$BLOCKED" ] && return 1
     if [ "$MAPPED" = yes ]; then
         note_stable_instance
-        case "$PHASE" in ready|pending) return 0 ;; *) return 1 ;; esac
+        case "$PHASE" in
+            ready|pending) return 0 ;;
+            failed) retry_idle_allocation ;;
+        esac
+        return 1
     fi
     [ -n "$RUN_TOKEN" ] || return 1
     n=0
