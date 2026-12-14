@@ -53,7 +53,7 @@
 | `/data/local/tmp/picoet-hook.log` | 注入载荷运行日志 |
 | `/data/local/tmp/picoet-runtime/` | 私有运行期目录，存放按 PID 命名的载荷状态报告（`<pid>.state`）与异步 `unsafe` 标记 |
 | `/data/local/tmp/picoet-camera/` | 按服务实例隔离的 `0700` 暂存目录，存放 `video-channel.bin`、暂存相机 `.so` 副本、`camera-status.json` 与 `daemon.log` |
-| `/data/adb/picoet-enhance/` | 模块控制状态（`control.lock`、`boot.id`、`recovery.used`、`injection.blocked`、`unsafe.instance`、`unsafe.handled`、`automatic.attempts`、`camera.enabled`、`camera.results`、`camera.eyes`、`camera.instance`、`camera.failure`）与控制日志（`picoet.log`、`inject.log`、`service.log`、`panel.log`） |
+| `/data/adb/picoet-enhance/` | 模块控制状态（`control.lock`、`boot.id`、`recovery.used`、`injection.blocked`、`unsafe.instance`、`unsafe.handled`、`automatic.attempts`、`manual.instance`、`alloc.poll`、`camera.enabled`、`camera.results`、`camera.eyes`、`camera.instance`、`camera.failure`）与控制日志（`picoet.log`、`inject.log`、`service.log`、`panel.log`） |
 
 ## 命令行参考
 
@@ -92,6 +92,8 @@ sh "$MOD/picoet.sh" apply-module      # 校验 stdin 模块草稿、保存参数
    - `3`：暂时找不到安全的用户态执行线程或遭遇临时信号停止，**未写入任何字节**。`service.sh` 会释放锁并冷却 **30 秒** 后重试，不消耗两类预算。
    - `4` / `5`：残留部分映射（`4`）或远端调用 / 恢复进入不安全状态并已终止目标（`5`）；消耗共享恢复预算（每次开机或显式模式命令周期内最多 **1** 次自动重启重试）。载荷异步回滚失败共享同一份单次预算。
    - `6`：`--run-locked` 忙（另一条控制命令正持有 `control.lock`）。
+   - `7`：`ensure` 内部状态码，表示插件岛分配失败完整回滚后已发起一次空闲重启；`service.sh` 会跳过本轮的 `picoet-camera reconcile`，下一轮继续检查。
+   - **插件岛分配失败恢复**：ShadowHook 分配受限范围的跳转岛时会先扫描 `/proc/self/maps` 选取靠近插件的空闲页。若自动注入仍因 ShadowHook 错误 `40`（`Alloc island for exit failed`）或 `41`（`Alloc island for enter failed`）失败并完整回滚，私有 `failed_alloc` 报告在对外状态中仍显示为 `failed`。看护进程会在确认无活跃客户端后（服务忙碌或状态不完整时按 10 秒冷却延后复查），消耗同一份共享恢复预算为该不稳定自动实例请求一次重启；显式手动模式命令创建的实例不会二次自动重启。其他插件失败仍需手动处理。
 4. **连续不稳定实例上限**：自动注入最多连续尝试 **3** 个不稳定的服务实例（`automatic.attempts`）；仅当同一实例连续保持 `ready` 满 **60 秒** 后才会重置计数。
 5. **手动重置**：执行显式模式命令（`picoet.sh dual`、`off`、`toggle` 或 Magisk **操作** 按钮）会清空 `injection.blocked`、`recovery.used` 与 `automatic.attempts`。
 

@@ -15,6 +15,7 @@ state=/data/adb/picoet-enhance
 rm -f "$state/boot.id" "$state/control.lock" "$state/recovery.used" \
     "$state/injection.blocked" "$state/unsafe.instance" "$state/unsafe.handled" \
     "$state/automatic.attempts" "$state/automatic.attempts.tmp" \
+    "$state/manual.instance" "$state/alloc.poll" \
     "$state/picoet.log" "$state/inject.log" "$state/service.log" "$state/panel.log" "$state/panel.lock" "$state"/setting.* 2>/dev/null || true
 rm -f "$state/camera.enabled" "$state/camera.enabled.new" "$state/camera.failure" \
     "$state/camera.results" "$state/camera.results.new" \

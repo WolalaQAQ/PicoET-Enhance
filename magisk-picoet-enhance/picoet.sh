@@ -32,6 +32,9 @@ BLOCKED=$STATE_DIR/injection.blocked
 UNSAFE_INSTANCE=$STATE_DIR/unsafe.instance
 UNSAFE_HANDLED=$STATE_DIR/unsafe.handled
 AUTO_ATTEMPTS=$STATE_DIR/automatic.attempts
+MANUAL_INSTANCE=$STATE_DIR/manual.instance
+ALLOC_POLL=$STATE_DIR/alloc.poll
+ALLOC_BUSY_COOLDOWN=10
 LOG=$STATE_DIR/picoet.log
 PLOG=/data/local/tmp/picoet-hook.log            # payload-hardcoded path; keep despite the module rename
 SERVICE=pxreyetrackingservice
@@ -163,6 +166,7 @@ runtime_snapshot() {
     EFFECTIVE_INDEPENDENT_EYES=unreported
     EFFECTIVE_EYE_TRACKING=unreported
     EFFECTIVE_MOUTH_TRACKING=unreported
+    RETRY_ALLOC=0
     PHASE=unmapped
     MAPPED=no
     [ "$(getprop sys.boot_completed)" = 1 ] || return 0
@@ -213,7 +217,11 @@ EOF
         return 0
     fi
     [ "$report_pid:$report_start" = "$RUN_TOKEN" ] || return 0
-    case "$report_phase" in initializing|pending|ready|failed) ;; *) return 0 ;; esac
+    case "$report_phase" in
+        initializing|pending|ready|failed) ;;
+        failed_alloc) [ "$schema" = 5 ] && [ "$report_mode" = off ] || return 0 ;;
+        *) return 0 ;;
+    esac
     case "$report_mode" in off|left|right|dual) ;; *) return 0 ;; esac
     case "$report_gate" in on|off) ;; *) return 0 ;; esac
     if [ "$report_eye_tracking" = 0 ]; then
@@ -231,6 +239,10 @@ EOF
     fi
     [ "$(service_identity)" = "$RUN_TOKEN" ] || return 0
     PHASE=$report_phase
+    if [ "$PHASE" = failed_alloc ]; then
+        PHASE=failed
+        RETRY_ALLOC=1
+    fi
     [ "$PHASE" != ready ] || APPLIED_MODE=$report_mode
     APPLIED_GATE=$report_gate
     EFFECTIVE_EYE_HZ=$report_eye_hz
@@ -283,7 +295,7 @@ initialize_boot() {
     # PID/starttime can repeat across boots. Initialize once under the control
     # lock, including when a manual command wins the race with service.sh.
     "$BIN" --prepare-runtime --reset || die "cannot reset runtime reports"
-    rm -f "$BLOCKED" "$RECOVERY_USED" "$UNSAFE_INSTANCE" "$UNSAFE_HANDLED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" || die "cannot reset boot budget"
+    rm -f "$BLOCKED" "$RECOVERY_USED" "$UNSAFE_INSTANCE" "$UNSAFE_HANDLED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" "$MANUAL_INSTANCE" "$ALLOC_POLL" || die "cannot reset boot budget"
     boot_mode=off
     value=$("$BIN" --read-file "$MODE_FILE" 2>/dev/null)
     [ "$value" = off ] || boot_mode=dual
@@ -416,7 +428,43 @@ verify_artifacts() {
     fi
 }
 
-# Inject into the currently running service (no restart). Used at boot and by the watchdog.
+# Only a cleanly rolled-back allocation failure in an automatic instance can
+# benefit from a fresh process. Reserve once under the existing control lock,
+# even if init delays the restart.
+retry_idle_allocation() {
+    [ "$MODE" = ensure ] && [ "$RETRY_ALLOC" = 1 ] || return 1
+    [ "$(cat "$MANUAL_INSTANCE" 2>/dev/null)" != "$RUN_TOKEN" ] || return 1
+    load_automatic_budget
+    # Require auto_count < 3 so we never restart into an instance that
+    # reserve_automatic_attempt would immediately block.
+    [ "$auto_last" = "$RUN_TOKEN" ] && [ "$auto_count" -gt 0 ] && [ "$auto_count" -lt 3 ] || return 1
+    [ ! -e "$RECOVERY_USED" ] || return 1
+    alloc_now=$(monotonic_seconds) || die "cannot read monotonic time"
+    case "$alloc_now" in ''|*[!0-9]*) die "invalid monotonic time" ;; esac
+    if [ -f "$ALLOC_POLL" ] && IFS=' ' read -r poll_token poll_ts poll_extra < "$ALLOC_POLL"; then
+        case "$poll_ts" in ''|*[!0-9]*) poll_ts= ;; esac
+        if [ "$poll_token" = "$RUN_TOKEN" ] && [ -n "$poll_ts" ] && [ -z "$poll_extra" ] &&
+           [ "$alloc_now" -ge "$poll_ts" ] && [ "$((alloc_now - poll_ts))" -lt "$ALLOC_BUSY_COOLDOWN" ]; then
+            return 1
+        fi
+    fi
+    if ! inspect_clients "$RUN_TOKEN" || [ "$CLIENT_STATE" != idle ]; then
+        printf '%s %s\n' "$RUN_TOKEN" "$alloc_now" > "$ALLOC_POLL" 2>/dev/null || :
+        return 1
+    fi
+    [ "$(service_identity)" = "$RUN_TOKEN" ] || return 1
+    echo "$RUN_TOKEN allocation" > "$RECOVERY_USED" || die "cannot persist recovery budget"
+    rm -f "$ALLOC_POLL"
+    setprop ctl.restart "$SERVICE" || {
+        block_injection "restart request failed after allocation failure in $RUN_TOKEN"
+        return 1
+    }
+    log "requested one idle restart for $RUN_TOKEN after plugin allocation failure"
+    # The next watchdog tick will verify the replacement's identity and readiness.
+    return 0
+}
+
+# Reconcile the running service at boot and on each watchdog tick.
 inject_now() {
     # Refresh even in off/no-service/blocked states, and before any slow work.
     publish
@@ -433,7 +481,15 @@ inject_now() {
     [ -f "$BLOCKED" ] && return 1
     if [ "$MAPPED" = yes ]; then
         note_stable_instance
-        case "$PHASE" in ready|pending) return 0 ;; *) return 1 ;; esac
+        case "$PHASE" in
+            ready|pending) return 0 ;;
+            failed)
+                if retry_idle_allocation; then
+                    return 7
+                fi
+                ;;
+        esac
+        return 1
     fi
     [ -n "$RUN_TOKEN" ] || return 1
     n=0
@@ -457,6 +513,9 @@ inject_now() {
         publish
         if [ $rc -eq 0 ] && [ "$RUN_TOKEN" = "$attempt_token" ] && [ "$MAPPED" = yes ]; then
             log "payload pid=$pid phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_tracking=$EFFECTIVE_EYE_TRACKING effective_mouth_tracking=$EFFECTIVE_MOUTH_TRACKING effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"
+            if [ "$PHASE" = failed ] && retry_idle_allocation; then
+                return 7
+            fi
             [ "$PHASE" != failed ] && [ "$PHASE" != unreported ] && [ "$PHASE" != initializing ]
             return $?
         fi
@@ -491,10 +550,19 @@ restart_and_inject() {
     fi
     i=0
     new=
+    manual_token=
     while [ $i -lt 20 ]; do
         token=$(service_identity)
         new=${token%%:*}
-        [ -n "$new" ] && [ "$new" != "$old" ] && service_ready "$token" && break
+        if [ -n "$new" ] && [ "$new" != "$old" ]; then
+            # A replacement can outlive the manual Binder readiness timeout.
+            # Identify it before waiting so a later ensure cannot restart it again.
+            if [ "$token" != "$manual_token" ]; then
+                echo "$token" > "$MANUAL_INSTANCE" || die "cannot record manual service instance"
+                manual_token=$token
+            fi
+            service_ready "$token" && break
+        fi
         sleep 0.5
         i=$((i + 1))
     done
@@ -648,7 +716,7 @@ case "$MODE" in
             die "cannot save mode/gate"
         fi
         acknowledge_unsafe
-        rm -f "$BLOCKED" "$RECOVERY_USED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" || die "cannot reset recovery budget"
+        rm -f "$BLOCKED" "$RECOVERY_USED" "$AUTO_ATTEMPTS" "$AUTO_ATTEMPTS.tmp" "$MANUAL_INSTANCE" "$ALLOC_POLL" || die "cannot reset recovery budget"
         restart_and_inject || die "mode application failed; see status/inject.log"
         publish
         log "mode=$MODE gate=$(saved_gate) service pid ${old:-none} -> ${new:-none} phase=$PHASE applied_mode=$APPLIED_MODE applied_gate=$APPLIED_GATE effective_independent_eyes=$EFFECTIVE_INDEPENDENT_EYES effective_eye_tracking=$EFFECTIVE_EYE_TRACKING effective_mouth_tracking=$EFFECTIVE_MOUTH_TRACKING effective_eye_hz=$EFFECTIVE_EYE_HZ effective_mouth_hz=$EFFECTIVE_MOUTH_HZ effective_npu_profile=$EFFECTIVE_NPU_PROFILE"

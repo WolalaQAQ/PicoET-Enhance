@@ -565,17 +565,19 @@ bool snpe_symbols_available(uintptr_t plugin)
     if (available) append_log("snpe-version=1.61.0.3616 static function/literals and imports guarded; getter not called");
     return available;
 }
-void* install_function(uintptr_t base, size_t offset, const char* stage, void* proxy, void** original)
+void* install_function(uintptr_t base, size_t offset, const char* stage, void* proxy, void** original,
+                       int& failure_errno)
 {
     void* hook = shadowhook_hook_func_addr(reinterpret_cast<void*>(base + offset), proxy, original);
     int error = shadowhook_get_errno();
+    if (!hook) failure_errno = error;
     log_fmt("hook stage=%s site=0x%zx address=%p handle=%p trampoline=%p errno=%d message=%s",
             stage, offset, reinterpret_cast<void*>(base + offset), hook, *original, error,
             shadowhook_to_errmsg(error));
     return hook;
 }
 bool intercept_one_instruction(uintptr_t base, size_t offset, const char* stage,
-                                shadowhook_interceptor_t callback, void** hook)
+                                shadowhook_interceptor_t callback, void** hook, int& failure_errno)
 {
     auto* site = reinterpret_cast<unsigned char*>(base + offset);
     unsigned char following[20];
@@ -584,6 +586,7 @@ bool intercept_one_instruction(uintptr_t base, size_t offset, const char* stage,
     *hook = shadowhook_intercept_instr_addr(site, callback, nullptr,
                                                 SHADOWHOOK_INTERCEPT_WITH_FPSIMD_READ_WRITE);
     int error = shadowhook_get_errno();
+    if (!*hook) failure_errno = error;
     if (*hook && memcmp(following, site + 4, sizeof(following))) {
         char expected[41], got[41];
         static const char hex[] = "0123456789abcdef";
@@ -634,7 +637,7 @@ bool rollback_hook(void* hook, const char* stage, size_t offset, bool instructio
              shadowhook_to_errmsg(error));
     return rc == 0;
 }
-int install_plugin(uintptr_t base)
+int install_plugin(uintptr_t base, int& failure_errno)
 {
     log_fmt("install begin pid=%ld base=%p version=%s", (long)getpid(),
             reinterpret_cast<void*>(base), kExpressionVersion);
@@ -677,11 +680,11 @@ int install_plugin(uintptr_t base)
     bool installed = true;
     for (auto& f : functions) {
         *f.original = nullptr;
-        f.hook = install_function(base, f.offset, f.stage, f.proxy, f.original);
+        f.hook = install_function(base, f.offset, f.stage, f.proxy, f.original, failure_errno);
         if (!f.hook || !*f.original) { installed = false; break; }
     }
     if (installed) for (auto& i : instructions) {
-        if (!intercept_one_instruction(base, i.offset, i.stage, i.callback, &i.hook)) {
+        if (!intercept_one_instruction(base, i.offset, i.stage, i.callback, &i.hook, failure_errno)) {
             installed = false;
             break;
         }
@@ -833,7 +836,8 @@ int read_enhanced_mode()
 void on_plugin_found(void* base)
 {
     picoet_plugin_base = (unsigned long long)base;
-    int rc = install_plugin(reinterpret_cast<uintptr_t>(base));
+    int failure_errno = 0;
+    int rc = install_plugin(reinterpret_cast<uintptr_t>(base), failure_errno);
     if (rc != 0) {
         if (rc == -2) {
             // Do not let a service with residual branches/hooks continue running.
@@ -847,7 +851,13 @@ void on_plugin_found(void* base)
             append_log("unsafe rollback: terminating service");
             _exit(5);
         }
-        report_runtime("failed");
+        // Only report island allocation errors (40/41) after a clean rollback.
+        // Guard failures, 4-byte rewrite rejections, timeouts and unsafe
+        // rollbacks must never enter the idle retry path.
+        const bool island_alloc_failure =
+            failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_EXIT ||
+            failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_ENTER;
+        report_runtime(island_alloc_failure ? "failed_alloc" : "failed");
         return;
     }
     if (!g_gate_requested || __atomic_load_n(&picoet_gate_installed, __ATOMIC_ACQUIRE))
