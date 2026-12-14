@@ -283,7 +283,7 @@ At boot, `service.sh` waits for `sys.boot_completed=1` and a Binder `dumpsys` re
 
 - **Transient retry (exit `3`)**: If no safe executor thread is available or a temporary signal interrupts attachment, the watchdog releases the lock and waits 30 s before retrying without consuming any budget.
 - **Recovery budget**: Unsafe failures (exits `4`/`5` or async rollback failure) share **1** automatic restart-and-retry per boot or explicit mode command.
-- A clean rollback after ShadowHook allocation error 40 may use that same restart budget once the tracking service is confirmed idle. Status stays `failed` until the replacement reports its own state.
+- **Island allocation recovery**: ShadowHook scans `/proc/self/maps` for free pages near the plugin before falling back to a single `mmap` hint. If an automatic injection still hits a ShadowHook island allocation error (`40` or `41`) and rolls back cleanly, the watchdog uses that same shared restart budget once the tracking service is confirmed idle (re-checking every 10 s while clients are connected), while external status stays `failed` until the replacement reports ready.
 - **Stability budget**: Automatic injection runs against at most **3** consecutive unstable service instances; the counter resets only after one instance stays continuously `ready` for 60 s.
 
 For complete state files, script internals, and module layout, see [`magisk-picoet-enhance/README.md`](magisk-picoet-enhance/README.md).

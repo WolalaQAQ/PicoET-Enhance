@@ -53,7 +53,7 @@ Technical reference for the installed Magisk module at `/data/adb/modules/picoet
 | `/data/local/tmp/picoet-hook.log` | Payload runtime log |
 | `/data/local/tmp/picoet-runtime/` | Private runtime directory holding per-PID payload state reports (`<pid>.state`) and async `unsafe` tokens |
 | `/data/local/tmp/picoet-camera/` | Per-instance `0700` stage directories for `video-channel.bin`, staged camera `.so` copies, `camera-status.json`, and `daemon.log` |
-| `/data/adb/picoet-enhance/` | Module control state (`control.lock`, `boot.id`, `recovery.used`, `injection.blocked`, `unsafe.instance`, `unsafe.handled`, `automatic.attempts`, `camera.enabled`, `camera.results`, `camera.eyes`, `camera.instance`, `camera.failure`) and control logs (`picoet.log`, `inject.log`, `service.log`, `panel.log`) |
+| `/data/adb/picoet-enhance/` | Module control state (`control.lock`, `boot.id`, `recovery.used`, `injection.blocked`, `unsafe.instance`, `unsafe.handled`, `automatic.attempts`, `manual.instance`, `alloc.poll`, `camera.enabled`, `camera.results`, `camera.eyes`, `camera.instance`, `camera.failure`) and control logs (`picoet.log`, `inject.log`, `service.log`, `panel.log`) |
 
 ## CLI Reference
 
@@ -92,7 +92,8 @@ All control actions (`picoet.sh` and `picoet-camera`) serialize on `/data/adb/pi
    - `3` — No safe user-instruction executor thread or temporary signal stop; **no bytes written**. `service.sh` releases the lock and cools down **30 seconds** without consuming either budget.
    - `4` / `5` — Stale partial mapping (`4`) or unsafe remote/restoration state where target was terminated (`5`); consumes the shared recovery budget (**1** automatic restart-and-retry per boot or explicit mode command). Asynchronous rollback failures in the payload share this same 1-shot budget.
    - `6` — `--run-locked` busy (another control command owns `control.lock`).
-   - After a clean rollback of a function hook allocation failure (ShadowHook error 40), the private `failed_alloc` report still appears as `failed` in status. The watchdog can request one restart from the same recovery budget only for the matching unstable instance with confirmed idle clients. A busy or incomplete service report defers the request. Other plugin failures still require manual intervention.
+   - `7` — Internal `ensure` signal indicating an idle restart was requested after a cleanly rolled-back plugin island allocation failure; `service.sh` skips `picoet-camera reconcile` for that tick so the replacement instance settles first.
+   - **Plugin island allocation recovery**: ShadowHook scans `/proc/self/maps` for free pages near the plugin when allocating bounded branch islands. If an automatic injection still fails with ShadowHook error `40` (`Alloc island for exit failed`) or `41` (`Alloc island for enter failed`) and rolls back cleanly, the private `failed_alloc` report still appears as `failed` in external status. Once clients are confirmed idle (with a 10-second cooldown while busy or incomplete), the watchdog spends the same shared recovery budget to request one restart for that unstable instance (explicitly restarted manual instances do not restart a second time). Other plugin failures still require manual intervention.
 4. **Consecutive instability limit**: Automatic injection attempts at most **3** consecutive unstable service instances (`automatic.attempts`). The counter resets only after the same instance stays continuously `ready` for **60 seconds**.
 5. **Manual reset**: Running an explicit mode command (`picoet.sh dual`, `off`, `toggle`, or Magisk **Action**) clears `injection.blocked`, `recovery.used`, and `automatic.attempts`.
 

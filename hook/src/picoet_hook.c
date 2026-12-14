@@ -577,7 +577,7 @@ void* install_function(uintptr_t base, size_t offset, const char* stage, void* p
     return hook;
 }
 bool intercept_one_instruction(uintptr_t base, size_t offset, const char* stage,
-                                shadowhook_interceptor_t callback, void** hook)
+                                shadowhook_interceptor_t callback, void** hook, int& failure_errno)
 {
     auto* site = reinterpret_cast<unsigned char*>(base + offset);
     unsigned char following[20];
@@ -586,6 +586,7 @@ bool intercept_one_instruction(uintptr_t base, size_t offset, const char* stage,
     *hook = shadowhook_intercept_instr_addr(site, callback, nullptr,
                                                 SHADOWHOOK_INTERCEPT_WITH_FPSIMD_READ_WRITE);
     int error = shadowhook_get_errno();
+    if (!*hook) failure_errno = error;
     if (*hook && memcmp(following, site + 4, sizeof(following))) {
         char expected[41], got[41];
         static const char hex[] = "0123456789abcdef";
@@ -683,7 +684,7 @@ int install_plugin(uintptr_t base, int& failure_errno)
         if (!f.hook || !*f.original) { installed = false; break; }
     }
     if (installed) for (auto& i : instructions) {
-        if (!intercept_one_instruction(base, i.offset, i.stage, i.callback, &i.hook)) {
+        if (!intercept_one_instruction(base, i.offset, i.stage, i.callback, &i.hook, failure_errno)) {
             installed = false;
             break;
         }
@@ -850,9 +851,13 @@ void on_plugin_found(void* base)
             append_log("unsafe rollback: terminating service");
             _exit(5);
         }
-        // Only report the allocation error after a clean rollback. Guard failures,
-        // timeouts and unsafe rollbacks must never enter the idle retry path.
-        report_runtime(failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_EXIT ? "failed_alloc" : "failed");
+        // Only report island allocation errors (40/41) after a clean rollback.
+        // Guard failures, 4-byte rewrite rejections, timeouts and unsafe
+        // rollbacks must never enter the idle retry path.
+        const bool island_alloc_failure =
+            failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_EXIT ||
+            failure_errno == SHADOWHOOK_ERRNO_HOOK_ISLAND_ENTER;
+        report_runtime(island_alloc_failure ? "failed_alloc" : "failed");
         return;
     }
     if (!g_gate_requested || __atomic_load_n(&picoet_gate_installed, __ATOMIC_ACQUIRE))

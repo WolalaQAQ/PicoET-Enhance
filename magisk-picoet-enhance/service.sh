@@ -47,6 +47,10 @@ while [ -d "$MODDIR" ] && [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" 
     ensure_panel
     /system/bin/sh "$MODDIR/picoet.sh" ensure >> "$STATE_DIR/service.log" 2>&1
     rc=$?
+    if [ "$rc" -eq 7 ]; then
+        sleep 1
+        continue
+    fi
     "$MODDIR/bin/picoet-camera" reconcile >/dev/null 2>&1
     if [ "$rc" -eq 3 ]; then
         sleep 30
